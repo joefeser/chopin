@@ -400,7 +400,8 @@ export function load(): Config {
 		...new Set(
 			(process.env.COORDINATION_APPROVERS ?? "")
 				.split(",")
-				.map(login => login.trim().toLowerCase())
+				// A leading "@" is how a handle is written, not part of a login.
+				.map(login => login.trim().replace(/^@/, "").toLowerCase())
 				.filter(Boolean),
 		),
 	];
