@@ -450,10 +450,10 @@ describe("external coordination configuration", () => {
 	it("enables with named approvers, normalized to unique lowercase logins", () => {
 		let config = configured({
 			EXTERNAL_COORDINATION: "on",
-			COORDINATION_APPROVERS: "JoeFeser, @joefeser, chopin-bridge-bot",
+			COORDINATION_APPROVERS: "JoeFeser, @joefeser, @@ carol, chopin-bridge-bot",
 		});
 		expect(config.externalCoordination).toBe(true);
-		expect(config.coordinationApprovers).toEqual(["joefeser", "chopin-bridge-bot"]);
+		expect(config.coordinationApprovers).toEqual(["joefeser", "carol", "chopin-bridge-bot"]);
 	});
 
 	it("refuses to enable without approvers or off a loopback bind", () => {

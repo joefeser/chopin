@@ -631,14 +631,15 @@ export function hosted(
 		// access check does not make: where the operator named approvers,
 		// only they answer through the tools. Chopin admits any caller with
 		// push on the repository. Refused before the idempotency key is
-		// claimed, so the same answer stands for that caller once the
-		// allowlist is corrected. Both MCP entry points — `answer_decision`
-		// and `orchestrate answer` — come through here. Chopin's own room
-		// agent reaches the same effect by another route, for the signed-in
-		// user whose room it is; that is not an external coordination tool
-		// and is not gated. Approvers are matched by login, as the operator
-		// names them — a login can be renamed and taken over where a user id
-		// cannot; the rule holds for as long as the names do.
+		// claimed: nothing is written and no document lock is taken, so the
+		// same caller can answer with the same key once it is allowed.
+		// Both MCP entry points — `answer_decision` and `orchestrate answer`
+		// — come through here. Chopin's own room agent reaches the same
+		// effect by another route, for the signed-in user whose room it is;
+		// that is not an external coordination tool and is not gated.
+		// Approvers are matched by login, as the operator names them — a
+		// login can be renamed and taken over where a user id cannot; the
+		// rule holds for as long as the names do.
 		if (coordination && !coordination.approvers.includes(user.login.toLowerCase())) {
 			return { kind: "refused", refusal: { code: "repository-forbidden" } };
 		}

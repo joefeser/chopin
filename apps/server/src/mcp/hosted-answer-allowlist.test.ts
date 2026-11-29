@@ -11,9 +11,11 @@ import type { HostedAuth } from "../auth/routes";
 import type { GitHubUser } from "../github/client";
 
 let roomsToClear: Rooms.Room[] = [];
+let releases: Array<() => void> = [];
 let plansToClose: Plan.Plan[] = [];
 
 afterEach(async () => {
+	for (let release of releases.splice(0)) release();
 	for (let room of roomsToClear.splice(0)) Rooms.forget(room);
 	for (let plan of plansToClose.splice(0)) await Plan.close(plan);
 });
@@ -68,16 +70,18 @@ async function openCreatedPlan(
  * in the latter. */
 async function withOpenCard() {
 	let context = await openPlan("# Source\n\nThe plan that follows was made from this.\n");
+	plansToClose.push(context.plan);
 	let plan = await openCreatedPlan(
 		context,
 		context.channel.id,
 		"# Release plan\n\nDeploy the new service.\n",
 	);
+	plansToClose.push(plan);
 	// `orchestrate` writes its index of created documents back into the
 	// source; the source is only a record from here on, so it is not held
 	// open.
 	await Plan.close(context.plan);
-	plansToClose.push(plan);
+	plansToClose = plansToClose.filter(open => open !== context.plan);
 	let channel = (await context.storage.channels.get(plan.id))!;
 	let question = {
 		header: "Choice",
@@ -104,6 +108,7 @@ async function withOpenCard() {
 	let held = Rooms.hold(channel.id);
 	held.room.plan = plan;
 	roomsToClear.push(held.room);
+	releases.push(held.release);
 	return {
 		context,
 		channel,
@@ -173,10 +178,16 @@ describe("answering through the coordination tools", () => {
 		if (!refused.ok) expect(refused.reason).toBe("repository-forbidden");
 		expect(card.cardOpen()).toBe(true);
 
-		let answered = await options.orchestrate!.orchestrate(caller("alice"), request("orch-2"));
-		expect(answered.ok).toBe(true);
+		// The same caller, once named, sends the identical request. Chopin's
+		// own access check admits bob — he holds push — so his success here
+		// shows that check was never what refused him, though it answers
+		// with the same code; and the key his refusal used is still his.
+		let allowed = hosted(authority(card.context), { lease: () => card.context.lease }, {}, { approvers: ["alice", "bob"] });
+		let answered = await allowed.orchestrate!.orchestrate(caller("bob"), request("orch-1"));
+		if (!answered.ok || answered.operation !== "answer") throw new Error("expected the answer to land");
+		expect(answered.replayed).toBe(false);
 		expect(card.cardOpen()).toBe(false);
-		expect(card.answeredBy()).toBe("alice");
+		expect(card.answeredBy()).toBe("bob");
 	});
 
 	it("where no approvers were named, chopin's own access rule stands", async () => {

@@ -401,7 +401,7 @@ export function load(): Config {
 			(process.env.COORDINATION_APPROVERS ?? "")
 				.split(",")
 				// A leading "@" is how a handle is written, not part of a login.
-				.map(login => login.trim().replace(/^@/, "").toLowerCase())
+				.map(login => login.trim().replace(/^@+\s*/, "").trim().toLowerCase())
 				.filter(Boolean),
 		),
 	];
