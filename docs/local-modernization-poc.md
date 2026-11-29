@@ -36,6 +36,15 @@ SQLite uses `BEGIN IMMEDIATE`, WAL, FULL synchronous commits, a 64 MiB checkpoin
 
 `POST /api/offline/decisions` is available only in offline mode. An authenticated writer can request one card via the normal domain service using a ULID request ID and identified choices. Replays return the same card; conflicting payloads refuse. It cannot submit an answer. Settlement still uses `answer_decision` and the existing revision/idempotency checks. Machine attribution remains the machine's name.
 
-Offline visual admission checks syntax and explicit diagrams without inferring model-selected visual requirements. It is intentionally different from hosted editorial assessment; hosted behavior is unchanged.
+The November 29 dev integration removes the retired visual-admission subsystem, following upstream. Offline authentication, SQLite persistence, the writer lease, and the upstream MCP invocation ledger remain enabled.
 
 The real HTTP proof passed local sign-in, private evidence reads, workspace denial, idempotent requests, stale refusal, pending-decision restart, SIGKILL after settlement with a lost response, exact retry with one settlement, worker restart, and stopped backup/restore. Both apps ran with OS-denied external networking. The synthetic operator is not human sign-off; migration remains deferred. Keep keys and credential files with private backups, and stop both apps before copying SQLite files.
+
+
+## November 29 upstream contract integration
+
+Merged dev `fb0367bda4f5d8d4291584bdb68ff1ffcc5dbb8a` into the isolated PoC branch. MCP registration retains upstream decision callbacks, writer fencing and the final external-coordination approver configuration. Offline decision creation remains separate from answering.
+
+`answer_decision` uses `decisionId`; successful receipts contain `decision.settled.optionIds` and integer-second timestamps. The human browser reopen protocol advances the decision revision and preserves attributed prior answers. Who-Decides observes this state to create a fresh unanswered cycle; delivery retry still reuses the exact original payload and key.
+
+The paired synthetic proof covers authenticated reopen, restart while that new cycle is pending, re-answer, lost-response replay, and stopped backup/restore with external networking denied. It uses disposable PoC databases and ports 18798/13100/18799. The lab and existing human walkthrough databases are untouched. See Who-Decides `docs/private-local-validation.md` for validation scope and limits.
