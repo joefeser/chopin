@@ -1,6 +1,6 @@
 # Local modernization PoC — Chopin work
 
-Status: local runtime implemented; human acceptance pending, November 24, 2026. Branch `codex/local-modernization-poc` starts from `origin/dev` at `49aebb3f0807532a6df741d6207d2b1da091f9c1`.
+Status: local runtime implemented; human answer/reopen/re-answer accepted November 30, 2026. Cross-repository M2 remains open for complete network-attempt observation. Branch `codex/local-modernization-poc` starts from `origin/dev` at `49aebb3f0807532a6df741d6207d2b1da091f9c1`.
 
 [Canonical plan and cross-repository tracker](https://github.com/joefeser/who-decides/issues/41).
 
@@ -14,9 +14,9 @@ The owner now requests a local-only profile with local identities, local checkou
 
 ## Current behavior and changes to verify
 
-The current [authentication documentation](authentication.md) describes `AUTH_MODE=local` as GitHub device login. Introduce an explicitly named offline profile and inventory GitHub dependencies in startup, browser/WebSocket authorization, MCP, local-checkout identity, machine pairing, and implementation publication.
+The [authentication documentation](authentication.md) distinguishes `AUTH_MODE=local` (GitHub device login) from the implemented `AUTH_MODE=offline` profile. Offline startup, local workspace authorization, browser sign-in and MCP are covered by the local proof; hosted machine pairing and implementation publication remain outside this profile.
 
-The current [storage contract](storage.md) supports PostgreSQL at runtime. Add SQLite through the storage interface and verify atomic commits, revision conflicts, operation replay, writer exclusion, and restart recovery with actual database files. Update runtime claims when the implementation lands.
+The [storage contract](storage.md) retains PostgreSQL and the PoC adds SQLite through the same interface. Tests and the local HTTP proof cover operation replay, writer exclusion, restart and stopped backup/restore with actual database files. See the checkpoint limits below.
 
 Use separate human and machine principals and local workspace permissions. Retain existing GitHub and PostgreSQL coverage. Small isolated changes and explicit adapter contracts should keep upstream integration manageable.
 
@@ -48,3 +48,10 @@ Merged dev `fb0367bda4f5d8d4291584bdb68ff1ffcc5dbb8a` into the isolated PoC bran
 `answer_decision` uses `decisionId`; successful receipts contain `decision.settled.optionIds` and integer-second timestamps. The human browser reopen protocol advances the decision revision and preserves attributed prior answers. Who-Decides observes this state to create a fresh unanswered cycle; delivery retry still reuses the exact original payload and key.
 
 The paired synthetic proof covers authenticated reopen, restart while that new cycle is pending, re-answer, lost-response replay, and stopped backup/restore with external networking denied. It uses disposable PoC databases and ports 18798/13100/18799. The lab and existing human walkthrough databases are untouched. See Who-Decides `docs/private-local-validation.md` for validation scope and limits.
+
+
+## November 30 owner walkthrough
+
+Joe completed a fresh local answer/reopen/re-answer walkthrough. Both Approve settlements were retained separately, the prior answer remained visible as `previous`, and Who-Decides kept independent confirmed delivery receipts. A subsequent graceful restart of both PoC services preserved the receipts and Chopin snapshot. The agent did not choose either answer. The lab was untouched.
+
+The human flow is accepted. #43 remains open for complete browser/backend network-attempt observation; OS egress enforcement alone does not prove zero attempted external dependencies. Migration work remains gated on that remaining qualification. See Who-Decides `docs/private-local-validation.md` for the separate owner observation record.
