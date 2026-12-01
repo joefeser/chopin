@@ -35,6 +35,10 @@
 			"types": "./src/disclosure-motion.tsx",
 			"default": "./src/disclosure-motion.tsx"
 		},
+		"./face-policy": {
+			"types": "./src/face-policy.ts",
+			"default": "./src/face-policy.ts"
+		},
 		"./face": {
 			"types": "./src/face.tsx",
 			"default": "./src/face.tsx"

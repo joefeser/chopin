@@ -24,8 +24,9 @@
  * dead URL never shows the browser's broken-image glyph.
  */
 
-import { useReducer, useSyncExternalStore } from "react";
+import { useContext, useReducer, useSyncExternalStore } from "react";
 
+import { FacePhotos } from "./face-policy";
 import { color } from "./cursor";
 import { faceSources, nextPhoto, photoShown, photoSource } from "./face-photo";
 import { avatarOf, personName, PLANNER_NAME, subscribeAvatars } from "./people";
@@ -95,7 +96,8 @@ function Portrait(
 	);
 	let tone = color(handle);
 	let name = personName(handle);
-	let source = photoSource(faceSources(handle, size, stored), photo);
+	let photos = useContext(FacePhotos);
+	let source = photos ? photoSource(faceSources(handle, size, stored), photo) : undefined;
 	let loaded = photoShown(photo, source);
 	let edge = `${FACE_RADIUS_CLASS[faceCorner(size)]} ${ring ? FACE_RING_CLASS[ring] : ""}`;
 

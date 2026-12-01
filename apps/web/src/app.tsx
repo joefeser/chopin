@@ -1,4 +1,5 @@
 import { safeSessionStorage } from "@chopin/editor/browser-storage";
+import { FacePhotos } from "@chopin/editor/face-policy";
 import { rememberAvatars } from "@chopin/editor/people";
 import { lazy, Suspense, useEffect, useState } from "react";
 
@@ -89,5 +90,9 @@ export function App() {
 		);
 	}
 	// Signed in, /machines is a page inside the navigation like any other (hosted.tsx).
-	return <HostedApp agent={session.agent} user={session.user} />;
+	return (
+		<FacePhotos.Provider value={session.auth !== "offline"}>
+			<HostedApp agent={session.agent} user={session.user} />
+		</FacePhotos.Provider>
+	);
 }

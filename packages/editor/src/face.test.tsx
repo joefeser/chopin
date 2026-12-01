@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import { Face, FACE_RADIUS_CLASS, FACE_RING_CLASS, faceCorner } from "./face";
+import { FacePhotos } from "./face-policy";
 import { faceSources, nextPhoto, photoShown, photoSource } from "./face-photo";
 import { rememberAvatars, setFaceProfiles } from "./people";
 
@@ -95,4 +96,17 @@ test("a picture learned after the guess was tried is tried in its turn, and a lo
 	expect(photoShown(photo, photoSource(sources, photo))).toBe(true);
 	// Another source in its place is not shown until it has loaded itself.
 	expect(photoShown(photo, guess)).toBe(false);
+});
+
+test("offline faces render initials without guessed or cached remote images", () => {
+	rememberAvatars([{ login: "offline-operator", avatarUrl: STORED }]);
+	for (let handle of ["offline-operator", "offline-bridge"]) {
+		let markup = renderToStaticMarkup(
+			createElement(FacePhotos.Provider, { value: false }, createElement(Face, { handle })),
+		);
+		expect(markup).not.toContain("<img");
+		expect(markup).not.toContain("github.com");
+		expect(markup).not.toContain(STORED);
+		expect(markup).toContain(`aria-label="${handle}"`);
+	}
 });
