@@ -1,6 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -149,13 +149,21 @@ test("offline workspace identifiers never become paths or widen another principa
 });
 
 test("registration rejects traversing and symlink roots before granting a workspace", () => {
-	let root = join(dir, "root");
-	let outside = join(dir, "outside");
+	let root = join(realpathSync(dir), "root");
+	let outside = join(realpathSync(dir), "outside");
 	mkdirSync(root);
 	mkdirSync(outside);
 	symlinkSync(outside, join(root, "escape"));
+	mkdirSync(join(outside, "nested"));
 	let file = join(dir, "directory.json");
-	for (let path of [join(root, "escape"), `${root}/../outside`, "relative-root"]) {
+	for (
+		let path of [
+			join(root, "escape"),
+			join(root, "escape", "nested"),
+			`${root}/../outside`,
+			"relative-root",
+		]
+	) {
 		writeFileSync(
 			file,
 			JSON.stringify({ ...directory, workspaces: [{ name: "local/proof", path, branch: "dev" }] }),

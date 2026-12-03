@@ -1,4 +1,4 @@
-import { isAbsolute } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { GitHubError } from "../github/client";
@@ -34,7 +34,11 @@ export function loadOfflineDirectory(path: string): OfflineDirectory {
 			|| !isAbsolute(workspace.path) || workspace.path.split(/[\\/]/).includes("..")
 			|| lstatSync(workspace.path).isSymbolicLink() || !statSync(workspace.path).isDirectory()
 		) throw new Error("invalid local workspace");
-		workspace.path = realpathSync(workspace.path);
+		let canonical = realpathSync(workspace.path);
+		if (canonical !== resolve(workspace.path)) {
+			throw new Error("local workspace root must be canonical (no symlink components)");
+		}
+		workspace.path = canonical;
 		names.add(workspace.name);
 	}
 	let ids = new Set<string>();

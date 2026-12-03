@@ -40,7 +40,6 @@ The November 29 dev integration removes the retired visual-admission subsystem, 
 
 The real HTTP proof passed local sign-in, private evidence reads, workspace denial, idempotent requests, stale refusal, pending-decision restart, SIGKILL after settlement with a lost response, exact retry with one settlement, worker restart, and stopped backup/restore. Both apps ran with OS-denied external networking. The synthetic operator is not human sign-off; migration remains deferred. Keep keys and credential files with private backups, and stop both apps before copying SQLite files.
 
-
 ## November 29 upstream contract integration
 
 Merged dev `fb0367bda4f5d8d4291584bdb68ff1ffcc5dbb8a` into the isolated PoC branch. MCP registration retains upstream decision callbacks, writer fencing and the final external-coordination approver configuration. Offline decision creation remains separate from answering.
@@ -49,9 +48,12 @@ Merged dev `fb0367bda4f5d8d4291584bdb68ff1ffcc5dbb8a` into the isolated PoC bran
 
 The paired synthetic proof covers authenticated reopen, restart while that new cycle is pending, re-answer, lost-response replay, and stopped backup/restore with external networking denied. It uses disposable PoC databases and ports 18798/13100/18799. The lab and existing human walkthrough databases are untouched. See Who-Decides `docs/private-local-validation.md` for validation scope and limits.
 
-
 ## November 30 owner walkthrough
 
 Joe completed a fresh local answer/reopen/re-answer walkthrough. Both Approve settlements were retained separately, the prior answer remained visible as `previous`, and Who-Decides kept independent confirmed delivery receipts. A subsequent graceful restart of both PoC services preserved the receipts and Chopin snapshot. The agent did not choose either answer. The lab was untouched.
 
 The human flow is accepted. #43 remains open for complete browser/backend network-attempt observation; OS egress enforcement alone does not prove zero attempted external dependencies. Migration work remains gated on that remaining qualification. See Who-Decides `docs/private-local-validation.md` for the separate owner observation record.
+
+## December 3 local setup qualification
+
+The remaining network observation, workspace denial and native COMMIT crash proofs are recorded in [local setup acceptance](local-setup-acceptance.md). This supersedes the outstanding-check status above for the bounded M1/M2 profile. Migration and hosted deployment remain separate work.
