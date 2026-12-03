@@ -1,5 +1,6 @@
+import { isAbsolute } from "node:path";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { GitHubError } from "../github/client";
 import type { GitHub, GitHubTokenGrant, Repository } from "../github/client";
 import type { AuthConfig } from "./config";
@@ -29,7 +30,9 @@ export function loadOfflineDirectory(path: string): OfflineDirectory {
 	for (let workspace of value.workspaces) {
 		if (
 			!/^local\/[a-z0-9][a-z0-9-]*$/.test(workspace.name) || names.has(workspace.name)
-			|| !workspace.branch || !statSync(workspace.path).isDirectory()
+			|| !workspace.branch || typeof workspace.path !== "string"
+			|| !isAbsolute(workspace.path) || workspace.path.split(/[\\/]/).includes("..")
+			|| lstatSync(workspace.path).isSymbolicLink() || !statSync(workspace.path).isDirectory()
 		) throw new Error("invalid local workspace");
 		workspace.path = realpathSync(workspace.path);
 		names.add(workspace.name);

@@ -1,9 +1,16 @@
 import { afterAll, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { offlineAuthConfig, type OfflineDirectory, OfflineIdentity } from "./offline";
+import {
+	loadOfflineDirectory,
+	offlineAuthConfig,
+	type OfflineDirectory,
+	OfflineIdentity,
+} from "./offline";
+import { registerAiRoutes } from "../ai/routes";
+import { registerOfflineDecisions } from "./offline-decisions";
 import { registerAuthRoutes } from "./routes";
 import { Router } from "../http/router";
 import { SqliteStorage } from "../storage/sqlite/adapter";
@@ -122,4 +129,125 @@ test("real login persists its encrypted browser session through a fresh router a
 	);
 	expect(logout?.status).toBe(204);
 	await storage.close();
+});
+
+test("offline workspace identifiers never become paths or widen another principal's grant", async () => {
+	let provider = new OfflineIdentity(directory, key);
+	for (
+		let name of [
+			"../proof",
+			"proof/../../outside",
+			"%2e%2e/proof",
+			"proof\\..\\outside",
+			"/tmp",
+			"other",
+		]
+	) {
+		await expect(provider.repository("synthetic-machine", "local", name)).rejects.toThrow();
+	}
+	await expect(provider.repository("synthetic-machine", "local/..", "proof")).rejects.toThrow();
+});
+
+test("registration rejects traversing and symlink roots before granting a workspace", () => {
+	let root = join(dir, "root");
+	let outside = join(dir, "outside");
+	mkdirSync(root);
+	mkdirSync(outside);
+	symlinkSync(outside, join(root, "escape"));
+	let file = join(dir, "directory.json");
+	for (let path of [join(root, "escape"), `${root}/../outside`, "relative-root"]) {
+		writeFileSync(
+			file,
+			JSON.stringify({ ...directory, workspaces: [{ name: "local/proof", path, branch: "dev" }] }),
+			{ mode: 0o600 },
+		);
+		expect(() => loadOfflineDirectory(file)).toThrow();
+	}
+	writeFileSync(
+		file,
+		JSON.stringify({
+			...directory,
+			workspaces: [{ name: "local/proof", path: root, branch: "dev" }],
+		}),
+		{ mode: 0o600 },
+	);
+	expect(loadOfflineDirectory(file).workspaces[0]!.name).toBe("local/proof");
+});
+
+test("decision intake rejects body identity and scope overrides before reading a document", async () => {
+	let config = offlineAuthConfig("http://127.0.0.1:8798", key, directory);
+	let storage = new SqliteStorage(join(dir, "body-identity.sqlite"));
+	await storage.migrate();
+	let router = new Router();
+	let auth = registerAuthRoutes(router, { config, storage, agent: false });
+	registerOfflineDecisions(router, auth, async () => {
+		throw Error("must not enter document");
+	}, () => {
+		throw Error("must not use server");
+	});
+	try {
+		for (
+			let override of [{ user: "operator" }, { principal: "operator" }, {
+				workspace: "local/other",
+			}, { path: "../../outside" }]
+		) {
+			let body = JSON.stringify({
+				documentId: "missing",
+				requestId: "01AAAAAAAAAAAAAAAAAAAAAAAA",
+				question: "Synthetic?",
+				options: [{ id: "01BBBBBBBBBBBBBBBBBBBBBBBB", label: "Yes" }, {
+					id: "01CCCCCCCCCCCCCCCCCCCCCCCC",
+					label: "No",
+				}],
+				...override,
+			});
+			let result = await router.handle(
+				new Request(`${config.origin}/api/offline/decisions`, {
+					method: "POST",
+					headers: { origin: config.origin, authorization: "Bearer synthetic-machine" },
+					body,
+				}),
+			);
+			expect(result?.status).toBe(400);
+			let denied = await router.handle(
+				new Request(`${config.origin}/api/offline/decisions`, {
+					method: "POST",
+					headers: { origin: config.origin },
+					body,
+				}),
+			);
+			expect(denied?.status).toBe(401);
+		}
+	} finally {
+		await storage.close();
+	}
+});
+
+test("offline AI entry points refuse without touching provider credentials or transports", async () => {
+	let config = offlineAuthConfig("http://127.0.0.1:8798", key, directory);
+	let storage = new SqliteStorage(join(dir, "offline-ai.sqlite"));
+	let router = new Router();
+	let auth = registerAuthRoutes(router, { config, storage, agent: false });
+	let forbidden = new Proxy({}, {
+		get() {
+			throw Error("provider access forbidden");
+		},
+	});
+	registerAiRoutes(router, auth, forbidden as never);
+	try {
+		for (
+			let [method, path] of [
+				["GET", "/api/ai/credentials"],
+				["PUT", "/api/ai/credentials/openai"],
+				["POST", "/api/ai/sign-ins/github-copilot"],
+				["POST", "/api/v1/ai/openai/responses"],
+			]
+		) {
+			let response = await router.handle(new Request(config.origin + path, { method }));
+			expect(response?.status).toBe(503);
+			expect(await response!.json()).toMatchObject({ error: "offline-unavailable" });
+		}
+	} finally {
+		await storage.close();
+	}
 });

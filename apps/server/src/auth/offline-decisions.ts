@@ -41,7 +41,10 @@ export function registerOfflineDecisions(
 		try {
 			input = JSON.parse(text);
 			if (
-				!input || typeof input.documentId !== "string" || typeof input.requestId !== "string"
+				!input || Object.keys(input).some(key =>
+					!["documentId", "requestId", "question", "options"].includes(key)
+				)
+				|| typeof input.documentId !== "string" || typeof input.requestId !== "string"
 				|| !ULID.test(input.requestId)
 				|| typeof input.question !== "string" || !input.question.trim()
 				|| input.question !== input.question.trim() || input.question.length > 100
@@ -52,7 +55,9 @@ export function registerOfflineDecisions(
 					|| !o.label.trim() || o.label !== o.label.trim() || /[\r\n\u2028\u2029]/.test(o.label)
 					|| o.label.length > 40
 				)
-				|| new Set(input.options.map(o => o.id)).size !== input.options.length
+				|| new Set(input.options.map(o =>
+						o.id
+					)).size !== input.options.length
 			) return deny("invalid", 400);
 		} catch {
 			return deny("invalid", 400);

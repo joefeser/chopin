@@ -108,6 +108,16 @@ export function registerAiRoutes(
 		usage?: AiUsage;
 	},
 ): void {
+	if (auth.config.offline) {
+		let unavailable = () =>
+			json({
+				error: "offline-unavailable",
+				message: "Hosted AI accounts and model requests are disabled in the offline profile.",
+			}, 503);
+		router.prefix("/api/ai/", unavailable);
+		router.prefix("/api/v1/ai/", unavailable);
+		return;
+	}
 	let { credentials, usage } = options;
 
 	router.on("GET", "/api/ai/credentials", async request => {
