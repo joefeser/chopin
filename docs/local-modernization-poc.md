@@ -1,6 +1,6 @@
 # Local modernization PoC — Chopin work
 
-Status: local runtime implemented; human answer/reopen/re-answer accepted November 30, 2026. Cross-repository M2 remains open for complete network-attempt observation. Branch `codex/local-modernization-poc` starts from `origin/dev` at `49aebb3f0807532a6df741d6207d2b1da091f9c1`.
+Status: local runtime implemented; human answer/reopen/re-answer accepted November 30, 2026. Local M1/M2 qualification completed December 3, 2026; see [acceptance and limits](local-setup-acceptance.md). Branch `codex/local-modernization-poc` starts from `origin/dev` at `49aebb3f0807532a6df741d6207d2b1da091f9c1`.
 
 [Canonical plan and cross-repository tracker](https://github.com/joefeser/who-decides/issues/41).
 
@@ -8,9 +8,9 @@ The owner now requests a local-only profile with local identities, local checkou
 
 ## Tasks
 
-- [ ] [Local identity, workspace permissions, and machine authentication](https://github.com/joefeser/chopin/issues/1)
-- [ ] [SQLite adapter and recovery contract](https://github.com/joefeser/chopin/issues/2)
-- [ ] Participate in [end-to-end offline proof](https://github.com/joefeser/who-decides/issues/43).
+- [x] [Local identity, workspace permissions, and machine authentication](https://github.com/joefeser/chopin/issues/1)
+- [x] [SQLite adapter and recovery contract](https://github.com/joefeser/chopin/issues/2)
+- [x] Participate in [end-to-end offline proof](https://github.com/joefeser/who-decides/issues/43).
 
 ## Current behavior and changes to verify
 
