@@ -75,6 +75,9 @@ class FakeGitHub implements GitHub {
 	async organizationMembership() {
 		return undefined;
 	}
+	async teamMembership() {
+		return undefined;
+	}
 	async repositories(): Promise<RepositoryPage> {
 		return { repositories: [], nextPage: undefined };
 	}
@@ -141,10 +144,9 @@ async function setupDoc(source = "# Release plan\n\nDeploy the new service.\n") 
 		storage,
 		github,
 		sessions: new Sessions(storage, true, clock),
-		machines: new Machines(storage, clock, { origin: config.origin, clientId: config.clientId }),
+		machines: new Machines(storage, clock, {}),
 		admission: new Admission(config, github, () => clock().getTime()),
 		clock,
-		pairings: {},
 	};
 	// Update stored channel metadata so repository matches FakeGitHub.
 	let channel = (await storage.channels.get(opened.channel.id))!;
@@ -156,12 +158,14 @@ async function setupDoc(source = "# Release plan\n\nDeploy the new service.\n") 
 		fullName: `${channel.repositoryOwner}/${channel.repositoryName}`,
 	};
 
-	let plannerAnswers: Array<{ channelId: string; id: string; generation: number }> = [];
+	let plannerAnswers: Array<
+		{ channelId: string; id: string; generation: number; userId: string }
+	> = [];
 	let lease = opened.lease;
 	let mcp = handler(
 		hosted(auth, { lease: () => lease }, {
-			onPlannerAnswer: (channelId, id, generation) => {
-				plannerAnswers.push({ channelId, id, generation });
+			onPlannerAnswer: (channelId, id, generation, userId) => {
+				plannerAnswers.push({ channelId, id, generation, userId });
 			},
 		}),
 	);
@@ -583,7 +587,7 @@ describe("answer_decision core and MCP protocol", () => {
 		});
 		let originalCommittedAt = firstSc.committedAt as number;
 		expect(ctx.plannerAnswers).toEqual([
-			{ channelId: ctx.channel.id, id: card1.id, generation: 1 },
+			{ channelId: ctx.channel.id, id: card1.id, generation: 1, userId: "U_alice" },
 		]);
 
 		// Reopen card1 AND advance clock AND simulate active implementation — exact replay STILL returns original result!
@@ -642,8 +646,8 @@ describe("answer_decision core and MCP protocol", () => {
 			answers: { [q2.id]: "Redis" },
 		});
 		expect(ctx.plannerAnswers).toEqual([
-			{ channelId: ctx.channel.id, id: card1.id, generation: 1 },
-			{ channelId: ctx.channel.id, id: card2.id, generation: 1 },
+			{ channelId: ctx.channel.id, id: card1.id, generation: 1, userId: "U_alice" },
+			{ channelId: ctx.channel.id, id: card2.id, generation: 1, userId: "U_alice" },
 		]);
 		expect(answerDecisionInvocationKey("k".repeat(128)).length).toBeLessThanOrEqual(128);
 	});
@@ -864,7 +868,7 @@ describe("answer_decision core and MCP protocol", () => {
 			answers: { [q.id]: "SQLite" },
 		});
 		expect(ctx.plannerAnswers).toEqual([
-			{ channelId: ctx.channel.id, id: card.id, generation: 1 },
+			{ channelId: ctx.channel.id, id: card.id, generation: 1, userId: "U_alice" },
 		]);
 
 		let reread = await ctx.call("read_document", {

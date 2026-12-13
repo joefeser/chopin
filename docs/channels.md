@@ -1,477 +1,203 @@
 # Repository channels
 
-A channel is Chopin's internal durable collaboration container for one document, its Chat,
-decisions, and one GitHub repository. Its metadata is stored
-locally; GitHub remains the current source of identity, installation access, and
-repository roles.
+This reference explains how Chopin maps collaborative documents to GitHub repositories through **channels**. It covers the authorization rules, the HTTP and sidebar routes, the Decisions inbox, archival and deletion, and real-time room connections. It is for engineers who work on server routes, permissions, sidebar synchronization, or the load of rooms in the browser. For database table schemas, see [Storage and persistence](storage.md). For real-time editor synchronization, see [Architecture](architecture.md).
+
+In the API and storage layer of Chopin, a **channel** is the durable container for one document. It holds the document, its Chat history, its Decisions, and its link to one GitHub repository. Chopin stores document data in PostgreSQL. It uses GitHub for identity, App installations, and repository permissions.
 
 ## Authorization
 
-Every caller first passes the optional instance admission policy. Repository
-authorization then depends on the surface:
+Each caller must pass the allowlist of the server, if it is configured. Repository access then depends on how the caller connects: through the browser, the hosted Planner, or the Model Context Protocol (MCP) endpoint `/mcp`. The following table shows the checks:
 
-| Surface                    | Credential                                 | Repository boundary                                                                                            |
-| -------------------------- | ------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
-| Browser HTTP and WebSocket | Process-local GitHub App user session      | The repository must be in an App installation available to the user.                                           |
-| Hosted agent (Planner)     | The owning browser user's GitHub App token | The installation, ownership generation, session, credential revision, and role are rechecked before tools run. |
-| Local MCP                  | Caller-supplied GitHub bearer              | GitHub is queried directly; no App installation is required.                                                   |
+| Access path                  | Credential                           | How Chopin checks repository access                                                                                                                                                                                                                           |
+| ---------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Browser (HTTP and WebSocket) | Signed-in GitHub App session         | The repository must be in a GitHub App installation that the user can get to.                                                                                                                                                                                 |
+| Hosted Planner               | GitHub App token of the owning user  | Installation access, session validity, and role are checked again before tools run.                                                                                                                                                                           |
+| External MCP client (`/mcp`) | Chopin OAuth access token for `/mcp` | Checked with the GitHub App user access token of the Chopin sign-in of the person. This token gets only to repositories that both the person and the App can access. A deprecated GitHub bearer token, where it is still allowed, is checked with that token. |
 
-Pull access may list and open active or archived documents. Push or
-administration access may create, edit, rename, archive, and restore documents,
-including MCP `update_document`, and mutate an implementation lifecycle. Only a
-repository admin, or the person who created the document while they can still
-write to the repository, may delete it (`mayDeleteDocument` in
-`packages/protocol/document-delete.ts`, checked by the server with the role
-GitHub gives at the request). The same roles apply to research requests:
-pull may read a referenced request, while push or administration may start,
-cancel, or retry one on an active document. The browser only offers the start
-action on a top-level document. The API may accept a request on a child, but
-publication validation rejects linking a grandchild. A public repository is not
-sufficient to expose its documents through the browser.
+Permissions follow GitHub repository roles. These rules apply:
 
-An MCP-created document outside the App installation remains unavailable to
-browser routes, WebSockets, and the hosted agent until an account owner adds
-that repository to the installation.
+- **Read (`pull`) access:** Lists and views active or archived documents and research results.
+- **Write (`push`) or `admin` access:** Creates, edits, renames, archives, and restores documents. It also runs research, answers decisions, and starts builds.
+- **Deleting a document:** Needs repository administrator access. Or, the person must be the creator of the document, and still have write access.
+- **Public repositories:** Public GitHub repositories do not make Chopin documents public. Each viewer still needs an allowed Chopin sign-in and App installation access.
+- **Child depth limit:** Only top-level documents can start research. Child documents cannot create grandchildren.
 
-## HTTP catalog
+Documents created over `/mcp` in a repository without the GitHub App stay hidden in the browser and in the hosted Planner. They show after an owner installs the App there.
+
+## HTTP API overview
+
+The following endpoints manage channels, GitHub reference previews, and research requests. `channels` paths and legacy `/research-workspaces` paths stay supported for compatibility:
 
 ```text
-GET  /api/repositories/:owner/:repository/channels
-POST /api/repositories/:owner/:repository/channels
-GET  /api/repositories/:owner/:repository/documents/:slug
-GET  /api/channels/:channelId
-PATCH /api/channels/:channelId
-POST /api/channels/:channelId/archive
-POST /api/channels/:channelId/restore
+GET    /api/repositories/:owner/:repository/channels
+POST   /api/repositories/:owner/:repository/channels
+GET    /api/repositories/:owner/:repository/documents/:slug
+GET    /api/channels/:channelId
+PATCH  /api/channels/:channelId
+POST   /api/channels/:channelId/archive
+POST   /api/channels/:channelId/restore
 DELETE /api/channels/:channelId
-POST /api/channels/:channelId/agent/reset
-GET  /api/channels/:channelId/github-references?ref=owner/repository/pull/12
-POST /api/channels/:channelId/research-workspaces
-GET  /api/channels/:channelId/research-workspaces/:workspaceId
-POST /api/channels/:channelId/research-workspaces/:workspaceId/cancel
-POST /api/channels/:channelId/research-workspaces/:workspaceId/retry
+POST   /api/channels/:channelId/agent/reset
+GET    /api/channels/:channelId/versions
+GET    /api/channels/:channelId/versions/:versionId
+POST   /api/channels/:channelId/version-summaries
+POST   /api/channels/:channelId/versions/:versionId/restore
+GET    /api/channels/:channelId/github-references?ref=owner/repository/pull/12
+POST   /api/channels/:channelId/research-requests
+GET    /api/channels/:channelId/research-requests/:workspaceId
+POST   /api/channels/:channelId/research-requests/:workspaceId/cancel
+POST   /api/channels/:channelId/research-requests/:workspaceId/retry
 ```
 
-The `channels`, `research-workspaces`, and UUID paths are internal API names
-retained by the current implementation. A research create accepts the exact
-`question` and a client request ID, persists one initial request, and starts it
-immediately. Detail returns the supported card projection: immutable question,
-state, stage, safe error, sources, and optional published child metadata. Cancel
-and retry require an exact browser Origin and write access. Retry keeps the
-request identity and question; it does not accept replacement prose.
+Each group of endpoints obeys these rules:
 
-Older repository-list, draft-confirmation, append-turn, and transcript methods
-remain in server and storage compatibility code, but the current browser does
-not use them as product routes. The repository-scoped `documents/:slug` route
-resolves both the current document slug and its historical aliases. Browser
-creation returns the readable canonical document route in `Location`, not a
-UUID route.
+- **Creating a document (`POST .../channels`):** Accepts a JSON body of up to 4,096 bytes, with optional `title`, `os`, and `fork` fields. Send `{}` for a document with an automatic name on the default OS of the pool. These rules apply:
+  - `title` does not allow control characters other than tabs and line breaks, unpaired surrogates, or `U+FFFD`.
+  - `os` is `"linux"` or `"windows"`. It can change until a person first asks Chopin to work on the document, or until the first turn of the Planner, whichever comes first.
+  - `fork` (`{ "document": DOCUMENT_ID, "generation": GENERATION }`) starts the Planner of the new document from a saved point of a different document in the same repository. It needs snapshot images, and runs on Linux (see [How the snapshot store works](self-hosting.md#how-the-snapshot-store-works)).
+  - Bodies that are missing, not JSON, too large, or not valid return `400` with `error: "invalid-request"`, and a message that tells what to correct. An example is ``{ "error": "invalid-request", "message": "The request doesn't fit this route: `os` takes one of \"linux\", \"windows\"." }``.
+  - Requests with unknown fields return `400`. The message names the accepted fields, but not the unknown field. An example is ``it has a field this route doesn't take (it takes only `title`, `os`, and `fork`)``.
+- **Document listing (`GET .../channels`):** Supports a search that is not case-sensitive (`query`, which matches titles and generated descriptions). It also supports cursor pagination (`cursor`, `limit` 1–100, 50 by default) and `includeArchived=true`. Results sort with the newest update first, and include `unansweredDecisions` counts.
+- **GitHub reference previews (`github-references`):** Summarizes up to 20 linked pull requests or issues that the App installation of the caller can read. A link is `OWNER/REPO/pull/NUMBER` or `OWNER/REPO/issues/NUMBER`, where `OWNER`, `REPO`, and `NUMBER` identify the repository and the item. Previews are cached for 60 seconds for each repository, after permission checks for each caller. Links that are missing or not authorized return `unavailable`.
+- **Renaming and layout (`PATCH /api/channels/:channelId`):** Accepts one of these bodies:
+  - `{ "title": "..." }`: updates the top heading and the canonical slug, and keeps old slugs as redirects. The maximum is 50 characters, and a blank title shows `Untitled`.
+  - `{ "fullWidth": true | false }`: changes the shared layout, and does not increase the document revision.
+- **Version history and restore (`.../versions`, `.../version-summaries`):** These rules apply:
+  - `GET .../versions` lists up to 200 editing sessions. Each has each person who edited in it, in the sequence of their first edit (`authors`; `author` is the first).
+  - `GET .../versions/:versionId` reads the Markdown source of one saved version.
+  - `POST .../version-summaries` requests summaries for the newest 20 sessions, and skips the sessions that already have summaries. It needs a matching browser `Origin`.
+  - `POST .../versions/:versionId/restore` restores a saved version. It needs write access, a matching browser `Origin`, and a document that is not archived or locked.
+- **Research requests:** Creates, inspects, cancels, or tries again `/research` tasks. It needs write access and a matching browser `Origin`.
 
-The `github-references` route summarizes up to 20 pull requests or issues
-linked from a document, each named as `owner/repository/pull/N` or
-`owner/repository/issues/N`. It is not a general GitHub proxy. The caller needs
-read access to the document's repository, and each target repository must be
-reachable through the caller's own App installation with Pull requests or
-Issues read permission. Each reference resolves independently to `ok` with a
-summary, `unavailable`, or `rate-limited`; a missing, private, or unauthorized
-target is indistinguishable from one that does not exist. Summaries are cached
-in process for 60 seconds by repository node ID, but a cached summary is served
-only after the current caller's own access check.
+### Live sidebar updates
 
-The listing route accepts a case-insensitive `query`, an opaque `cursor`, a
-`limit` from 1 through 100, and `includeArchived=true`. The query matches title
-or the current generated description. The default limit is 50, and archived
-documents are excluded by default. Results include `descriptionRevision` and an
-optional `description`, then sort by most recent channel update with channel ID
-as the stable tie-breaker. Description projection does not change `updatedAt`,
-so it does not alter list recency. A cursor is bound to its original query and
-archive-inclusion mode and cannot be reused with another search.
+The **Projects** sidebar updates live over `/ws/sidebar`, separately from open document rooms. These rules apply:
 
-Every listed or opened channel also carries `unansweredDecisions`: the open and
-reopened questions in its sidecar question records, the same number its
-Decisions tab shows. The unfiltered active listing (no `query`, no
-`includeArchived`) adds a top-level `unansweredDecisions` total across the whole
-active catalogue, including documents on pages the client has not loaded. The
-Projects sidebar shows both without opening a room per row.
+- Up to 200 visible projects get real-time events for create, rename, archive, restore, delete, and Decision changes. Projects after the first 200 refresh over HTTP every minute, and when the tab gets focus.
+- The server verifies GitHub read access before it subscribes, and checks it again every minute. It unsubscribes revoked repositories with `sidebar:unwatched`.
+- Catalog notices carry no titles. After a short pause, the browser fetches again through the usual access checks.
+- Each commit that changes the open decision cards of a document sends `sidebar:cards`, with the document ID and the storage revision. These frames are ordered for each repository with count frames, and draft keystrokes do not send them. The frame carries no card data. The Decisions inbox fetches again over HTTP, after it checks GitHub access again.
 
-Live counts travel on a dedicated sidebar socket at `/ws/sidebar`, separate from
-document rooms, so they stay current whether or not a document is open. Admission
-checks the origin and the browser session only; it grants no repository. After
-every connection the client sends `sidebar:watch` frames covering up to 200
-sidebar projects with all of their loaded document IDs. The project holding the
-open document comes first, then projects in sidebar order, so the cap covers what
-is on screen. Projects past the cap get no live frames; the client reloads their
-first catalogue page and total over HTTP, at most 10 projects at a time in
-rotation, when the window regains focus or becomes visible (at most every 30
-seconds) and once a minute while it stays visible. A frame lists at most 50
-repositories, each once, with at most 500 document IDs, so the client splits
-larger sidebars across frames. Watching is additive, and `sidebar:unwatch`
-removes repositories the sidebar stops showing. A malformed or oversized frame is
-refused whole, and repositories beyond the per-socket limit are refused.
+### Decisions inbox
 
-Before subscribing a repository the server checks GitHub read access through the
-same repository check as room admission and requires the resolved node ID to
-match the requested one. A repository already watched under the same name is not
-checked again when the client repeats it to reconcile newly loaded documents;
-overlapping requests share one check. The reply lists each repository as
-watched, refused, or unavailable. Refused means access was denied or the limit
-was reached, and the client leaves it alone until the name changes or the socket
-reconnects. Unavailable means GitHub could not answer, so nothing was
-subscribed; the client watches it again with every loaded document after a
-backoff from two seconds to a minute. Every minute the server rechecks the
-session and each watched repository. A denied repository is unsubscribed, an
-unavailable answer keeps an existing subscription, an expired session closes the
-socket, and closing the socket drops every subscription.
+The following endpoints supply the global **Decisions** inbox:
 
-When a document is created, renamed, archived, restored or permanently deleted,
-by a person, the Planner or a coding agent over MCP, the server also publishes
-`sidebar:catalogue` to that repository's topic. It names the repository and the
-document but no title, so a sidebar learns nothing it couldn't read: it reads that
-repository's documents again through the usual access check, once a burst of
-changes has been quiet for 250 ms. A document someone else creates therefore
-shows in every sidebar watching its repository without a reload. Repositories
-past the watch cap still refresh every minute.
+```text
+GET  /api/decisions[?cursor=…]                  Open cards across sidebar projects (500 per page)
+GET  /api/decisions?channel=:channelId          One document's open cards
+GET  /api/decisions/:channelId/:cardId          One open card's definition, shared draft, and metadata
+POST /api/decisions/:channelId/:cardId/answer   Save an answer at the card's revision
+POST /api/decisions/seen                        Mark up to 100 cards seen
+GET  /api/decisions/history[?q=…][&cursor=…]    Settled decisions (optional q filter, 25 per page)
+GET  /api/decisions/history/:channelId/:cardId  One settled card to view read-only
+```
 
-When a commit changes a document's count, or a document is archived, restored or
-permanently deleted, the server publishes `sidebar:decisions` to that
-repository's topic, so every sidebar socket watching it receives the update. A
-deleted document is announced with a count of zero, which carries the repository
-total without it. Each frame carries the document count, the repository total,
-and the storage revision the count was committed at. After a watch is accepted,
-the server sends a `sidebar:snapshot` for each watched repository with its
-current total and the current counts of the listed documents. Because the client
-also watches again whenever new rows load, a document listed after the first
-snapshot is still reconciled, and a reconnecting socket reconciles every loaded
-row and project total without refetching the catalogue. Frames and snapshots for
-one repository are read and sent one at a time, so a later frame never carries an
-older total, and a client ignores a count older than the revision it already
-holds for that document. Totals themselves carry no ordering key, so when the
-client drops a frame as older than its row, or discards an HTTP total because a
-live total arrived while the request was in flight, it cannot tell which total is
-newer. It then repeats the repository in a `sidebar:watch` with no documents; the
-server answers a repository it already watches with a fresh snapshot, ordered
-after every earlier frame, so the total converges. The client requests at most
-one such snapshot per repository each second. An archive response also carries
-the repository's active total, which the archiving client applies directly;
-restoring reloads the active catalogue. Archived catalogue views show no counts
-and watch no repositories.
+The inbox endpoints enforce these access, concurrency, and search rules:
 
-A title is optional during browser creation. Chopin generates a friendly name when
-omitted. The leading H1 is the authored title; its plain text supplies the display
-title and canonical URL slug. Titles are bounded to 50 Unicode code points.
-Clearing the H1 keeps an editable blank title; catalogue surfaces show `Untitled`.
-Multiple documents may share a display title.
-
-`PATCH /api/channels/:channelId` accepts `{ "title": "..." }`. It runs in the
-same queue as document edits, replaces the leading H1, and commits its Yjs delta,
-display title and canonical slug in one fenced transaction. Source changes advance
-the document revision. Stable UUID identity and old URL aliases survive a rename;
-submitting the current authored title is a no-op. Publication follows persistence,
-with the document delta preceding the metadata notification.
-
-The same route accepts `{ "fullWidth": true }` or `{ "fullWidth": false }` instead of a
-title: the document's Full width, a layout setting every reader shares, as Notion's page
-setting is. It is channel metadata (`channels.full_width`, added by migration 041, default
-off), not document content, so it takes no plan lock, leaves the document revision alone
-and has no Yjs history; like a rename it advances `updatedAt`, and an archived document
-refuses it. The channel record carries `fullWidth: true` only while it is on, and every
-socket in the room hears it in `session:hello` and the `session:channel` sent after the
-commit. Rollback drops the column: `ALTER TABLE channels DROP COLUMN full_width;` and
-`DELETE FROM chopin_migrations WHERE id = '041_document_full_width';`.
-
-Existing documents adopt their leading H1 on first product open, or initialize one
-from their display name when missing. This migration waits while an implementation
-locks the document, then activates when that lock releases without needing a room restart. Standalone room fixtures use the generic dialect without title
-mode; production browser and MCP opens enable it at the Service boundary.
-
-Slugs are derived from Unicode-normalized, lowercased titles. Unicode letters,
-numbers, and combining marks remain readable while punctuation and spacing
-collapse to hyphens. Slugs are scoped to a repository and receive numbered
-suffixes such as `-2` when they collide. Every former canonical slug remains a
-historical alias for the document's lifetime and cannot be rebound while it
-exists, so a rename changes the canonical route without breaking an old link.
+- **Listing and access:** These rules apply:
+  - The open and history routes check each sidebar project again on GitHub at each request. They report `refused` or `unavailable` repositories, so that the browser can try again.
+  - Cards sort with the newest question first.
+  - Documents that are missing, archived, or not readable return empty lists, so that their existence does not leak.
+  - A read of the inbox joins no room, and starts no work. Restored snapshots are cached for 30 seconds at their revision.
+- **Answering (`POST .../answer`):** These rules apply:
+  - It needs write access and a document that is not archived. For a child, the parent must also not be archived.
+  - It refuses stale revisions (`stale`), active human drafts (`draft-in-progress`), and settled cards (`already-settled`).
+  - An answer runs the same follow-up work as **Save** in the document. It holds the room for a short time, up to 64 rooms for each process. It releases the room immediately if the Planner is off or not attached.
+  - To discard a card or to add options, open the document.
+- **Past decisions and search (`GET /api/decisions/history`):** Lists answered, discarded, cancelled, and expired cards, with cursor pagination. These rules apply:
+  - `q` can have up to 200 characters, 10 words, and no NUL bytes.
+  - When `q` is given, each word must match one of these fields, without case: the card title, the first question, or the first answer. It can also match the project, the document title, or the parent title.
+  - `q` or `cursor` values that are not correct or that are repeated return `400`.
+- **Single settled card (`GET /api/decisions/history/:channelId/:cardId`):** Returns the settled projection, the answers, and the metadata. It reads cancelled cards from their durable record. It returns `404` if the card opened again, is gone, or moved out of reach.
 
 ## Archive, restore, and delete
 
-Archive and restore are idempotent metadata transitions. An archived channel
-has an `archivedAt` timestamp; restore removes it. Both transitions update the
-channel activity timestamp without advancing the collaboration revision or
-sequence, Yjs epoch, document sequence, plan revision, or implementation graph
-counters.
+Archive and restore can be undone, and you can repeat them safely. These rules apply:
 
-Repository lists, searches, and storage scans consider only active documents by
-default; their explicit `includeArchived` option includes archived documents.
-Browser landing selection and saved navigation remain active-only. Direct slug
-and UUID reads still resolve an archived document, including historical slug
-aliases.
+- An archive sets `archived_at`, and does not change content or revision numbers.
+- Archived documents do not show in default lists and search, unless you request them. You can still open them by direct link.
+- An archived document becomes read-only. Active builds or jobs can still finish their reports.
+- Edits that were not saved when a document was archived are discarded when it is restored. The editor shows a warning.
 
-An archived browser session is read-only, including for a repository writer,
-but retains `canManage` for writers so they can restore it.
-Archival blocks metadata and document edits, chat, question and comment
-mutations, new Planner and research-request work, and
-`start_implementation`. An already active implementation may still accept
-lifecycle reports, and already-started background or research work may continue
-and persist. Archiving also ends the current Planner runtime; restoring does not
-replay an interrupted turn.
+**Delete…** permanently removes a top-level document and all its child documents. You cannot delete a child document alone. Only repository administrators and the creator (with write access) see **Delete…**, which always asks for a confirmation. A confirmed deletion runs five steps:
 
-The browser management routes are `POST /api/channels/:channelId/archive`,
-`POST /api/channels/:channelId/restore`, and `DELETE /api/channels/:channelId`.
-They require an exact browser Origin. Archive and restore require push or
-administration access.
+1. **It refuses active builds:** It fails while a build locks the document. Stop the build first.
+2. **It blocks new work:** It marks the document and its children as in deletion, so that no new connections, turns, or jobs start.
+3. **It stops active work:** It closes editing sessions, stops the Planner, cancels background jobs, and stops running investigations.
+4. **It deletes in one transaction:** It permanently removes all database rows of the document and its children.
+5. **It tells everyone:** Connected browsers show who deleted the document, and go back to the project list (with no undo). Sidebars drop the document. Pool runners stop its Planner, and clean up its workspace.
 
-### Deleting a document
+The deletion can fail before its commit, for example during a database outage. Then the documents are not deleted, and Chopin sends no deletion notice. But work can already be stopped, because Chopin stops it before the database transaction. Chopin serves the documents again, but does not start the stopped sessions or investigations again. Deletion is intentionally not available over `/mcp`, so that a person always confirms it in the browser.
 
-Archive is the reversible way to put a document away; deleting is for good. The
-document actions menu offers **Delete…** under Archive (and under Restore in the
-archived list) only to those who may delete it, and asks first in a dialog that
-names what goes with it. `DELETE /api/channels/:channelId` deletes an active or
-archived top-level document with its research children (a child is deleted only
-with its parent: deleting one directly is a conflict). The server rechecks the
-caller's role and creatorship, then (`apps/server/src/channels/deletion.ts`):
+## Identity, URLs, and creation paths
 
-1. Refuses with a conflict, before disturbing anything, while a build or an
-   implementation run a coding agent claimed holds the document. Deleting never
-   stops a run that may be pushing a branch or opening a pull request: the person
-   stops the build, then deletes, and the dialog says so.
-2. Marks the document and its children as being deleted, so nothing new starts on
-   them: sockets, Planner turns and tools, jobs and research are refused, and the
-   WebSocket upgrade answers 404.
-3. Stops everything working on them: editing in their rooms, the Planner session
-   and its AI launches, a remote Planner's link and hold, background jobs (the
-   work of research requests among them) and investigations or prototypes on
-   machines. It checks for a build once more.
-4. Deletes every row of the document and its children in one transaction under the
-   writer lease (see [Storage](storage.md#archival-and-deletion)).
-5. Only then tells anyone: each socket on the document or a child hears
-   `session:deleted` with `by`, the login of who deleted it, and closes with 4404;
-   every sidebar watching the repository hears `sidebar:catalogue` and a zero
-   `sidebar:decisions`; each machine running one's Planner is told who deleted it,
-   stops it, and once it has exited asks `planner/kept`, which says to forget its
-   disk. A browser on the document goes to its project's list with a notice saying
-   who deleted it; there is no Undo.
-
-A delete that fails, such as storage being unavailable, publishes nothing and
-serves the documents again; work it stopped stays stopped. A repeated or
-concurrent delete is answered as the first was: it waits behind the first and is
-answered 204, as is a repeat within ten minutes by someone allowed to delete it.
-A late write (a Planner tool, a queued job, a reconnecting client's buffered edit)
-finds the document gone and is refused, so nothing brings it back.
-
-MCP exposes `archive_document` and `restore_document`, and `list_documents`
-accepts `includeArchived`; direct MCP reads also remain available. These and
-other common MCP document summaries expose the optional description. MCP does
-not expose document deletion: deleting is permanent and must be confirmed by a
-person who sees what goes, and an MCP caller is a coding agent acting with no such
-confirmation, including one acting on the very document a paired machine's launch
-token is limited to. See [Local agent MCP](local-agent-mcp.md).
-
-The reset endpoint releases Planner ownership and aborts its disposable runtime
-session. The current web application does not expose a control that calls it.
-
-## Document URL and channel identity
-
-New channel IDs are lowercase, UUIDv5-shaped values derived with SHA-256. The
-server also accepts existing UUIDv4 IDs.
-
-- Browser creation hashes the repository node ID with a fresh random UUID, so
-  each request creates a new channel identity.
-- MCP creation hashes the repository node ID with the caller's idempotency key,
-  so a retried creation resolves to the same identity.
-- Research publication hashes the repository node ID with the stable request
-  identity, so repeated reconciliation resolves to the same child identity.
-
-The stored GitHub repository node ID is authoritative. Owner and repository
-name are retained so GitHub can resolve the repository, but they are never
-trusted as a replacement for the node ID. This prevents a transferred or
-recreated repository name from inheriting another repository's channels.
-
-The UUID is the stable internal identity used by storage, UUID API routes,
-WebSocket rooms, and MCP lifecycle calls. Public browser locations use the
-repository and slug instead:
+Each document has a permanent universally unique identifier (UUID) for APIs and storage. It also has a URL slug that people can read, at one of these paths:
 
 ```text
 /documents/:owner/:repository/:slug
 /documents/:owner/:repository/:parentSlug/children/:childSlug
 ```
 
-Renaming a document promotes its new title-derived slug as canonical while
-retaining the same UUID. An authored title change advances the document revision. Browser `Location` headers and the MCP
-`create_document` result expose the readable route rather than
-`/channels/:channelId`.
+Document identity and creation work as follows:
 
-## Creation paths
-
-Browser, MCP, and research-child creation initialize storage differently.
-
-Browser creation writes channel metadata together with a revision-zero checkpoint
-containing its friendly title H1. Older unopened channels may still lack a
-snapshot; their first product open initializes the title before publication.
-
-MCP `create_document` validates the supplied brief, repository provenance, and
-canonical document source supplied through its current `plan` field before one
-creation transaction publishes channel metadata, a revision-zero checkpoint,
-sidecar creation metadata, and the deterministic ID. A repeated idempotency key
-either returns that same document or reports a conflict when its original input
-differs. `update_document` later replaces that canonical source against the
-plan revision last read, with the same dialect validation and an idempotency key
-that returns the original applied result on replay.
-
-The Planner's `create_document` and `orchestrate` (`open`) tools go through the
-same creation transaction from a member's turn: each draft is validated in the
-plan dialect just as MCP's is, its repository and base branch are the creating
-document's (the base it recorded, else the default branch's current commit),
-its idempotency key is scoped to the creating document, and it records the
-creating document in `createdFrom` (migration 054). See
-[Creating documents](hosted-agent.md#creating-documents).
-
-## Generated descriptions
-
-The optional channel description is generated catalogue metadata, not authored
-document content. New requests use the existing durable `document-summary@1`
-definition with `output:"description"`; no `@2` exists. Completed marked
-artifacts project idempotently with source plan revision and hash, generator
-version, source job ID, projection timestamp, and an independent description
-revision. Markerless legacy V1 summaries remain readable as job artifacts but do
-not populate the catalogue.
-
-The latest completed description stays visible and searchable while newer work
-is pending or failed. Projection does not advance collaboration revision or
-channel `updatedAt`. Descriptions are untrusted model output; the MCP creation
-`brief` and reserved Planner transcript `summary` remain separate.
-
-Canonical edits schedule generation after persistence. Opening and restoring a
-document ensure a request for the current source, and MCP creation or replay
-schedules immediately. These paths lazily regenerate an unchanged document that
-has only a legacy summary because the new idempotency key is
-`description-v1:<plan revision>:<source hash>`. Workers require an active Planner
-owner, so there is no unattended all-document backfill.
-
-A research child has no channel while work is pending. Once the complete report
-validates, one transaction creates the child metadata and revision-zero
-checkpoint, records `parentChannelId`, and links `publishedChannelId` on the
-request. The child must share the parent's repository, and a child cannot parent
-another child. Failed, cancelled, or partially reconciled work does not create a
-visible document.
+- **Repository node IDs:** Documents are keyed to the permanent repository node ID of GitHub, not to `owner/name`. As a result, transfers or renames never cross repositories.
+- **Stable redirects:** A rename creates a new canonical slug, and old slugs continue to redirect. When slugs are the same, Chopin adds `-2`, `-3`, and so on. Legacy `/repositories/...` and `/channels/...` URLs redirect, and keep query strings and `#` fragments.
+- **Creation paths:** These rules apply:
+  - Creation in the browser makes a random UUID and a starter heading.
+  - MCP `create_document` and `/research` derive deterministic IDs from their idempotency or request keys, so that retries never make duplicates.
+  - The Planner `create_document` and `orchestrate` create separate top-level documents in the same repository, and record `createdFrom`.
+- **Generated descriptions:** A background job writes a one-line catalog summary, stored separately from the document content. As a result, a refresh of it never increases document revisions, and never changes the sequence of recently updated lists.
 
 ## Browser routes
 
+The web client serves these workspace routes:
+
 ```text
-/documents/:owner/:repository         document list and creation
-/documents/:owner/:repository/:slug   Chat plus Plan or Decisions view
-/documents/:owner/:repository/:parentSlug/children/:childSlug
-                                       anchored ordinary child document
-/                                     repository picker
+/                                                              Repository picker
+/documents/:owner/:repository                                  Document list and creation
+/documents/:owner/:repository/:slug                            Document workspace (Chat beside Document or Decisions)
+/documents/:owner/:repository/:parentSlug/children/:childSlug  Child document over its parent
 ```
 
-Pending research requests remain inline and do not appear in navigation. After
-publication, the ordinary child channel appears beneath its parent. Selecting it
-keeps the mounted parent as receded context and opens the child through its own
-WebSocket, document state, Chat, and Decisions. Direct entry resolves
-both slugs and verifies the repository and stored parent relationship. Browser
-Back, Escape, and the child close control return to the parent and restore its
-scroll, selection, and opener focus.
+When you open a child document, the parent stays mounted. As a result, **Back**, **Escape**, or close takes you back to your scroll position. On wide screens, Chat is next to Document or Decisions. On narrow screens, one view shows at a time.
 
-Project lists, the repository document picker, cross-project document search,
-and Chat document-reference pickers show generated descriptions when
-present. Search uses the server's title-or-description matching rather than
-filtering only the currently loaded page.
+## Real-time connection lifecycle
 
-The global **New document** action creates in the current available, writable
-project. With no usable current project, it uses the sole writable project or
-asks which saved project to use when several qualify. Navigation loading is
-distinct from having no eligible project; the latter shows project and access
-guidance. An empty project offers a labeled **Create document** action, and its
-pencil creates directly in that project.
+When you open a document, the browser verifies permissions over HTTP, and opens a `/ws` connection in five steps:
 
-Creation shows separate **Creating document…** and **Opening document…** states.
-Controls targeting the same project stay disabled until the creation request
-and destination load settle. An opening failure retries loading the document
-already created. If the user navigates elsewhere during creation, a late success
-updates the catalogue without taking over their newer navigation.
+1. The server checks the browser `Origin`, the login session, the server allowlist, the GitHub App installation, and read access.
+2. The server sends the initial state: edit permission, server clock, active collaborators, and avatars.
+3. The editor synchronizes only the changes that it missed since its cached state, and sends again the edits made offline.
+4. While the document is open, the server checks these items again at intervals:
+   - The login, the allowlist, and the installation.
+   - The role and the archive state.
 
-Historical slug URLs continue to open the document. The legacy
-`/repositories/:owner/:repository` and `/channels/:channelId` browser routes are
-also accepted. After resolving any historical or legacy link, the browser
-replaces its address with the current canonical `/documents/...` route while
-preserving the query and fragment.
+   A loss of write access, or an archive, changes the tab to read-only. A loss of read access disconnects it.
+5. When the last participant leaves, the server checkpoints the latest state, and closes the room in memory.
 
-The application first authorizes metadata over HTTP, then opens one WebSocket
-for live channel traffic. The Projects sidebar keeps its own socket for decision
-counts, described above. Wide split mode shows Chat beside either Plan,
-the current label for the document-content view, or Decisions. Compact mode
-shows one destination at a time. Plan and Decisions are alternatives rather
-than simultaneous document panes.
+Edits that the server did not save yet stay in the tab. The tab sends them again until the server saves them. These rules apply:
 
-## WebSocket lifecycle
+- They exist only in that tab. As a result, keep it open until they are saved. If you close or reload it, they are lost.
+- If more than 64 MiB of them wait, for example while the database is not available, the document stops input and shows **Editing paused**.
+- Editing starts again automatically when less than 48 MiB waits. A pause discards nothing.
 
-1. The HTTP upgrade validates the exact Origin, browser session, instance
-   admission, App installation, repository identity, and pull access.
-2. `session:hello` establishes the socket's identity and edit capability, and
-   carries the server's clock (`now`), from which the client places the edits
-   its typing reports on the server's clock. It
-   and every `session:presence` name each member with the profile picture
-   GitHub's API returned at sign-in (`Member.avatarUrl`, stored in
-   `users.avatar_url`), never for a demo actor.
-3. The editor asks `plan:open` when the transport becomes available. Before its
-   snapshots, the socket is sent `session:people`: the stored pictures of the
-   people the document's Chat, comments, decisions and builds name who are not
-   in the room, so an author who has left is still drawn as themselves. Questions,
-   comments, and Chat receive their own current snapshots.
-4. The open request supplies the client's epoch and Yjs state vector so the
-   server can return only missing state when histories are compatible.
-5. Unacknowledged browser updates remain in an outbox and replay after a
-   reconnect.
-6. The server rechecks the session, admission, installation, repository role,
-   and archive state while the socket remains open. A lost mutation role or
-   archival makes the connection read-only; lost read access closes it. Typing
-   presence does not wait for that recheck: a typing report, each roster a
-   member is told and each writer a roster names are checked against the
-   socket's current grant first.
-7. When a room becomes empty, the server removes its registry entry and starts
-   an asynchronous final close and checkpoint. That close is not yet serialized
-   against opening a replacement room for the same channel.
+Chopin saves a paste or a drop as one edit. The server accepts 512 KiB at most in one edit. This count includes the document structure that the edit adds: about 150 bytes for each paragraph, list item, tab, or formatted run. These rules apply:
 
-Pictures travel only on frames for sockets joined to the room, which are the
-sockets allowed to read the document, and never on awareness, which clients write
-themselves. The browser keeps one map from login to picture; a face uses it first,
-then `github.com/<login>.png`, which does not exist for every account (an Enterprise
-Managed User's `name_company` has none), then the person's initial. `avatarUrl` and
-`session:people` are optional: an older client ignores them and an older server
-omits them, and the face falls back to the guess. A coding agent's message posted
-through `invoke_planner` introduces its caller to the room with a `session:people`
-frame, since the caller has no socket there. The history of a document's versions
-(`GET /api/channels/:id/versions`) already names each author with `avatarUrl`.
+- A few thousand short lines can be too many.
+- Chopin undoes an edit that is too large to save before anyone else sees it, and shows **Can't paste**.
+- What you pasted stays on your clipboard, so you can add it in smaller parts.
 
-Opening is driven by connection state, not only editor mount. This is what makes
-a late initial connection and a later reconnect both request missed state and
-replay the outbox.
+A browser can load a top-level document URL directly. Then `apps/web/src/early-room.ts` starts the lookup and the `/ws` handshake immediately, in parallel with the session and sidebar fetches. It sends the cached IndexedDB epoch and state vector, if they exist (see [Documents kept in the browser](storage.md#documents-kept-in-the-browser)). The document view adopts that socket and the buffered frames when it mounts. If anything fails, or 30 seconds pass without an adoption, it closes quietly and connects again as usual.
 
-## Durable channel state
+## Persisted state per document
 
-A channel persists:
+Chopin commits each edit to PostgreSQL before it acknowledges browsers. Chopin stores these items for each document:
 
-- metadata and repository identity;
-- archive metadata;
-- generated description metadata with source and background-job provenance;
-- canonical MDX, a complete Yjs checkpoint, and the accepted update journal
-  after that checkpoint;
-- document sequence and plan revision counters plus a versioned sidecar;
-- question definitions, shared draft CRDTs, answers, and relationships;
-- comment threads, passages, decisions, and result relationships;
-- durable transcript and reserved hosted agent context fields;
-- MCP creation metadata, repository provenance, and accepted MCP rewrite records
-  when mutated through MCP;
-- implementation graph versions, active execution, task progress,
-  verification, and archived runs;
-- token-free Planner ownership references and generation state; and
-- parent-scoped research request staging, immutable job-artifact links, and the
-  optional published child identity.
+- Repository identity, title, slug aliases, the full-width setting, archive status, and the generated description.
+- Canonical MDX, and Yjs checkpoints with an incremental update log.
+- Decisions, shared drafts, answer history, findings, takes, criteria marks, and comment threads.
+- Chat history, and Planner ownership metadata (no raw tokens).
+- Implementation task plans, active runs, task progress, pull requests, and verification records.
+- Research requests, and published child links.
 
-A client document update is acknowledged only after its fenced durable commit.
-Checkpointing removes Yjs journal entries through the checkpoint sequence; the
-journal is a recovery tail, not permanent edit history.
-
-See [Architecture](architecture.md) for document synchronization,
-[Storage](storage.md) for tables and recovery, and
-[Experimental implementation lifecycle](implementation-lifecycle.md) for graph
-lock behavior.
+For live synchronization, see [Architecture](architecture.md). For tables and recovery, see [Storage and persistence](storage.md). For build locks, see [Build from a plan](implementation-lifecycle.md).

@@ -93,6 +93,26 @@ test("a restart is announced to every open socket, with when to come back, befor
 	}
 });
 
+test("a process whose proxy holds a reconnect until the next process is ready tells its tabs to come back at once", async () => {
+	let held = new OpenSockets({ reconnectSpreadMs: 0 });
+	let server = serve(held);
+	let socket = await connect(server);
+	held.announceRestart(10_000);
+	await held.stopForRestart(server);
+	await socket.closed;
+	expect(socket.frames).toMatchObject([{ kind: "session:restarting", reconnectSpreadMs: 0 }]);
+
+	// Without one, the frame says nothing of it, and each tab spreads its return as it always did.
+	let plain = new OpenSockets();
+	let other = serve(plain);
+	let tab = await connect(other);
+	plain.announceRestart(10_000);
+	await plain.stopForRestart(other);
+	await tab.closed;
+	expect(tab.frames).toHaveLength(1);
+	expect(tab.frames[0]).not.toHaveProperty("reconnectSpreadMs");
+});
+
 test("an agent link is told through its own protocol, and is sent no browser frame", async () => {
 	let sockets = new OpenSockets();
 	let restarts: number[] = [];
@@ -135,4 +155,63 @@ test("an agent link is told through its own protocol, and is sent no browser fra
 	expect(restarts).toEqual([10_000]);
 	expect(agent.frames).toEqual([]);
 	expect(browser.frames).toMatchObject([{ kind: "session:restarting", reconnectWithinMs: 10_000 }]);
+});
+
+test("announceHandover tells eligible browser sockets to pre-connect without closing them or telling ineligible sockets", async () => {
+	let sockets = new OpenSockets({ reconnectSpreadMs: 0 });
+	let server = Bun.serve<{ kind: "room" | "sidebar" | "agent" }>({
+		port: 0,
+		hostname: "127.0.0.1",
+		fetch(request, self) {
+			let kind = (new URL(request.url).searchParams.get("kind") ?? "room") as
+				| "room"
+				| "sidebar"
+				| "agent";
+			if (self.upgrade(request, { data: { kind } })) return undefined;
+			return new Response("plain");
+		},
+		websocket: {
+			open(ws) {
+				sockets.opened(ws);
+			},
+			close(ws) {
+				sockets.closed(ws);
+			},
+			message() {},
+		},
+	});
+	try {
+		let connectTo = async (kind: string) => {
+			let client = new WebSocket(`ws://127.0.0.1:${server.port}/?kind=${kind}`);
+			clients.push(client);
+			let frames: unknown[] = [];
+			let closed = false;
+			client.addEventListener("message", event => frames.push(JSON.parse(String(event.data))));
+			client.addEventListener("close", () => closed = true);
+			await new Promise(resolve => client.addEventListener("open", resolve, { once: true }));
+			return { frames, isClosed: () => closed };
+		};
+		let room = await connectTo("room");
+		let sidebar = await connectTo("sidebar");
+		let agent = await connectTo("agent");
+
+		sockets.announceHandover(
+			10_000,
+			"/ws/handover",
+			ws => (ws.data as { kind: string }).kind === "room",
+		);
+		await Bun.sleep(25);
+		expect(room.frames).toMatchObject([{
+			kind: "session:restarting",
+			reconnectWithinMs: 10_000,
+			early: true,
+			nextPath: "/ws/handover",
+			reconnectSpreadMs: 0,
+		}]);
+		expect(room.isClosed()).toBe(false);
+		expect(sidebar.frames).toEqual([]);
+		expect(agent.frames).toEqual([]);
+	} finally {
+		await server.stop(true);
+	}
 });

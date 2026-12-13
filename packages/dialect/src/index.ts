@@ -12,13 +12,16 @@ export {
 	climbsOutOfRepository,
 	COMPONENT_NAMES,
 	COMPONENTS,
+	DETAILS_HOSTS,
 	DIFF_LANGUAGE,
+	FIGURE_HOSTS,
 	HIDDEN_URL_CHARACTERS,
 	HOSTED_IMAGE_PATH,
 	IMAGE_PROTOCOLS,
 	leavesRepository,
 	LINK_PROTOCOLS,
 	lookup,
+	mayNest,
 	MERMAID_LANGUAGE,
 	SEECODE_LANGUAGE,
 	WIREFRAME_LANGUAGE,
@@ -32,13 +35,21 @@ export type { MdxChunk } from "./chunk";
 export { parse, PlanParseError } from "./parse";
 export type { ParseOptions } from "./parse";
 export { serialize } from "./serialize";
-export { assert, assertIntroducedUrls, PlanValidationError, validate } from "./validate";
+export {
+	assert,
+	assertIntroducedUrls,
+	assertUrlsKnownOrSafe,
+	PlanValidationError,
+	urlCounts,
+	validate,
+} from "./validate";
 export type { Issue, Options as ValidateOptions, Result as ValidateResult } from "./validate";
 
 export {
 	$createPlanNodes,
 	$exportBlocks,
 	$exportPlan,
+	$exportPlanBlock,
 	$exportPlanTree,
 	$importPlan,
 	exportPlan,
@@ -47,6 +58,8 @@ export {
 export type { ConvertOptions } from "./convert";
 export { plugins, registry, tablePlugin } from "./registry";
 export type { Registry } from "./registry";
+
+export { CAPTION, captionOf, FIGURE, holdsCaption, isFigureBody } from "./figure";
 
 export { calloutFoldState } from "./nodes/callout-fold";
 export {
@@ -57,6 +70,7 @@ export {
 	ColumnNode,
 	ColumnsNode,
 } from "./nodes/columns";
+export { $componentsAround, componentOf } from "./nodes/components";
 export {
 	$createCalloutNode,
 	$createTabNode,
@@ -80,16 +94,28 @@ export {
 	$isFootnoteReferenceNode,
 	$isImageNode,
 	$isMathNode,
-	CODE_WRAP,
+	CODE_NOWRAP,
 	CodeBlockNode,
-	codeWraps,
+	codeScrolls,
 	FootnoteDefinitionNode,
 	FootnoteReferenceNode,
 	ImageNode,
 	MathNode,
-	withCodeWrap,
+	withCodeScroll,
 } from "./nodes/content";
+export { $createDetailsNode, $isDetailsNode, DETAILS, DetailsNode } from "./nodes/details";
 export { $createExperimentNode, $isExperimentNode, ExperimentNode } from "./nodes/experiment";
+export {
+	$createFigureCaptionNode,
+	$createFigureNode,
+	$figureParts,
+	$isBlankCaption,
+	$isFigureBody,
+	$isFigureCaptionNode,
+	$isFigureNode,
+	FigureCaptionNode,
+	FigureNode,
+} from "./nodes/figure";
 export {
 	$createInvestigationNode,
 	$isInvestigationNode,
@@ -97,6 +123,7 @@ export {
 } from "./nodes/investigation";
 export { $createResearchNode, $isResearchNode, ResearchNode } from "./nodes/research";
 export type { SerializedResearch } from "./nodes/research";
+export { $restate, PLAN_STATES, registerStateReading } from "./nodes/states";
 
 export {
 	$createQuestionnaireNode,

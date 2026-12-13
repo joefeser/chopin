@@ -1,8 +1,11 @@
 # syntax=docker/dockerfile:1
 
 ARG BUN_VERSION=1.4.5
-# The image that runs now, so this build keeps the hashed files of the builds before it and a
-# tab left open across a deploy still finds its chunks. Without one, only this build's are served.
+# The image that runs now, by a tag (BuildKit takes no image ID in FROM), so this build keeps the
+# hashed files of the builds before it and a tab left open across a deploy still finds its chunks.
+# A first deploy passes no-previous, or nothing, and only this build's are served. The FROM below
+# reads it plainly, with no default of its own: a registry's scanner (`az acr build`) reads FROM
+# lines before the build, and can't parse a substitution with a modifier.
 ARG PREVIOUS_IMAGE=no-previous
 
 FROM oven/bun:${BUN_VERSION} AS manifests
@@ -65,16 +68,20 @@ FROM oven/bun:${BUN_VERSION} AS runtime
 WORKDIR /app
 
 RUN apt-get update \
-	&& apt-get install -y --no-install-recommends ca-certificates \
+	&& apt-get install -y --no-install-recommends ca-certificates openssl \
 	&& rm -rf /var/lib/apt/lists/* \
 	&& install -d -o bun -g bun -m 0700 /var/lib/chopin
 
 # The atomic Planner's per-document directories live under $XDG_STATE_HOME/chopin;
 # mount a volume at /var/lib/chopin to keep them.
+# Bun keeps a resolved address for 30 s; a managed PostgreSQL's failover moves its name to another
+# address, and a connection to the old one waits out its timeout, so names are resolved again
+# after 5 s.
 ENV NODE_ENV=production \
 	PORT=8787 \
 	SERVER_HOST=0.0.0.0 \
-	XDG_STATE_HOME=/var/lib/chopin
+	XDG_STATE_HOME=/var/lib/chopin \
+	BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=5
 
 COPY --from=production-dependencies --chown=bun:bun /app/node_modules ./node_modules
 COPY --from=production-dependencies --chown=bun:bun /app/apps/server/node_modules ./apps/server/node_modules

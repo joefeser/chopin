@@ -4,6 +4,8 @@
  * failed, or it finished and opened its pull requests.
  */
 
+import { RUN_REASONS } from "@chopin/protocol/reasons";
+import { chopinWords, type ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { historyFor, progressFor } from "./lifecycle";
 
 import type { BuildRequest } from "@chopin/protocol/implementation";
@@ -15,7 +17,8 @@ export type BuildEnding =
 	| { kind: "stopped"; by: string }
 	/** The agent blocked a task and ended its turn; `task` is its title when it is known. */
 	| { kind: "blocked"; task?: string; reason: string }
-	| { kind: "failed"; error: string }
+	/** `retryAt`: when the wait its agent's model provider asked for ends, where it asked for one. */
+	| { kind: "failed"; error: ClassifiedReason; retryAt?: number }
 	| { kind: "finished"; pullRequests: string[]; tasks: number }
 	/** The agent or a reviewer returned the run for changes. */
 	| { kind: "returned"; reason: string }
@@ -26,7 +29,7 @@ const UNFINISHED = "The build stopped before it finished.";
 
 /** What a person's Stop records as the build's error and its run's reason. */
 export function stoppedIn(login: string): string {
-	return `Stopped in Chopin by @${login}.`;
+	return RUN_REASONS["stopped-in-chopin"](login);
 }
 
 /** The first task the agent left blocked, with its title. */
@@ -75,7 +78,11 @@ export function buildEnding(state: LifecycleState, build: BuildRequest): BuildEn
 		if (blocked) return { kind: "blocked", ...blocked };
 	}
 	if (build.state === "failed") {
-		return { kind: "failed", error: build.error ?? "The build failed." };
+		return {
+			kind: "failed",
+			error: build.error ?? chopinWords("The build failed."),
+			...(build.retryAt !== undefined ? { retryAt: build.retryAt } : {}),
+		};
 	}
 	if (ended?.outcome.kind === "revision_requested" && ended.outcome.reason !== UNFINISHED) {
 		return { kind: "returned", reason: ended.outcome.reason };

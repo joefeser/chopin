@@ -2,14 +2,19 @@
  * Multi-document orchestration shared by the Planner's `orchestrate` host tool and MCP `orchestrate`.
  *
  * `open` creates several documents at once, each exactly as `create_document` would; `list` reads
- * each created document's state as Chopin holds it; `decisions` reads decisions across created
- * documents with status/origin filtering; `answer` answers one decision on a created document;
+ * each created document's state as Chopin holds it; `read` reads one as `read_plan` reads this
+ * one, and never writes it, since its own Planner and members edit it; `decisions` reads decisions
+ * across created documents with status/origin filtering; `answer` answers one decision on a
+ * created document;
  * `instruct` hands their Planners one instruction as the requesting person's message (starting
- * stopped Planners and steering/nudging live working Planners when supported); `build` starts
- * builds (drafting tasks first when needed) across created documents; `index` keeps a table of
- * them in this document. A document belongs here only while its stored `createdFrom` names this
- * one, in the same repository, top-level and unarchived, so orchestration is strictly contained
- * and non-transitive.
+ * stopped Planners, and interrupting a running turn no person asked for there, as Stop would, so
+ * the instruction starts next; a person's own request finishes first, with the instruction right
+ * behind it); `build` starts builds (drafting tasks first when needed) across created documents,
+ * each holding a slot on its machine or waiting in line for one; `index` keeps a table of them in
+ * this document. A document belongs here only while its stored
+ * `createdFrom` names this one, in the same repository, top-level and unarchived, so orchestration
+ * is strictly contained and non-transitive. These are separate documents, not the ones nested in
+ * this one (`parentChannelId`), which the child tools reach.
  */
 import { documentPath } from "@chopin/protocol/document-url";
 
@@ -20,6 +25,9 @@ import {
 	parseDecisionAnswerPayload,
 } from "../mcp/decisions";
 import { parseDecisionOrigin, parseDecisionStatusFilter } from "../questions/read-decisions";
+import { ArgumentError, readRange } from "./arguments";
+import { osOf } from "../experiments/needs";
+import { readableView } from "./document-ops";
 import {
 	createNewDocument,
 	MAX_INSTRUCTION_BYTES,
@@ -28,10 +36,14 @@ import {
 	writes,
 } from "./new-documents";
 
-import type { BuildRequest } from "@chopin/protocol/implementation";
+import type { BuildRequest, HeldBuild } from "@chopin/protocol/implementation";
+import type { RunnerOs } from "@chopin/protocol/pool-size";
 import type { AuthenticatedSession } from "../auth/session";
+import type { ReadRange } from "../document-reading";
+import type { Placed } from "../chat/service";
 import type { GitHubUser, Repository as GitHubRepository } from "../github/client";
 import type { InvokePlannerError } from "../mcp";
+import type { LetGo } from "../chat/message-queue";
 import type {
 	AnswerDecisionOutcome,
 	AnswerDecisionRefusal,
@@ -47,9 +59,10 @@ import type {
 	ReadDecisionsResult,
 } from "../questions/read-decisions";
 import type { DecisionAnswerValue } from "../questions/service-submit";
+import type { Plan } from "../plan/service";
 import type { ChannelRecord } from "../storage/model";
 import type { UnapprovedDecision } from "../tasks/open-decisions";
-import type { StartPlanBuildInput, StartPlanBuildResult } from "../tasks/start-build";
+import type { BuildWaiting, StartPlanBuildInput, StartPlanBuildResult } from "../tasks/start-build";
 import type {
 	NewDocumentArguments,
 	NewDocumentDeps,
@@ -64,10 +77,16 @@ export const MAX_OPEN = 20;
 export const MAX_CREATED = 200;
 /** How many documents are created, inspected, instructed, or built at once. */
 const CONCURRENCY = 4;
+/**
+ * How long `instruct` waits to hear that an instruction placed to start next has started: the turn
+ * it stopped, or found ending, has to end first, and a machine has 10 seconds to end a stopped one.
+ */
+export const INTERRUPT_MS = 30_000;
 
 export const ORCHESTRATE_OPERATIONS = [
 	"open",
 	"list",
+	"read",
 	"decisions",
 	"answer",
 	"instruct",
@@ -78,6 +97,7 @@ export const ORCHESTRATE_OPERATIONS = [
 export type OrchestrateArguments =
 	| { operation: "open"; documents: NewDocumentArguments[] }
 	| { operation: "list" }
+	| ({ operation: "read"; target: string } & ReadRange)
 	| {
 		operation: "decisions";
 		targets?: string[];
@@ -103,12 +123,21 @@ export const ORCHESTRATE_SCHEMA = {
 			type: "string",
 			enum: [...ORCHESTRATE_OPERATIONS],
 			description: "`open` creates documents from `documents`; `list` reports every document "
-				+ "this one created, with its Planner, open Decisions and build; `decisions` reads "
-				+ "decisions across created documents with optional status/origin filters; `answer` "
+				+ "this one created, with its OS (`os`), its Planner, plan state (draft or ready, with its reason), "
+				+ "open Decisions and build; `read` reads one "
+				+ "created `target` (its revision, addressable blocks, decisions, accepted comments and "
+				+ "source, in parts) without changing it; `decisions` reads decisions across created "
+				+ "documents with optional status/origin filters; `answer` "
 				+ "answers one decision on a created `target` document; `instruct` sends `instruction` "
-				+ "to their Planners (starting stopped Planners and steering/nudging live working "
-				+ "Planners when supported); `build` starts builds (drafting tasks first when needed) "
-				+ "across created documents; `index` writes or refreshes their table in this document.",
+				+ "to their Planners as the person's message (a stopped or idle Planner starts on it; a "
+				+ "turn no person asked for there is stopped, as Stop would, and the instruction starts "
+				+ "next; a person's own request there, or an earlier instruction from this document, "
+				+ "finishes first, with the instruction right behind it); `build` starts builds of every "
+				+ "ready created document (drafting tasks first when needed) and refuses each draft one "
+				+ "`not-ready` with its reason: each is `started` on a slot of its "
+				+ "machine, which runs as many builds at once as its owner allows, or `queued` with its "
+				+ "`position` in line on that `machine`, and starts by itself when a slot frees; `index` "
+				+ "writes or refreshes their table in this document.",
 		},
 		documents: {
 			type: "array",
@@ -116,7 +145,7 @@ export const ORCHESTRATE_SCHEMA = {
 			maxItems: MAX_OPEN,
 			items: NEW_DOCUMENT_SCHEMA,
 			description: "For `open` only: each new document, exactly as `create_document` takes it, "
-				+ "with its own idempotencyKey.",
+				+ "with its own idempotencyKey and its own `os` (linux unless it says windows).",
 		},
 		instruction: {
 			type: "string",
@@ -145,7 +174,19 @@ export const ORCHESTRATE_SCHEMA = {
 		target: {
 			type: "string",
 			minLength: 1,
-			description: "For `answer` only: the created document containing the decision, by id or url.",
+			description: "For `read` and `answer`: one created document, by the id or url `list` "
+				+ "gives.",
+		},
+		offset: {
+			type: "integer",
+			minimum: 1,
+			description: "For `read` only: first line to read, from 1.",
+		},
+		limit: { type: "integer", minimum: 1, description: "For `read` only: most lines to read." },
+		column: {
+			type: "integer",
+			minimum: 1,
+			description: "For `read` only: character in line `offset` to start at.",
 		},
 		decisionId: {
 			type: "string",
@@ -205,6 +246,7 @@ export const ORCHESTRATE_SCHEMA = {
 const FIELDS: Record<OrchestrateArguments["operation"], string[]> = {
 	open: ["documents"],
 	list: [],
+	read: ["target", "offset", "limit", "column"],
 	decisions: ["targets", "status", "origin"],
 	answer: [
 		"target",
@@ -291,6 +333,20 @@ export function orchestrateArguments(raw: unknown): OrchestrateArguments {
 			...(origin ? { origin } : {}),
 		};
 	}
+	if (op === "read") {
+		if (typeof args.target !== "string" || !args.target.trim()) {
+			throw new Error("read needs a target document id or url");
+		}
+		let { operation: _, target, ...range } = args;
+		let { offset, limit, column } = readRange(range, "orchestrate read");
+		return {
+			operation: op,
+			target,
+			...(offset !== undefined ? { offset } : {}),
+			...(limit !== undefined ? { limit } : {}),
+			...(column !== undefined ? { column } : {}),
+		};
+	}
 	if (op === "answer") {
 		if (typeof args.target !== "string" || !args.target.trim()) {
 			throw new Error("answer needs a target document id or url");
@@ -337,9 +393,21 @@ export type CreatedDocumentState = {
 	id: string;
 	title: string;
 	url: string;
+	/** The OS its Planner runs on, fixed from its creation. */
+	os: RunnerOs;
 	planner: PlannerState;
 	openDecisions: number;
 	build: BuildState;
+	/** Whether its plan is a draft or ready to build, once it was ever marked. */
+	planState?: CreatedPlanState;
+};
+
+/** A created document's plan state as `list` gives it: ready only for its current revision. */
+export type CreatedPlanState = {
+	state: "draft" | "ready";
+	reason: string;
+	revision: number;
+	changedSince?: { readyRevision: number; currentRevision: number };
 };
 
 /** Whether a build of the document runs now, else whether one delivered, else how the last ended. */
@@ -372,7 +440,7 @@ export type OrchestrateWriteAuthority =
 		repository: GitHubRepository;
 		session?: AuthenticatedSession;
 	}
-	| { ok: false; reason: "sign-in-required" | "repository-forbidden" };
+	| { ok: false; reason: "sign-in-required" | "repository-forbidden" | "turn-required" };
 
 export type OrchestrateAnswerInput = {
 	channel: ChannelRecord;
@@ -390,6 +458,13 @@ export type OrchestrateDeps = NewDocumentDeps & {
 	createdFrom: (sourceId: string, limit: number) => Promise<ChannelRecord[]>;
 	planner: (channelId: string) => PlannerState;
 	build: (channelId: string) => Promise<BuildState>;
+	/** A created document's plan state, or nothing when its plan was never marked. */
+	planState?: (channelId: string) => Promise<CreatedPlanState | undefined>;
+	/**
+	 * Holds a created document's plan open while `action` reads it, under the same hold its archive
+	 * and delete take, so what `action` finds stored about it holds while it runs.
+	 */
+	holdPlan?: <T>(channelId: string, action: (plan: Plan) => Promise<T>) => Promise<T>;
 	/** Reads decisions for one created document with optional status/origin filter. */
 	decisions?: (channelId: string, filter?: DecisionFilter) => Promise<ReadDecisionsResult>;
 	/** Settles one decision on a created document through the shared durable answer core. */
@@ -397,10 +472,18 @@ export type OrchestrateDeps = NewDocumentDeps & {
 	/** Starts (or drafts-then-starts, retries, or rebuilds) a created document's build. */
 	startBuild?: (input: StartPlanBuildInput) => Promise<StartPlanBuildResult>;
 	/**
+	 * Now on the database's clock: a build's start, read before its caller is authorized, so signing
+	 * them out everywhere after that refuses it. Read as each build is queued where not given.
+	 */
+	now?: () => Promise<Date>;
+	/** A person's sign-out generation now, read with `now` (`signOutGeneration`). */
+	signOutGeneration?: (userId: string) => Promise<number>;
+	/**
 	 * Optional caller write authorization override (used by MCP callers authenticated via bearer or
 	 * launch token rather than a browser login). Defaults to `deps.login` + `deps.repository`.
+	 * `build` when what it authorizes starts builds, which are new work.
 	 */
-	authorize?: (source: ChannelRecord) => Promise<OrchestrateWriteAuthority>;
+	authorize?: (source: ChannelRecord, purpose?: "build") => Promise<OrchestrateWriteAuthority>;
 	/**
 	 * Optional document creation override (used by MCP callers creating via bearer token without
 	 * requiring a browser login). Defaults to `createNewDocument(deps, ...)`.
@@ -418,7 +501,12 @@ export type OrchestrateRequest = Omit<NewDocumentRequest, "arguments"> & {
 type Instructed =
 	& Pick<CreatedDocumentState, "id" | "title" | "url">
 	& (
-		| { started: true; steered?: true }
+		/** `interrupted`: a running turn no person asked for there was stopped for it. */
+		| { started: true; interrupted?: true }
+		/** It starts once the person's own request, or earlier instruction, ahead of it ends. */
+		| { started: false; queued: true; message: string }
+		/** In the slot to start next, behind a turn that has not ended yet. */
+		| { started: false; pending: true; reason: "interrupt-pending"; message: string }
 		| { started: false; reason: string; message?: string }
 	);
 
@@ -430,8 +518,12 @@ export type OrchestratedDocumentDecisions = Pick<CreatedDocumentState, "id" | "t
 export type OrchestratedBuildOutcome =
 	& Pick<CreatedDocumentState, "id" | "title" | "url">
 	& (
-		| { status: "started" | "already-building" | "rebuilding"; build: BuildRequest }
+		| { status: "started"; build: BuildRequest }
+		| ({ status: "queued"; build: BuildRequest } & BuildWaiting)
+		| ({ status: "already-building" | "rebuilding"; build: BuildRequest } & Partial<BuildWaiting>)
 		| { status: "drafting"; planRevision: number }
+		/** Its session isn't running: kept until it runs, then drafted and built. */
+		| { status: "held"; held: HeldBuild }
 		| {
 			status: "refused";
 			reason: string;
@@ -453,6 +545,14 @@ export type OrchestrateResult =
 		next: string;
 	}
 	| { ok: true; operation: "list"; documents: CreatedDocumentState[]; index?: IndexOutcome }
+	| (
+		& {
+			ok: true;
+			operation: "read";
+			target: Pick<CreatedDocumentState, "id" | "title" | "url">;
+		}
+		& Record<string, unknown>
+	)
 	| {
 		ok: true;
 		operation: "decisions";
@@ -494,9 +594,13 @@ const REFUSALS: Record<string, string> = {
 	"sign-in-required": "The person who asked has no live Chopin login in a browser, so their "
 		+ "access can't be checked. Ask them to open Chopin and try again.",
 	"repository-forbidden": "The person who asked can't write to this repository.",
+	"turn-required": "This call is no longer made in a Planner turn Chopin can name a person for, so "
+		+ "it can only read. Make it from within a turn.",
 	"document-unavailable": "This document is archived, deleted or closing.",
 	"nothing-created": "No document was created from this one.",
-	"target-not-created": "The target document was not created from this document.",
+	"target-not-created": "The target is not one of the documents this one created, or it was "
+		+ "archived.",
+	"read-unavailable": "Reading created documents is unavailable in this environment.",
 	"decisions-unavailable": "Decision reading is unavailable in this environment.",
 	"answer-unavailable": "Decision answering is unavailable in this environment.",
 	"builds-unavailable": "Starting builds is unavailable in this environment.",
@@ -572,14 +676,19 @@ async function states(
 	deps: OrchestrateDeps,
 	source: ChannelRecord,
 ): Promise<CreatedDocumentState[]> {
-	return Promise.all((await created(deps, source)).map(async channel => ({
-		id: channel.id,
-		title: channel.title,
-		url: url(deps, channel),
-		planner: deps.planner(channel.id),
-		openDecisions: channel.unansweredDecisions,
-		build: await deps.build(channel.id),
-	})));
+	return Promise.all((await created(deps, source)).map(async channel => {
+		let planState = await deps.planState?.(channel.id);
+		return {
+			id: channel.id,
+			title: channel.title,
+			url: url(deps, channel),
+			os: osOf(channel.needs),
+			planner: deps.planner(channel.id),
+			openDecisions: channel.unansweredDecisions,
+			build: await deps.build(channel.id),
+			...(planState ? { planState } : {}),
+		};
+	}));
 }
 
 /** Whether `wanted`, an id or a url, names `channel`. */
@@ -593,8 +702,9 @@ async function authorizeWrite(
 	deps: OrchestrateDeps,
 	request: OrchestrateRequest,
 	source: ChannelRecord,
+	purpose?: "build",
 ): Promise<OrchestrateWriteAuthority> {
-	if (deps.authorize) return deps.authorize(source);
+	if (deps.authorize) return deps.authorize(source, purpose);
 	let { creator } = request;
 	let login = await deps.login(creator.userId, creator.claimantSessionId);
 	if (!login || login.user.id !== creator.userId) {
@@ -642,6 +752,37 @@ async function listDecisions(
 		operation: "decisions",
 		documents,
 		...(unknown?.length ? { unknown } : {}),
+	};
+}
+
+async function readTarget(
+	deps: OrchestrateDeps,
+	source: ChannelRecord,
+	args: Extract<OrchestrateArguments, { operation: "read" }>,
+): Promise<OrchestrateResult> {
+	if (!deps.holdPlan) return refused("read-unavailable");
+	let target = (await created(deps, source)).find(channel => names(deps, channel, args.target));
+	if (!target) return refused("target-not-created");
+	let { operation: _, target: __, ...range } = args;
+	let id = target.id;
+	let view: Record<string, unknown> | undefined;
+	try {
+		view = await deps.holdPlan(id, async plan => {
+			let current = await deps.channel(id);
+			if (!current || current.archivedAt || deps.deleting(id)) return undefined;
+			return readableView(plan, range);
+		});
+	} catch (err) {
+		if (err instanceof ArgumentError) return refused("invalid-range", err.message);
+		console.error("[orchestrate] reading a created document failed:", err);
+		return refused("document-unavailable", "The target document can't be read now.");
+	}
+	if (!view) return refused("target-not-created");
+	return {
+		ok: true,
+		operation: "read",
+		target: { id, title: target.title, url: url(deps, target) },
+		...view,
 	};
 }
 
@@ -708,39 +849,134 @@ async function instruct(
 		name: auth.repository.name,
 		defaultBranch: auth.repository.defaultBranch,
 	};
-	let documents = await bounded(chosen, async (channel): Promise<Instructed> => {
-		let shown = { id: channel.id, title: channel.title, url: url(deps, channel) };
-		if (request.signal?.aborted) return { ...shown, started: false, reason: "cancelled" };
-		let wasWorking = deps.planner(channel.id) === "working";
-		let code: InvokePlannerError | undefined;
-		try {
-			code = await deps.invoke({
-				channel,
-				repository: hosted,
-				user: auth.user,
-				...(auth.session ? { session: auth.session } : {}),
-				instruction: args.instruction,
-			});
-		} catch (err) {
-			console.error("[chat] instructing a created document's Planner failed:", err);
-			code = "planner-unavailable";
-		}
-		if (!code) {
-			return { ...shown, started: true, ...(wasWorking ? { steered: true as const } : {}) };
-		}
-		let message = await deps.refusal?.(code, channel, shown.url);
-		return { ...shown, started: false, reason: code, ...(message ? { message } : {}) };
-	});
+	let placing = await bounded(
+		chosen,
+		async (channel): Promise<{ outcome: Promise<Instructed> }> => {
+			let shown = { id: channel.id, title: channel.title, url: url(deps, channel) };
+			if (request.signal?.aborted) return known({ ...shown, started: false, reason: "cancelled" });
+			let placed = undefined as Placed | undefined;
+			let code: InvokePlannerError | undefined;
+			try {
+				code = await deps.invoke({
+					channel,
+					repository: hosted,
+					user: auth.user,
+					...(auth.session ? { session: auth.session } : {}),
+					instruction: args.instruction,
+					orchestrated: {
+						source: source.id,
+						from: source.title,
+						interrupt: where => placed = where,
+					},
+				});
+			} catch (err) {
+				console.error("[chat] instructing a created document's Planner failed:", err);
+				code = "planner-unavailable";
+			}
+			if (code === "planner-busy" || code === "queue-full") {
+				return known({ ...shown, started: false, reason: code, message: TOO_MUCH_WAITING });
+			}
+			if (code) {
+				let message = await deps.refusal?.(code, channel, shown.url);
+				return known({ ...shown, started: false, reason: code, ...(message ? { message } : {}) });
+			}
+			if (placed?.kind === "queued") {
+				let message = placed.behind
+					? `Its Planner is answering @${placed.behind} first; the instruction starts right after.`
+					: "Its Planner finishes an earlier instruction first; this one starts right after it.";
+				return known({ ...shown, started: false, queued: true, message });
+			}
+			if (placed?.kind === "restarting") {
+				return known({ ...shown, started: false, queued: true, message: RESTARTING });
+			}
+			if (!placed) return known({ ...shown, started: true });
+			let next = placed;
+			// Waited for together once every document has its instruction, so one slow turn holds none.
+			return {
+				outcome: within(next.started, INTERRUPT_MS, request.signal).then((began): Instructed => {
+					if (began === true) {
+						return { ...shown, started: true, ...(next.interrupted ? { interrupted: true } : {}) };
+					}
+					// Saved in line, it starts when the document's Chat opens again: nothing to send again.
+					if (began === "kept") {
+						return { ...shown, started: false, queued: true, message: LET_GO.kept };
+					}
+					if (began !== undefined) {
+						return {
+							...shown,
+							started: false,
+							reason: "planner-unavailable",
+							message: LET_GO[began],
+						};
+					}
+					return {
+						...shown,
+						started: false,
+						pending: true,
+						reason: "interrupt-pending",
+						message: next.interrupted ? STOPPED_TURN_ENDING : CURRENT_WORK_ENDING,
+					};
+				}),
+			};
+		},
+	);
+	let documents = await Promise.all(placing.map(document => document.outcome));
 	return {
 		ok: true,
 		operation: "instruct",
 		documents,
 		...(unknown?.length ? { unknown } : {}),
-		next: "Each started or steered Planner runs on its own; this turn need not wait for them. "
-			+ "Tell the person which started or received the nudge, with their links, and why any "
-			+ "did not. A Planner refused as busy (on a non-steerable harness) can be instructed "
-			+ "again once its turn ends.",
+		next: "Each started Planner runs on its own; this turn need not wait for them. `interrupted` "
+			+ "means a turn no person asked for there was stopped for the instruction. `queued` means "
+			+ "it waits in that document's line: its Planner finishes a person's own request, or an "
+			+ "earlier instruction, first and starts this one right after, or Chopin is restarting and "
+			+ "the server that takes over starts it. `pending` means the turn ahead of it has not ended yet, and it "
+			+ "starts as soon as that turn does. None of those needs instructing again. Tell the "
+			+ "person which started, were queued or are pending, with their links, and why any did not.",
 	};
+}
+
+const TOO_MUCH_WAITING = "Its Planner has too much waiting already to take another instruction "
+	+ "now.";
+/** What an instruction that reached a server on its way out is told. */
+const RESTARTING = "Chopin is restarting. The instruction waits in that document's line, and the "
+	+ "server that takes over starts it.";
+/** What an instruction that left the line before it started is told, by why it left. */
+const LET_GO: Record<LetGo, string> = {
+	archived: "Its document was archived before the instruction started; its Chat says it was not "
+		+ "read.",
+	deleted: "Its document was deleted before the instruction started.",
+	access: "Its person can no longer edit that document, so the instruction was not started; its "
+		+ "Chat says why.",
+	removed: "It was taken out of that document's line before it started.",
+	kept: "Its start could not be saved, so it stays in that document's line, and starts when its "
+		+ "Chat opens again.",
+	closed: "Its document closed before the instruction started. It is in that document's Chat, "
+		+ "unread.",
+};
+const STOPPED_TURN_ENDING = "Its Planner's turn was stopped for the instruction but has not "
+	+ "ended yet. The instruction is in that document's Chat and starts as soon as the stopped turn "
+	+ "finishes.";
+const CURRENT_WORK_ENDING = "Its Planner is finishing its current work. The instruction is in "
+	+ "that document's Chat and starts as soon as that work finishes.";
+
+/** An outcome `instruct` knows at once, in the shape it waits on. */
+function known(outcome: Instructed): { outcome: Promise<Instructed> } {
+	return { outcome: Promise.resolve(outcome) };
+}
+
+/** `promise`'s value, or undefined once `ms` pass or `signal` aborts first. */
+function within<T>(promise: Promise<T>, ms: number, signal?: AbortSignal): Promise<T | undefined> {
+	let bounded = Promise.withResolvers<T | undefined>();
+	let timer = setTimeout(() => bounded.resolve(undefined), ms);
+	let abort = () => bounded.resolve(undefined);
+	signal?.addEventListener("abort", abort, { once: true });
+	if (signal?.aborted) abort();
+	void promise.then(bounded.resolve, abort);
+	return bounded.promise.finally(() => {
+		clearTimeout(timer);
+		signal?.removeEventListener("abort", abort);
+	});
 }
 
 async function buildTargets(
@@ -756,7 +992,11 @@ async function buildTargets(
 	let chosen = args.targets
 		? all.filter(channel => args.targets!.some(wanted => names(deps, channel, wanted)))
 		: all;
-	let auth = await authorizeWrite(deps, request, source);
+	// Asked for as of now, before the caller is authorized: signing them out everywhere from then
+	// on refuses the builds.
+	let asked = await deps.now?.();
+	let generation = asked && await deps.signOutGeneration?.(request.creator.userId);
+	let auth = await authorizeWrite(deps, request, source, "build");
 	if (!auth.ok) return refused(auth.reason);
 	let hosted: HostedRepository = {
 		id: auth.repository.id,
@@ -780,6 +1020,10 @@ async function buildTargets(
 					: {}),
 				...(args.retry !== undefined ? { retry: args.retry } : {}),
 				...(args.rebuild !== undefined ? { rebuild: args.rebuild } : {}),
+				// Its person's, as authorized: only theirs counts from before that.
+				...(asked && auth.user.id === request.creator.userId
+					? { asked, ...(generation === undefined ? {} : { signOutGeneration: generation }) }
+					: {}),
 			});
 		} catch (err) {
 			console.error("[chat] building a created document failed:", err);
@@ -788,9 +1032,7 @@ async function buildTargets(
 		if (outcome.status === "drafting") {
 			return { ...shown, status: "drafting", planRevision: outcome.planRevision };
 		}
-		if (outcome.status !== "refused") {
-			return { ...shown, status: outcome.status, build: outcome.build };
-		}
+		if (outcome.status !== "refused") return { ...shown, ...outcome };
 		return {
 			...shown,
 			status: "refused",
@@ -810,8 +1052,9 @@ async function buildTargets(
 		documents,
 		...(unknown?.length ? { unknown } : {}),
 		...(index.state === "absent" ? {} : { index }),
-		next: "Tell the person which documents started building, are drafting tasks first, were "
-			+ "already building, or were refused, with their links.",
+		next: "Tell the person which documents started building, wait in line for a build slot on "
+			+ "their machine (each starts by itself as one finishes; say its position), are drafting "
+			+ "tasks first, were already building, or were refused, with their links.",
 	};
 }
 
@@ -842,6 +1085,7 @@ export async function orchestrate(
 				+ "twice.",
 		};
 	}
+	if (args.operation === "read") return readTarget(deps, source, args);
 	if (args.operation === "decisions") return listDecisions(deps, source, args);
 	if (args.operation === "answer") return answerTarget(deps, request, source, args);
 	if (args.operation === "instruct") return instruct(deps, request, source, args);

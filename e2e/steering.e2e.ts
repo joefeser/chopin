@@ -1,9 +1,9 @@
 /**
- * Nothing is held for the Planner. A message to Chopin while its turn runs is in the Chat at once
- * and given to that turn, which reads it at its next step; where the turn cannot take it, or the
- * machine is away, the message says "Couldn't send" and nothing was kept. `HARNESS=remote` needs a
- * server of its own, started here against a database of its own, and a machine that is a client of
- * the agent connection.
+ * A person can always send to Chopin while it works. A message to Chopin while its turn runs is in
+ * the Chat at once and given to that turn, which reads it at its next step; where the turn cannot
+ * take it, it waits in line, Queued, and starts a turn of its own; where the machine is away, the
+ * message says why and nothing was kept. `HARNESS=remote` needs a server of its own, started here
+ * against a database of its own, and a machine that is a client of the agent connection.
  */
 import { spawn } from "node:child_process";
 
@@ -12,6 +12,7 @@ import { SQL } from "bun";
 import { connectAgent } from "../packages/agent-link/src/client";
 import { finishTurn } from "../apps/server/src/testing/agent-link";
 import { sessionContextOf } from "../apps/server/src/chat/session-context";
+import { isSafeProcessGroupId, signalProcessGroup } from "../scripts/process-group";
 import { chatInput, expectChatValue, fillChat } from "./chat-input";
 import { createChannel, registerTestDatabase, seedChannel } from "./database";
 import { authenticate, expect, ready, roomPath, test } from "./room";
@@ -21,11 +22,11 @@ import { HOST, ROOT } from "./servers";
 import type { Browser, Locator, Page } from "@playwright/test";
 import type { AgentClient, AgentHandlers } from "../packages/agent-link/src/client";
 
-const PORT = e2ePort(8798);
+const PORT = e2ePort("steering");
 const ORIGIN = `http://${HOST}:${PORT}`;
 const DATABASE = e2eDatabaseName("chopin_steering");
 const HANDLE = "mona";
-const CANNOT = "chopin can't take messages while it works on this machine. Stop it to ask now.";
+const NO_MACHINE = "No machine for this session yet, so this message wasn't sent.";
 
 function databaseUrls() {
 	let cluster = new URL(
@@ -125,9 +126,9 @@ async function remoteServer(database: string) {
 
 test.afterEach(async () => {
 	for (let child of processes.splice(0)) {
-		if (child.exitCode !== null || child.pid === undefined) continue;
+		if (child.exitCode !== null || !isSafeProcessGroupId(child.pid)) continue;
 		let exit = new Promise<void>(resolve => child.once("close", () => resolve()));
-		process.kill(-child.pid, "SIGTERM");
+		signalProcessGroup(child.pid, "SIGTERM");
 		await exit;
 	}
 });
@@ -185,7 +186,15 @@ function speak(context: Parameters<AgentHandlers["turn"]>[0], id: string, text: 
  */
 async function machine(
 	room: string,
-	options: { steers?: boolean; holdJob?: boolean } = { steers: true },
+	options: {
+		steers?: boolean;
+		holdJob?: boolean;
+		/**
+		 * Runs each turn on its own person's AI accounts (`ai-credentials` and `turn-launches`), so a
+		 * teammate's turns run on it too; without it only its owner's do.
+		 */
+		ownAccounts?: boolean;
+	} = { steers: true },
 ) {
 	let prompts: string[] = [];
 	/** When each prompt in `prompts` reached the machine. */
@@ -198,6 +207,7 @@ async function machine(
 	let arrived = Promise.withResolvers<void>();
 	let released = Promise.withResolvers<void>();
 	let handlers: AgentHandlers = {
+		...(options.ownAccounts ? { ai() {} } : {}),
 		async turn(context) {
 			// Chopin's own upkeep of the document runs through the same Planner; it is not a message.
 			// With `holdJob` the first one works until it is stopped, as a slow title would.
@@ -406,7 +416,9 @@ test("a message to a machine that is away is refused with the draft kept, nothin
 	// the draft so nothing is lost.
 	await say(page, "outline the plan");
 	let refusal = chat(page).locator("[data-quiet-note]");
-	await expect(refusal).toContainText("No machine is connected, so this message wasn't sent.");
+	await expect(refusal).toContainText(
+		"No machine for this session yet, so this message wasn't sent.",
+	);
 	await expect(refusal.getByRole("button", { name: "How to fix" })).toBeVisible();
 	await expectChatValue(input, "@chopin outline the plan");
 	await expect(message(page, "outline the plan")).toHaveCount(0);
@@ -506,7 +518,7 @@ test("a reply in a thread from someone with no AI account is refused where only 
 test("a Retry refused because its sender no longer has an AI account keeps the failed reply, says why and points to AI accounts", async ({ browser, page }) => {
 	test.setTimeout(120_000);
 	let room = await open(page);
-	let planner = await machine(room);
+	let planner = await machine(room, { steers: true, ownAccounts: true });
 	let other = await teammate(browser, room, "no-copilot-ana");
 	let key = `${ORIGIN}/api/ai/credentials/openai`;
 	try {
@@ -517,7 +529,8 @@ test("a Retry refused because its sender no longer has an AI account keeps the f
 		expect(added.ok()).toBe(true);
 		await say(other, "FAIL the outline");
 		let failure = chat(other).locator('[data-slot="error-state"]');
-		await expect(failure).toContainText("The provider went away.");
+		// The machine's words for the failure are told by their kind, never as written.
+		await expect(failure).toContainText("The model or its provider failed for another reason.");
 		let retry = failure.getByRole("button", { name: "Retry", exact: true });
 		await expect(retry).toBeVisible();
 
@@ -550,7 +563,9 @@ test("alone, a message without the mention is Chopin's: refused while no machine
 	await fillChat(input, "outline the plan");
 	await input.press("Enter");
 	let refusal = chat(page).locator("[data-quiet-note]");
-	await expect(refusal).toContainText("No machine is connected, so this message wasn't sent.");
+	await expect(refusal).toContainText(
+		"No machine for this session yet, so this message wasn't sent.",
+	);
 	await expectChatValue(input, "outline the plan");
 	await expect(sent("outline the plan")).toHaveCount(0);
 
@@ -615,7 +630,7 @@ test("when a newer draft is already in the composer, a refused earlier message o
 	await expect(sent).toHaveCount(0);
 });
 
-test("a machine that takes no message mid-run refuses one sent while it works, keeps the draft, and Stop then Send starts a turn", async ({ page }) => {
+test("a machine that takes no message mid-run keeps one sent while it works in line, shows it Queued, and starts its own turn when the running one ends", async ({ page }) => {
 	test.setTimeout(90_000);
 	let room = await open(page);
 	let planner = await machine(room, { steers: false });
@@ -624,22 +639,81 @@ test("a machine that takes no message mid-run refuses one sent while it works, k
 		await say(page, "outline the plan");
 		await expect(READING(page)).toBeVisible();
 		await say(page, "and cover the rollback too");
-		let refusal = chat(page).locator("[data-quiet-note]");
-		await expect(refusal).toContainText(CANNOT);
-		await expectChatValue(input, "@chopin and cover the rollback too");
-		await expect(message(page, "cover the rollback too")).toHaveCount(0);
+		let waiting = message(page, "cover the rollback too");
+		await expect(waiting).toHaveCount(1);
+		await expectChatValue(input, "");
+		await expect(waiting.locator('[data-chat-queued="waiting"] [aria-hidden]')).toHaveText(
+			"Queued 1st in line",
+		);
+		await expect(chat(page).locator("[data-quiet-note]")).toHaveCount(0);
+		await expect(waiting.locator("[data-chat-failed]")).toHaveCount(0);
 		expect(planner.steered).toEqual([]);
 		expect(planner.prompts).toHaveLength(1);
 
-		// Stop is how to ask now; the turn ends, the button becomes Send, and the kept draft starts a turn.
-		await chat(page).getByRole("button", { name: "Stop generating" }).click();
-		await expect.poll(planner.aborted).toBe(1);
-		await chat(page).getByRole("button", { name: "Send message" }).click();
+		// Still waiting, once, after a reload: it was kept with its place.
+		await page.reload();
+		await ready(page);
+		await expect(waiting.locator('[data-chat-queued="waiting"] [aria-hidden]')).toHaveText(
+			"Queued 1st in line",
+		);
+
+		// The running turn ends; the waiting message starts its own, and says when it did.
+		planner.release();
 		await expect.poll(() => planner.prompts.length).toBe(2);
 		expect(planner.prompts[1]).toContain("cover the rollback too");
-		await expect(refusal).toHaveCount(0);
-		await expectChatValue(input, "");
+		await expect(waiting.locator('[data-chat-queued="started"]')).toContainText("Started");
+		await expect(chat(page).getByText(/did not read/)).toHaveCount(0);
+	} finally {
+		await planner.client.detach();
+	}
+});
+
+test("its sender edits a queued message in place and takes another out of the line, and the edited words start the next turn", async ({ page }) => {
+	test.setTimeout(90_000);
+	let room = await open(page);
+	let planner = await machine(room, { steers: false });
+	try {
+		await say(page, "outline the plan");
+		await expect(READING(page)).toBeVisible();
+		await say(page, "first ask");
+		await say(page, "second ask");
+		let first = message(page, "first ask");
+		let second = message(page, "second ask");
+		await expect(first.locator('[data-chat-queued="waiting"] [aria-hidden]')).toHaveText(
+			"Queued 1st in line",
+		);
+		await expect(second.locator('[data-chat-queued="waiting"] [aria-hidden]')).toHaveText(
+			"Queued 2nd in line",
+		);
+
+		// Edit opens the words in place; Enter saves them and keeps the place in line.
+		await first.hover();
+		await first.getByRole("button", { name: "Message actions" }).click();
+		await page.getByRole("menu", { name: "Message actions" }).getByRole("menuitem", {
+			name: "Edit",
+		}).click();
+		let field = chat(page).getByRole("textbox", { name: "Edit your queued message" });
+		await expect(field).toHaveValue("first ask");
+		await field.fill("first ask, sharper");
+		await field.press("Enter");
+		let edited = message(page, "first ask, sharper");
+		await expect(edited.locator('[data-chat-queued="waiting"] [aria-hidden]')).toHaveText(
+			"Queued 1st in line edited",
+		);
+
+		// Remove from queue takes the second out of the line and the transcript.
+		await second.hover();
+		await second.getByRole("button", { name: "Message actions" }).click();
+		await page.getByRole("menu", { name: "Message actions" }).getByRole("menuitem", {
+			name: "Remove from queue",
+		}).click();
+		await expect(second).toHaveCount(0);
+
 		planner.release();
+		await expect.poll(() => planner.prompts.length).toBe(2);
+		expect(planner.prompts[1]).toContain("first ask, sharper");
+		await page.waitForTimeout(500);
+		expect(planner.prompts).toHaveLength(2);
 	} finally {
 		await planner.client.detach();
 	}
@@ -648,62 +722,83 @@ test("a machine that takes no message mid-run refuses one sent while it works, k
 test("chopin's note only one person sees stays at its own time, above what is said after it", async ({ browser, page }) => {
 	test.setTimeout(120_000);
 	let room = await open(page);
-	let planner = await machine(room, { steers: false });
 	let other = await teammate(browser, room, "hubot");
-	try {
-		await say(page, "outline the plan");
-		await expect(READING(page)).toBeVisible();
-		await say(page, "and cover the rollback too");
-		let refusal = chat(page).locator("[data-quiet-note]");
-		await expect(refusal).toContainText(CANNOT);
+	// No machine is connected to take it: chopin says so in a row only this person sees.
+	await say(page, "outline the plan");
+	let refusal = chat(page).locator("[data-quiet-note]");
+	await expect(refusal).toContainText(NO_MACHINE);
 
-		// A later second than the note's, so that the order is the note's time and not a tie.
-		await page.waitForTimeout(1_100);
-		let otherInput = chatInput(other);
-		await fillChat(otherInput, "sounds good to me");
-		await otherInput.press("Enter");
-		let later = chat(page).locator("[data-chat-message-id]").filter({
-			hasText: "sounds good to me",
-		});
-		await expect(later).toHaveCount(1);
-		await expect(refusal).toHaveCount(1);
-		let noteFirst = await refusal.evaluate(
-			(note, after) =>
-				!!(note.compareDocumentPosition(after as Node) & Node.DOCUMENT_POSITION_FOLLOWING),
-			await later.elementHandle(),
-		);
-		expect(noteFirst).toBe(true);
-		planner.release();
-	} finally {
-		await planner.client.detach();
-	}
+	// A later second than the note's, so that the order is the note's time and not a tie.
+	await page.waitForTimeout(1_100);
+	let otherInput = chatInput(other);
+	await fillChat(otherInput, "sounds good to me");
+	await otherInput.press("Enter");
+	let later = chat(page).locator("[data-chat-message-id]").filter({
+		hasText: "sounds good to me",
+	});
+	await expect(later).toHaveCount(1);
+	await expect(refusal).toHaveCount(1);
+	let noteFirst = await refusal.evaluate(
+		(note, after) =>
+			!!(note.compareDocumentPosition(after as Node) & Node.DOCUMENT_POSITION_FOLLOWING),
+		await later.elementHandle(),
+	);
+	expect(noteFirst).toBe(true);
 });
 
-test("two people steer one turn: each message is in both Chats at once and the turn reads both, in the order they were sent", async ({ browser, page }) => {
+test("two people during one turn: the teammate's message is in both Chats at once, never reaches the turn that runs on another's accounts, and starts a turn of its own on theirs", async ({ browser, page }) => {
 	test.setTimeout(120_000);
 	let room = await open(page);
-	let planner = await machine(room);
-	let other = await teammate(browser, room, "hubot");
+	let planner = await machine(room, { steers: true, ownAccounts: true });
+	// A teammate whose own Copilot lists models, which their turn runs on.
+	let other = await teammate(browser, room, "copilot-lister-hubot");
 	try {
 		await say(page, "outline the plan");
 		await expect(READING(page)).toBeVisible();
 		await expect(READING(other)).toBeVisible();
 
 		await say(other, "keep it short");
-		// In both Chats at once, from the teammate, with nothing waiting on either.
+		// In both Chats at once, from the teammate, waiting in line rather than given to mona's turn.
 		for (let view of [page, other]) {
 			await expect(message(view, "keep it short")).toHaveCount(1);
 			await expect(message(view, "keep it short").locator("[data-chat-failed]")).toHaveCount(0);
-			await expect(chat(view).locator('[data-chat-state="queued"]')).toHaveCount(0);
 		}
-		await expect(chat(page).getByText("hubot", { exact: true }).first()).toBeVisible();
-
-		await expect(nextStep(page, "keep it short")).toHaveCount(1);
-		expect(planner.steered).toEqual(["@hubot: keep it short"]);
+		let waiting = message(other, "keep it short");
+		await expect(waiting.locator('[data-chat-queued="waiting"] [aria-hidden]')).toHaveText(
+			"Queued 1st in line",
+		);
+		await page.waitForTimeout(500);
+		expect(planner.steered).toEqual([]);
 		expect(planner.prompts).toHaveLength(1);
-		await expect(nextStep(other, "keep it short")).toHaveCount(1);
+
+		// Mona's turn ends; the teammate's message starts a turn of its own.
+		planner.release();
+		await expect.poll(() => planner.prompts.length).toBe(2);
+		expect(planner.prompts[1]).toContain("keep it short");
+		await expect(waiting.locator('[data-chat-queued="started"]')).toContainText("Started");
+		expect(planner.steered).toEqual([]);
 		await expect(chat(page).getByRole("button", { name: "Stop generating" })).toHaveCount(0);
-		await expect(chat(other).getByRole("button", { name: "Stop generating" })).toHaveCount(0);
+	} finally {
+		await planner.client.detach();
+	}
+});
+
+test("on a machine whose Planner runs its own models, a teammate's message starts nothing, and says why in their name", async ({ browser, page }) => {
+	test.setTimeout(120_000);
+	let room = await open(page);
+	let planner = await machine(room);
+	let other = await teammate(browser, room, "hubot");
+	try {
+		await say(other, "keep it short");
+		await expect(chat(other).locator('[data-slot="error-state"]')).toContainText(
+			"@hubot, this machine's Planner needs an update to run your turn on your own account, so it "
+				+ "didn't start. Its owner can update it, or you can run it on your own machine.",
+		);
+		expect(planner.prompts).toEqual([]);
+		// The machine's owner's own turn runs on it as ever.
+		await say(page, "outline the plan");
+		await expect(READING(page)).toBeVisible();
+		expect(planner.prompts).toHaveLength(1);
 	} finally {
 		await planner.client.detach();
 	}

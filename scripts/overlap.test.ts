@@ -187,29 +187,45 @@ describe("the reference configuration", () => {
 			}>;
 		};
 
-	it("sets the unready window to the proxy's health interval plus a margin, on both slots", async () => {
+	it("leaves time for readiness checks and shutdown diagnostics on both slots", async () => {
 		let caddyfile = await read("../deploy/overlap/Caddyfile");
 		let interval = Number(/health_interval (\d+)ms/.exec(caddyfile)?.[1]);
-		expect(interval).toBe(250);
+		expect(interval).toBe(100);
 		let services = (await compose()).services;
 		for (let slot of ["chopin-a", "chopin-b"]) {
 			let environment = services[slot]!.environment!;
 			expect(environment.HANDOVER).toBe("wait");
 			expect(Number(environment.HANDOVER_UNREADY_MS)).toBeGreaterThanOrEqual(interval + 50);
-			expect(services[slot]!.stop_grace_period).toBe("30s");
+			expect(services[slot]!.stop_grace_period).toBe("60s");
 		}
 	});
 
 	it("holds requests for a ready upstream and retries quickly, and starts no slot with the proxy", async () => {
 		let caddyfile = await read("../deploy/overlap/Caddyfile");
 		expect(caddyfile).toContain("lb_try_duration 5s");
-		expect(caddyfile).toContain("lb_try_interval 100ms");
+		expect(caddyfile).toContain("lb_try_interval 25ms");
 		expect(caddyfile).toContain("health_uri /api/health/ready");
 		expect(caddyfile).not.toContain("lb_retry_match");
 		let { caddy } = (await compose()).services;
 		expect(caddy!.image).toBe(CADDY_IMAGE);
 		// Naming a slot is what starts it alone: the proxy must not pull the other one up.
 		expect(caddy!.depends_on).toBeUndefined();
+	});
+
+	it("answers an MCP call no slot took with the JSON-RPC error that says when to send it again", async () => {
+		let caddyfile = await read("../deploy/overlap/Caddyfile");
+		let unavailable = /\thandle_errors 503 \{\n([\s\S]*?)\n\t\}\n/.exec(caddyfile)?.[1] ?? "";
+		expect(unavailable).toContain("header Retry-After 5");
+		expect(unavailable).toContain("@mcp path /mcp");
+		let mcp = /handle @mcp \{\n([\s\S]*?)\n\t\t\}/.exec(unavailable)?.[1] ?? "";
+		expect(mcp).toContain("header Content-Type application/json");
+		let body = JSON.parse(/respond `([^`]+)` 503/.exec(mcp)?.[1] ?? "null");
+		expect(body).toMatchObject({
+			jsonrpc: "2.0",
+			id: null,
+			error: { code: -32000, data: { retryAfterSeconds: 5 } },
+		});
+		expect(body.error.message).toContain("Nothing in this request was run.");
 	});
 
 	it("checks liveness, which a slot waiting in standby answers, from the image", async () => {

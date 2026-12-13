@@ -232,6 +232,103 @@ describe("the GitHub client", () => {
 		}
 	});
 
+	it("revokes a user's token at GitHub with the App's own credentials, and says where GitHub no longer knows it", async () => {
+		let asked: Array<{ url: string; method: string; authorization: string | null; body: unknown }> =
+			[];
+		let answer = new Response(null, { status: 204 });
+		let client = new GitHubClient({
+			fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+				asked.push({
+					url: String(input),
+					method: init?.method ?? "GET",
+					authorization: new Headers(init?.headers).get("authorization"),
+					body: JSON.parse(String(init?.body)),
+				});
+				return answer.clone();
+			}) as typeof fetch,
+			endpoints: { api: "https://api.github.test" },
+		});
+		let input = { clientId: "Iv1.client", clientSecret: "secret", accessToken: "ghu_ended" };
+		expect(await client.revokeToken(input)).toBe("revoked");
+		expect(asked).toEqual([{
+			url: "https://api.github.test/applications/Iv1.client/token",
+			method: "DELETE",
+			authorization: `Basic ${Buffer.from("Iv1.client:secret").toString("base64")}`,
+			body: { access_token: "ghu_ended" },
+		}]);
+		// GitHub no longer knows it, as after an earlier revocation or as it ran out.
+		answer = new Response(null, { status: 404 });
+		expect(await client.revokeToken(input)).toBe("unknown");
+		// GitHub couldn't answer: its caller tries again.
+		answer = new Response(null, { status: 502 });
+		await expect(client.revokeToken(input)).rejects.toBeInstanceOf(GitHubError);
+	});
+
+	it("takes a revocation GitHub answers 422 as ended only where GitHub's check then says it doesn't know the token", async () => {
+		let asked: string[] = [];
+		let checked: number;
+		let client = new GitHubClient({
+			fetch: (async (_: string | URL | Request, init?: RequestInit) => {
+				let method = init?.method ?? "GET";
+				asked.push(method);
+				// Validation failed, or the endpoint has been spammed: nothing said of the token.
+				if (method === "DELETE") return new Response(null, { status: 422 });
+				return checked === 200
+					? Response.json({ token: "ghu_ended", user: { login: "mona" } })
+					: new Response(null, { status: checked });
+			}) as typeof fetch,
+			endpoints: { api: "https://api.github.test" },
+		});
+		let input = { clientId: "Iv1.client", clientSecret: "secret", accessToken: "ghu_ended" };
+		checked = 404;
+		expect(await client.revokeToken(input)).toBe("unknown");
+		expect(asked).toEqual(["DELETE", "POST"]);
+		// GitHub still knows it, or can't say: not revoked, so its caller tries again.
+		for (let status of [200, 422, 502]) {
+			checked = status;
+			await expect(client.revokeToken(input)).rejects.toBeInstanceOf(GitHubError);
+		}
+	});
+
+	it("asks GitHub whether it still knows a user's token with the App's own credentials, and fails where GitHub can't say", async () => {
+		let asked: Array<{ url: string; method: string; authorization: string | null; body: unknown }> =
+			[];
+		let answer = Response.json({ token: "ghu_checked", user: { login: "mona" } });
+		let client = new GitHubClient({
+			fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+				asked.push({
+					url: String(input),
+					method: init?.method ?? "GET",
+					authorization: new Headers(init?.headers).get("authorization"),
+					body: JSON.parse(String(init?.body)),
+				});
+				return answer.clone();
+			}) as typeof fetch,
+			endpoints: { api: "https://api.github.test" },
+		});
+		let input = { clientId: "Iv1.client", clientSecret: "secret", accessToken: "ghu_checked" };
+		expect(await client.checkToken(input)).toBe(true);
+		expect(asked).toEqual([{
+			url: "https://api.github.test/applications/Iv1.client/token",
+			method: "POST",
+			authorization: `Basic ${Buffer.from("Iv1.client:secret").toString("base64")}`,
+			body: { access_token: "ghu_checked" },
+		}]);
+		answer = new Response(null, { status: 404 });
+		expect(await client.checkToken(input)).toBe(false);
+		// Spammed, rate limited, down, or an answer GitHub doesn't document: nothing said of the token.
+		for (let status of [204, 422, 403, 429, 502]) {
+			answer = new Response(null, { status });
+			await expect(client.checkToken(input)).rejects.toBeInstanceOf(GitHubError);
+		}
+		let unreachable = new GitHubClient({
+			fetch: (async () => {
+				throw new TypeError("fetch failed");
+			}) as unknown as typeof fetch,
+		});
+		await expect(unreachable.checkToken(input)).rejects.toBeInstanceOf(GitHubError);
+	});
+
 	it("normalizes the user, installations and installation repositories", async () => {
 		let requests: Array<{ url: URL; authorization: string | null }> = [];
 		let client = new GitHubClient({
@@ -384,6 +481,49 @@ describe("the GitHub client", () => {
 			.rejects.toThrow("invalid organization membership");
 	});
 
+	it("reads a person's team membership by the team's ids, with their own token", async () => {
+		let requested: Array<{ path: string; authorization: string | null }> = [];
+		let answers: Record<string, () => Response> = {
+			"/organizations/1001/team/2001/memberships/OctoCat": () =>
+				Response.json({
+					url: "https://api.test/organizations/1001/team/2001/memberships/OctoCat",
+					role: "maintainer",
+					state: "active",
+				}),
+			"/organizations/1001/team/2002/memberships/OctoCat": () =>
+				Response.json({ role: "member", state: "pending" }),
+			"/organizations/1001/team/2003/memberships/OctoCat": () =>
+				Response.json({ message: "Not Found" }, { status: 404 }),
+			"/organizations/1001/team/2004/memberships/OctoCat": () =>
+				Response.json({ message: "Resource not accessible by integration" }, { status: 403 }),
+			"/organizations/1001/team/2005/memberships/OctoCat": () =>
+				Response.json({ role: "member", state: "invited" }),
+		};
+		let client = new GitHubClient({
+			fetch: async (input, init) => {
+				let url = new URL(String(input));
+				requested.push({
+					path: url.pathname,
+					authorization: new Headers(init?.headers).get("authorization"),
+				});
+				return answers[url.pathname]!();
+			},
+			endpoints: { api: "https://api.test" },
+		});
+		let ask = (teamId: number) =>
+			client.teamMembership("ghu_person", { organizationId: 1001, teamId }, "OctoCat");
+
+		expect(await ask(2001)).toEqual({ state: "active", role: "maintainer" });
+		expect(await ask(2002)).toEqual({ state: "pending", role: "member" });
+		expect(await ask(2003)).toBeUndefined();
+		await expect(ask(2004)).rejects.toMatchObject({ status: 403 });
+		await expect(ask(2005)).rejects.toThrow("invalid team membership");
+		expect(requested[0]).toEqual({
+			path: "/organizations/1001/team/2001/memberships/OctoCat",
+			authorization: "Bearer ghu_person",
+		});
+	});
+
 	it("grants channel access only through an active installation repository listing", async () => {
 		let requests = 0;
 		let now = 0;
@@ -430,6 +570,50 @@ describe("the GitHub client", () => {
 		expect(requests).toBeGreaterThan(afterExpiry);
 		expect(await client.repositoryAccess("ghu_user", "octo-org", "public-but-unaffiliated"))
 			.toBeUndefined();
+	});
+
+	/** A client on clocks the test moves, and how often it asked for the token's installations. */
+	function clocked() {
+		let clocks = { wall: 1_000_000, monotonic: 0 };
+		let asked = { installations: 0 };
+		let client = new GitHubClient({
+			fetch: async input => {
+				let url = new URL(String(input));
+				if (url.pathname === "/user/installations") {
+					asked.installations++;
+					return Response.json({ installations: [installation()] });
+				}
+				return Response.json({ repositories: [repository("R_score")] });
+			},
+			endpoints: { api: "https://api.test" },
+			clock: () => clocks.wall,
+			monotonic: () => clocks.monotonic,
+		});
+		let access = async () => (await client.repositoryAccess("ghu_user", "octo-org", "score"))?.id;
+		return { clocks, asked, access };
+	}
+
+	it("relies on a token's access for no more than 30 seconds when the wall clock is set back an hour", async () => {
+		let { clocks, asked, access } = clocked();
+		expect(await access()).toBe("R_score");
+		clocks.wall -= 60 * 60_000;
+		clocks.monotonic += 29_999;
+		expect(await access()).toBe("R_score");
+		expect(asked.installations).toBe(1);
+		clocks.monotonic += 1;
+		expect(await access()).toBe("R_score");
+		expect(asked.installations).toBe(2);
+	});
+
+	it("relies on a token's access for no more than 30 seconds across a suspend, which only the wall clock counts", async () => {
+		let { clocks, asked, access } = clocked();
+		expect(await access()).toBe("R_score");
+		clocks.wall += 29_999;
+		expect(await access()).toBe("R_score");
+		expect(asked.installations).toBe(1);
+		clocks.wall += 1;
+		expect(await access()).toBe("R_score");
+		expect(asked.installations).toBe(2);
 	});
 
 	it("keeps direct bearer permissions separate from GitHub App installation access", async () => {

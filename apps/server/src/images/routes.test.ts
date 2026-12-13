@@ -53,6 +53,10 @@ class FakeGitHub implements GitHub {
 		return undefined;
 	}
 
+	async teamMembership() {
+		return undefined;
+	}
+
 	async installations(): Promise<InstallationPage> {
 		return { installations: [], nextPage: undefined };
 	}
@@ -119,11 +123,7 @@ async function setup() {
 		admission: new Admission(config, github, () => now.getTime()),
 		sessions,
 		clock: () => now,
-		machines: new Machines(storage, () => new Date(), {
-			origin: "https://chopin.test",
-			clientId: "test",
-		}),
-		pairings: {},
+		machines: new Machines(storage, () => new Date(), {}),
 	};
 	let router = new Router();
 	registerImageRoutes(router, auth);

@@ -15,6 +15,7 @@ import { SQL } from "bun";
 import { connectAgent } from "../packages/agent-link/src/client";
 import { finishTurn } from "../apps/server/src/testing/agent-link";
 import { sessionContextOf } from "../apps/server/src/chat/session-context";
+import { isSafeProcessGroupId, signalProcessGroup } from "../scripts/process-group";
 import { chatInput, fillChat } from "./chat-input";
 import { createChannel, registerTestDatabase } from "./database";
 import { e2eDatabaseName, e2ePort } from "./ports";
@@ -24,7 +25,7 @@ import { HOST, ROOT } from "./servers";
 import type { Browser, Locator, Page } from "@playwright/test";
 import type { ServerMessageOf } from "../packages/agent-link/src/protocol";
 
-const PORT = e2ePort(8806);
+const PORT = e2ePort("chat-thread-replies");
 const ORIGIN = `http://${HOST}:${PORT}`;
 const DATABASE = e2eDatabaseName("chopin_thread_replies");
 const DESKTOP = { viewport: { width: 1600, height: 900 } };
@@ -129,9 +130,9 @@ test.beforeAll(async () => {
 test.afterAll(async () => {
 	let child = server;
 	server = undefined;
-	if (!child || child.exitCode !== null || child.pid === undefined) return;
+	if (!child || child.exitCode !== null || !isSafeProcessGroupId(child.pid)) return;
 	let exit = new Promise<void>(resolve => child.once("close", () => resolve()));
-	process.kill(-child.pid, "SIGTERM");
+	signalProcessGroup(child.pid, "SIGTERM");
 	await exit;
 });
 
@@ -167,6 +168,9 @@ async function attachPlanner(room: string, forks: boolean) {
 			start(message) {
 				opened.push(message);
 			},
+			// It runs each turn on its own person's AI accounts (`ai-credentials` and `turn-launches`), so
+			// bo's turns on mona's machine run on bo's.
+			ai() {},
 			...(forks
 				? {
 					fork(message: ServerMessageOf<"fork">) {
@@ -256,7 +260,8 @@ for (let forks of [true, false]) {
 		await createChannel(PORT, room);
 		// The machine attaches as mona, who has signed in to Chopin in a browser.
 		let mona = await open(browser, "mona", room);
-		let bo = await open(browser, "bo", room);
+		// A teammate whose own Copilot lists models, which their turns on mona's machine run on.
+		let bo = await open(browser, "copilot-lister-bo", room);
 		let planner = await attachPlanner(room, forks);
 		try {
 			await say(main(mona), "@chopin Main question");
@@ -306,10 +311,15 @@ for (let forks of [true, false]) {
 			await thread(mona).getByLabel("Also send to Chat").check();
 			await say(thread(mona), "@chopin FAIL once please");
 			let threadFailure = thread(mona).locator('[data-slot="error-state"]');
-			await expect(threadFailure).toContainText("The provider went away.");
+			// The machine's words for the failure are told by their kind, never as written.
+			await expect(threadFailure).toContainText(
+				"The model or its provider failed for another reason.",
+			);
 			await expect(message(main(bo), "Half an answer")).toBeVisible();
 			let mainFailure = bo.locator('.chat-composer [data-slot="error-state"]').first();
-			await expect(mainFailure).toContainText("The provider went away.");
+			await expect(mainFailure).toContainText(
+				"The model or its provider failed for another reason.",
+			);
 			await expect(mainFailure.getByRole("button", { name: "Retry" })).toHaveCount(0);
 			await shoot(mona, `${mode}-thread-failed`);
 			await shoot(bo, `${mode}-chat-failed`);

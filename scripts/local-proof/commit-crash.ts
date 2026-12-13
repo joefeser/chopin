@@ -23,12 +23,18 @@ try {
 	await store.migrate();
 	await store.users.put({ id: "probe", login: "committed", avatarUrl: "", now: new Date(0) });
 	await store.close();
-	child = Bun.spawn([process.execPath, "scripts/local-proof/commit-child.ts", path, extension], {
+	let processUnderTest = Bun.spawn([
+		process.execPath,
+		"scripts/local-proof/commit-child.ts",
+		path,
+		extension,
+	], {
 		stdout: "pipe",
 		stderr: "pipe",
 		env: { ...process.env, DYLD_INSERT_LIBRARIES: extension },
 	});
-	let reader = child.stdout.getReader();
+	child = processUnderTest;
+	let reader = processUnderTest.stdout.getReader();
 	let timer: ReturnType<typeof setTimeout>;
 	let first = await Promise.race([
 		reader.read(),
@@ -36,7 +42,7 @@ try {
 			timer = setTimeout(() => reject(Error("commit hook timeout")), 10000);
 		}),
 	]).finally(() => clearTimeout(timer!));
-	if (first.done) throw Error(await new Response(child.stderr).text());
+	if (first.done) throw Error(await new Response(processUnderTest.stderr).text());
 	assert.equal(new TextDecoder().decode(first.value), "SQLITE_COMMIT_HOOK_ENTERED\n");
 	child.kill("SIGKILL");
 	await child.exited;

@@ -3,6 +3,7 @@ import { Face } from "@chopin/editor/face";
 import { sentenceCase } from "./sentence-case";
 import {
 	CheckIcon,
+	ClockIcon,
 	LoaderIcon,
 	MachineIcon,
 	ProgressRingIcon,
@@ -33,7 +34,6 @@ import {
 	plural,
 	pullRequestCommits,
 	pullRequestNumber,
-	retryAction,
 	taskRowName,
 	taskStartsOpen,
 	unfinishedReason,
@@ -46,25 +46,82 @@ import {
 } from "./build-start";
 import { inlineText } from "./chat/inline-text";
 import { InlineMarkdown, MessageMarkdown } from "./chat/markdown";
-import { LocalAgentNote } from "./local-agent-note";
-import { MachineGlyph } from "./machine-button";
+import { MachineGlyph } from "./machine-glyph";
+import { MachineLightEdge } from "./machine-light-edge";
+import { buildCardLight, useMachineLight } from "./machine-light";
+import { SessionStatusView } from "./session-status-view";
+import { PlanStateCard } from "./plan-state";
+import { planStateLook } from "./plan-state-model";
 import "./build-source.css";
 
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import type { BuildPlan } from "./build-plan-button";
 import type { TaskState } from "./build-model";
+import type { PlanState } from "./plan-state-model";
+import type { MachineLightDrawn } from "./machine-light";
+import type { SessionStatus } from "./session-status";
+import type { Session } from "@chopin/protocol";
 import type { BuildMachine, BuildRequest } from "@chopin/protocol/implementation";
 
 /** What the status card says: a title and count, one line under it, and per-task progress. */
-type Card = {
+export type BuildCardLook = {
 	title: string;
 	count?: string;
 	glyph?: ReactNode;
 	detail?: ReactNode;
 	/** What the coding agent says it is doing now, in place of `detail`. */
 	activity?: string;
+	/** Where the build's session stands while it waits for a machine, in place of `detail`. */
+	placement?: SessionStatus;
 	segments?: TaskState[];
+	/** The light on the card's edge while its build waits for the document's machine to be ready. */
+	light?: MachineLightDrawn;
 };
+
+/** The build's status card: its title and count, what the agent is doing, one segment per task, then `footer`. */
+export function BuildStatusCard(
+	{ card, announce, footer }: { card: BuildCardLook; announce: boolean; footer?: ReactNode },
+) {
+	return (
+		<div className="build-card">
+			{card.light && <MachineLightEdge drawn={card.light} />}
+			<p aria-live={announce ? "polite" : undefined} className="build-card-top">
+				{card.glyph}
+				<span className="build-card-title">{card.title}</span>
+				{card.count && <span className="build-card-count">{card.count}</span>}
+			</p>
+			{card.placement && !card.activity
+				? (
+					<div className="build-card-detail" data-build-card-placement="">
+						<SessionStatusView density="line" status={card.placement} />
+					</div>
+				)
+				: (card.activity ?? card.detail) && (
+					<p className="build-card-detail">
+						{card.activity
+							? (
+								<span aria-live="polite" className="build-card-ticker" key={card.activity}>
+									{card.activity}
+								</span>
+							)
+							: typeof card.detail === "string"
+							? <span className="build-card-ticker" key={card.detail}>{card.detail}</span>
+							: card.detail}
+					</p>
+				)}
+			{card.segments && card.segments.length > 0 && (
+				<div
+					aria-hidden="true"
+					className="build-card-segments"
+					style={{ "--build-segments": card.segments.length } as CSSProperties}
+				>
+					{card.segments.map((state, index) => <span data-state={state} key={index} />)}
+				</div>
+			)}
+			{footer}
+		</div>
+	);
+}
 
 function CardSpinner() {
 	return (
@@ -116,15 +173,32 @@ export function BuildView(
 		build,
 		canEdit,
 		comments,
+		onPlanAction,
+		onPlanExplain,
 		onShowDocument,
+		placement,
+		runner,
 		room,
 		userId,
 	}: {
 		active: boolean;
 		build: BuildPlan;
+		/** Where the document's session stands while a build waits for a machine. */
+		placement?: SessionStatus;
+		/**
+		 * How far the document's machine has come (`session:runner`, as the room said since the
+		 * socket last connected), whether the room is connected now, and the build this page started
+		 * (`requested`), whose queued card alone the light follows. The light adds no OS mark: the
+		 * document's machine is its Planner's.
+		 */
+		runner?: { phase: Session.Runner["phase"]; connected: boolean; requested?: string };
 		canEdit: boolean;
 		/** Accepted comments the document has not yet taken in. */
 		comments: number;
+		/** A member asks to mark the plan ready or convert it to a draft; the page confirms it. */
+		onPlanAction?: (state: PlanState) => void;
+		/** A member pressed a plan action that waits, such as Convert to draft while a build runs. */
+		onPlanExplain?: (reason: string) => void;
 		onShowDocument: () => void;
 		room: string;
 		userId: string;
@@ -146,6 +220,19 @@ export function BuildView(
 	let progress = buildProgress(snapshot);
 	let activeBuild = [snapshot?.live?.rebuild, snapshot?.build].find(item =>
 		item && ["queued", "starting", "running"].includes(item.state)
+	);
+	// A queued build's card takes the composer's light while the machine is on its way; its
+	// placement line, or Queued, says it in words.
+	let light = useMachineLight(
+		buildCardLight({
+			phase: runner?.phase,
+			build: activeBuild?.state === "queued" && look.kind !== "building"
+				? undefined
+				: activeBuild?.state,
+			tone: placement?.tone,
+			connected: !!runner?.connected,
+			asked: runner?.requested !== undefined && activeBuild?.id === runner.requested,
+		}),
 	);
 
 	let pending = phase.kind === "building" || phase.kind === "live";
@@ -219,9 +306,29 @@ export function BuildView(
 			? liveTaskState(report?.state ?? "queued", outstanding.has(task.id), rebuilding)
 			: report?.state ?? "queued";
 
+	let planState = snapshot?.planState;
+	// A build that runs holds Convert to draft; only its starter may stop it.
+	let planLook = planState && snapshot
+		? planStateLook(
+			planState,
+			snapshot.planRevision,
+			now,
+			canEdit,
+			activeBuild ? { stoppable: activeBuild.user === userId } : undefined,
+		)
+		: undefined;
+
 	let action: ReactNode;
-	function statusCard(): Card {
+	function statusCard(): BuildCardLook {
 		if (look.kind === "plan") {
+			// A draft plan: the card above says why, and Build plan waits for it to be marked ready.
+			if (phase.kind === "blocked" && planLook?.state === "draft" && !phase.comments) {
+				return {
+					title: "Not built yet",
+					glyph: <span aria-hidden="true" className="build-glyph-dot" />,
+					detail: "Build plan starts once the plan is marked ready.",
+				};
+			}
 			// Built before, now back in planning: Build plan in the header builds it again.
 			if (phase.kind === "blocked") {
 				return {
@@ -257,6 +364,19 @@ export function BuildView(
 					: {}),
 			};
 		}
+		// Kept until the session runs: where the session stands, when the page knows it.
+		if (look.kind === "queued") {
+			return {
+				title: "Queued",
+				glyph: (
+					<span aria-hidden="true" className="build-glyph">
+						<ClockIcon aria-hidden="true" className="build-glyph-quiet" />
+					</span>
+				),
+				...(placement ? { placement } : {}),
+				detail: look.tip,
+			};
+		}
 		if (look.kind === "tasks") {
 			return {
 				title: "Preparing tasks",
@@ -274,6 +394,7 @@ export function BuildView(
 			let queued = activeBuild?.state === "queued";
 			return {
 				...base,
+				...(queued && placement ? { placement } : {}),
 				title: stopping ? "Stopping" : queued ? "Queued" : "Building",
 				glyph: queued
 					? <CardSpinner />
@@ -304,7 +425,7 @@ export function BuildView(
 				detail: builtDetail(snapshot),
 			};
 		}
-		if (look.kind === "stopped" || look.kind === "failed" || look.kind === "agent") {
+		if (look.kind === "stopped" || look.kind === "failed") {
 			return {
 				...base,
 				title: look.kind === "failed" && phase.kind === "live"
@@ -315,11 +436,9 @@ export function BuildView(
 						<WarningIcon aria-hidden="true" className="build-glyph-warning" />
 					</span>
 				),
-				// The note below says how to start the agent; a blocked row shows the blocker.
-				detail: look.kind === "agent"
-					? undefined
-					: look.kind === "failed" && phase.kind === "live"
-							&& phase.sync.kind === "needs-attention"
+				// A blocked row shows the blocker.
+				detail: look.kind === "failed" && phase.kind === "live"
+						&& phase.sync.kind === "needs-attention"
 					? attentionHint(snapshot, true) ?? look.tip
 					: look.tip,
 			};
@@ -333,6 +452,7 @@ export function BuildView(
 	}
 
 	let card = phase.kind === "loading" ? undefined : statusCard();
+	if (card && light) card = { ...card, light };
 
 	// The build the card's footer names: the one running, else the last that ran.
 	let shown:
@@ -370,14 +490,17 @@ export function BuildView(
 			</button>
 		);
 	}
-	// A one-click Build plan waiting on a blocker can be given up here.
-	if (phase.kind === "blocked" && canEdit && userId && snapshot?.buildRequested?.by === userId) {
+	// A one-click Build plan waiting on a blocker, or kept until the session runs, can be given up here.
+	if (
+		phase.kind === "blocked" && canEdit && userId && snapshot?.buildRequested?.by === userId
+		|| look.kind === "queued" && look.cancel && canEdit
+	) {
 		action = (
 			<button
 				className="btn btn-sm btn-outline shrink-0"
 				onClick={() => {
 					setActionError(undefined);
-					cancelBuildRequest(room).then(
+					(look.kind === "queued" ? build.cancel() : cancelBuildRequest(room)).then(
 						() => build.reload(),
 						error =>
 							setActionError(
@@ -490,35 +613,14 @@ export function BuildView(
 							: <span className="sr-only">Loading tasks</span>}
 					</p>
 				)}
+				{planLook && (
+					<PlanStateCard look={planLook} onAction={onPlanAction} onExplain={onPlanExplain} />
+				)}
 				{card && (
-					<div className="build-card">
-						<p
-							aria-live={phase.kind === "blocked" ? undefined : "polite"}
-							className="build-card-top"
-						>
-							{card.glyph}
-							<span className="build-card-title">{card.title}</span>
-							{card.count && <span className="build-card-count">{card.count}</span>}
-						</p>
-						{(card.activity ?? card.detail) && (
-							<p className="build-card-detail">
-								{card.activity
-									? (
-										<span aria-live="polite" className="build-card-ticker" key={card.activity}>
-											{card.activity}
-										</span>
-									)
-									: typeof card.detail === "string"
-									? <span className="build-card-ticker" key={card.detail}>{card.detail}</span>
-									: card.detail}
-							</p>
-						)}
-						{card.segments && card.segments.length > 0 && (
-							<div aria-hidden="true" className="build-card-segments">
-								{card.segments.map((state, index) => <span data-state={state} key={index} />)}
-							</div>
-						)}
-						{(login || machine || from || action) && (
+					<BuildStatusCard
+						announce={phase.kind !== "blocked"}
+						card={card}
+						footer={(login || machine || from || action) && (
 							<footer className="build-card-foot">
 								{login && shown && (
 									<span className="build-card-person">
@@ -544,12 +646,7 @@ export function BuildView(
 								{action}
 							</footer>
 						)}
-					</div>
-				)}
-				{(build.needsAgent || snapshot?.localAgent === false && look.kind === "stopped") && (
-					<div className="mt-3">
-						<LocalAgentNote action={retryAction(look)} />
-					</div>
+					/>
 				)}
 				{phase.kind === "stopped" && returning && (
 					<form
@@ -590,13 +687,7 @@ export function BuildView(
 					</form>
 				)}
 				{build.rebuildError && (look.kind === "stale" || look.kind === "failed") && (
-					build.rebuildNeedsAgent
-						? (
-							<div className="mt-3">
-								<LocalAgentNote action={look.kind === "failed" ? "Retry" : "Build"} />
-							</div>
-						)
-						: <p className="m-0 mt-2 text-sm text-destructive-ink">{build.rebuildError}</p>
+					<p className="m-0 mt-2 text-sm text-destructive-ink">{build.rebuildError}</p>
 				)}
 				{actionError && (
 					<p className="m-0 mt-2 text-sm text-destructive-ink" role="alert">{actionError}</p>

@@ -1,9 +1,18 @@
 import { describe, expect, it } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
 import { delimiter } from "node:path";
 
 import { attachmentLimits } from "./attachments/limits";
 import { describe as description } from "./config";
 import { configured, LOCAL, REQUIRED } from "./testing/config";
+
+/** The GitHub App's ID and a private key of its, which allowed teams need. */
+const APP = {
+	GITHUB_APP_ID: "4242",
+	GITHUB_APP_PRIVATE_KEY: generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey
+		.export({ type: "pkcs8", format: "pem" })
+		.toString(),
+};
 
 describe("configuration", () => {
 	it("loads the mandatory GitHub and PostgreSQL services without printing secrets", () => {
@@ -15,8 +24,18 @@ describe("configuration", () => {
 		expect(config.auth.origin).toBe(REQUIRED.APP_ORIGIN);
 		expect(description(config)).toContain("auth: github");
 		expect(description(config)).toContain("storage: postgres");
+		expect(description(config)).toContain("git proxy: off");
+		expect(description(config)).toContain("git proxy pushes: off");
 		expect(description(config)).not.toContain("secret");
 		expect(description(config)).not.toContain(REQUIRED.SESSION_ENCRYPTION_KEY);
+
+		let withPush = configured({
+			...APP,
+			GIT_PROXY_SECRET: "a".repeat(40),
+			GIT_PROXY_PUSH: "on",
+		});
+		expect(description(withPush)).toContain("git proxy: on");
+		expect(description(withPush)).toContain("git proxy pushes: on");
 	});
 
 	it("defaults the built-in adapter to PostgreSQL", () => {
@@ -88,19 +107,6 @@ describe("configuration", () => {
 		expect(configured({ CONNECTOR_VERSION: "cli-v0.1.3" }).connectorVersion).toBe("0.1.3");
 		expect(() => configured({ CONNECTOR_VERSION: "latest" }))
 			.toThrow("CONNECTOR_VERSION must be a chopin release version like 0.2.0");
-	});
-
-	it("keeps living-document builds opt-in", () => {
-		expect(configured().liveBuild).toBe(false);
-		expect(configured({ LIVE_BUILD: "yes" }).liveBuild).toBe(false);
-		expect(configured({ LIVE_BUILD: "on" }).liveBuild).toBe(true);
-		expect(configured().liveSpikes).toBe(false);
-		expect(configured({ LIVE_SPIKES: "on" }).liveSpikes).toBe(true);
-		expect(configured({ LIVE_BUILD: "on" }).liveSpikes).toBe(false);
-		expect(configured({ LIVE_SPIKES: "on" }).liveSpikesRegexJudge).toBe(false);
-		expect(configured({ LIVE_SPIKES: "on", LIVE_SPIKES_REGEX_JUDGE: "on" }).liveSpikesRegexJudge)
-			.toBe(true);
-		expect(description(configured({ LIVE_BUILD: "on" }))).toContain("live build: on");
 	});
 
 	it("gates background execution and web research behind the hosted agent", () => {
@@ -352,8 +358,64 @@ describe("configuration", () => {
 		});
 		expect([...config.auth.allowedUsers!]).toEqual(["octocat", "hubot", "managed_user"]);
 		expect([...config.auth.allowedOrganizations!]).toEqual(["githubnext", "github"]);
-		expect(description(config)).toContain("restricted: 3 users, 2 organizations");
+		expect(description(config)).toContain("restricted: 3 users, 2 organizations, 0 teams");
 		expect(description(config)).not.toContain("octocat");
+	});
+
+	it("loads allowed teams as lowercase org/team-slug pairs, once each", () => {
+		let config = configured({
+			...APP,
+			GITHUB_ALLOWED_TEAMS: " Octo-Org/Core_Team , octo-org/core_team,\tother/ops ",
+		});
+		expect(config.auth.allowedTeams).toEqual([
+			{ organization: "octo-org", slug: "core_team" },
+			{ organization: "other", slug: "ops" },
+		]);
+		expect(description(config)).toContain("restricted: 0 users, 0 organizations, 2 teams");
+		expect(description(config)).not.toContain("core_team");
+		expect(configured({ GITHUB_ALLOWED_TEAMS: " " }).auth.allowedTeams).toBeUndefined();
+	});
+
+	it("refuses to start on a team entry that isn't org/team-slug", () => {
+		for (
+			let value of [
+				"octo-org",
+				"octo-org/",
+				"/core",
+				"octo-org/core/extra",
+				"octo-org/core team",
+				"octo-org/core,,other/ops",
+				"-octo/core",
+				"octo_org/core",
+				"octo-org/../core",
+				"octo-org/ent:core",
+				"octo-org/\u212Aore",
+				"\u00A0octo-org/core",
+			]
+		) {
+			expect(() => configured({ ...APP, GITHUB_ALLOWED_TEAMS: value })).toThrow(
+				"GITHUB_ALLOWED_TEAMS must be a comma-separated list of org/team-slug entries",
+			);
+		}
+	});
+
+	it("refuses to start on allowed teams without the GitHub App's ID and key, which name them", () => {
+		expect(() => configured({ GITHUB_ALLOWED_TEAMS: "octo-org/core" })).toThrow(
+			"GITHUB_ALLOWED_TEAMS needs GITHUB_APP_ID and the App's key: the App reads which team each entry names",
+		);
+	});
+
+	it("takes no other character for an ASCII one in a user or organization list", () => {
+		// `toLowerCase` folds the Kelvin sign into `k`; a non-breaking space isn't a space here.
+		for (let value of ["\u212Aatie", "octocat\u00A0"]) {
+			expect(() => configured({ GITHUB_ALLOWED_USERS: value })).toThrow("GITHUB_ALLOWED_USERS");
+			expect(() => configured({ GITHUB_ALLOWED_ORGANIZATIONS: value })).toThrow(
+				"GITHUB_ALLOWED_ORGANIZATIONS",
+			);
+		}
+		expect([...configured({ GITHUB_ALLOWED_USERS: "\tKatie " }).auth.allowedUsers!]).toEqual([
+			"katie",
+		]);
 	});
 
 	it("keeps blank admission lists unrestricted and rejects malformed entries", () => {
@@ -395,48 +457,6 @@ describe("configuration", () => {
 		expect(() => configured({ GITHUB_APP_CLIENT_SECRET: undefined })).toThrow(
 			"GITHUB_APP_CLIENT_SECRET",
 		);
-	});
-
-	it("reads deployment-defined setup agents, and refuses a malformed one at startup", () => {
-		expect(configured().setupAgents).toEqual([]);
-		let acme = {
-			id: "acme-planner",
-			name: "Acme Planner",
-			install: {
-				linux: ["# Sign in once, then quit.", "curl -fsSL https://acme.example/install | sh"],
-				macos: ["brew install acme"],
-				windows: ["winget install Acme.Planner"],
-			},
-			command: "acme connect --server {origin} --key {key} --name {name}",
-			keyless: "acme connect --server {origin}",
-			default: true,
-		};
-		let other = {
-			id: "other",
-			name: "Other",
-			install: ["other install"],
-			command: { linux: "other {key}", macos: "other {key}", windows: "other.exe {key}" },
-		};
-		expect(configured({ CHOPIN_SETUP_AGENTS: JSON.stringify([acme, other]) }).setupAgents)
-			.toEqual([acme, other]);
-		let refused = (value: unknown, message: string) =>
-			expect(() =>
-				configured({
-					CHOPIN_SETUP_AGENTS: typeof value === "string" ? value : JSON.stringify(value),
-				})
-			).toThrow(message);
-		refused("[{", "CHOPIN_SETUP_AGENTS must be a JSON array");
-		refused({ id: "x" }, "CHOPIN_SETUP_AGENTS must be a JSON array");
-		refused([{ ...acme, id: "Acme Planner" }], "CHOPIN_SETUP_AGENTS[0].id");
-		refused([{ ...acme, id: "copilot" }], "a built-in coding agent");
-		refused([acme, { ...other, id: "acme-planner" }], "more than once");
-		refused([{ ...acme, name: "" }], "CHOPIN_SETUP_AGENTS[0].name");
-		refused([{ ...acme, command: "acme connect" }], "{key}");
-		refused([{ ...acme, keyless: "acme {key}" }], "keyless");
-		refused([{ ...acme, install: { linux: [], macos: [] } }], "CHOPIN_SETUP_AGENTS[0].install");
-		refused([{ ...acme, command: { linux: "a {key}" } }], "CHOPIN_SETUP_AGENTS[0].command");
-		refused([acme, { ...other, default: true }], "default");
-		refused([{ ...acme, extra: 1 }], "CHOPIN_SETUP_AGENTS[0]");
 	});
 });
 

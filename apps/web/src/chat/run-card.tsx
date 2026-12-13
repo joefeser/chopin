@@ -5,7 +5,10 @@ import { ChevronIcon } from "@chopin/icons";
 
 import "./run-row.css";
 
+import { SessionStatusView } from "../session-status-view";
+
 import type { BuildRun } from "../build-model";
+import type { SessionStatus } from "../session-status";
 
 /** "45s", "6m", "1h 4m", "3d 4h". */
 export function elapsed(seconds: number): string {
@@ -49,8 +52,10 @@ function pullNumber(url: string): string | undefined {
  * stays.
  */
 function BuildRunRow(
-	{ build, open, onToggle, onShowBuild }: {
+	{ build, open, onToggle, onShowBuild, placement }: {
 		build: BuildRun;
+		/** Where its session stands while it waits for a machine, in the words Chat's strip uses. */
+		placement?: SessionStatus;
 		open: boolean;
 		onToggle: () => void;
 		onShowBuild?: () => void;
@@ -95,6 +100,15 @@ function BuildRunRow(
 					/>
 				</button>
 			</div>
+			{
+				/* Where a queued build's session waits stands under its head, open or closed, as the Build
+			  view's card shows it in place of an activity it has none of yet. */
+			}
+			{build.state === "queued" && placement && !build.activity && (
+				<div className="pb-2 pl-[22px]" data-build-run-placement="">
+					<SessionStatusView density="line" status={placement} />
+				</div>
+			)}
 			{open && (
 				<div className="flex min-w-0 flex-col pb-1 pl-[22px]" id={detailId}>
 					{build.task && (
@@ -137,7 +151,11 @@ function BuildRunRow(
 
 /** The card of the document's running build, under Chat's transcript while it runs. */
 export function BuildCard(
-	{ build, onShowBuild }: { build: BuildRun; onShowBuild?: () => void },
+	{ build, onShowBuild, placement }: {
+		build: BuildRun;
+		onShowBuild?: () => void;
+		placement?: SessionStatus;
+	},
 ) {
 	let [open, setOpen] = useState(true);
 	return (
@@ -150,6 +168,7 @@ export function BuildCard(
 				<BuildRunRow
 					build={build}
 					onShowBuild={onShowBuild}
+					placement={placement}
 					onToggle={() => setOpen(value => !value)}
 					open={open}
 				/>

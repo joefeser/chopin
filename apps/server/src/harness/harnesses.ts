@@ -46,7 +46,10 @@ function createRemoteHarness(): HarnessV1 & {
 	return createRemoteAdapter();
 }
 
-/** Each real harness shows the model `read_plan` and `read_child` as text; see `withModelOutput`. */
+/**
+ * Each real harness shows the model `read_plan`, `read_child` and `orchestrate` `read` as text;
+ * see `withModelOutput`.
+ */
 function reading<Settings>(
 	create: (settings: Settings) => HarnessV1 & { shutdown(): Promise<void>; steers?: Steers },
 ) {
@@ -132,29 +135,104 @@ export function harnessFor(config: {
 	}
 	return selected ??= harnesses[config.harness as HarnessName]({
 		credentials: id => credentials.get(id)?.currentToken(),
-		limits: id => {
-			let maxAiCredits = credentials.get(id)?.maxAiCredits;
-			return maxAiCredits === undefined ? undefined : { maxAiCredits };
-		},
+		limits: creditLimit,
 		auth,
 		extensions,
 	});
 }
 
 /**
+ * Whose Copilot account a Copilot SDK Planner's models are listed for: `token` gives the current
+ * token of the document's Planner owner, whose token its turns run on, or none while nobody owns
+ * it. `changed` tells the room again when what it would be told of the models has changed.
+ */
+export type CatalogOwner = {
+	token: () => Promise<string | undefined>;
+	changed: () => void;
+};
+
+/**
  * The models a document's Planner can be set to run, or none where its harness cannot honor a
  * choice: Atomic's runtime offers its models, a remote Planner offers what its attached client
- * reported (an older client reported nothing), and every other harness offers nothing.
+ * reported (an older client reported nothing), a Copilot SDK Planner offers what Copilot lists for
+ * the document's Planner owner (`owner`; none before anyone owns it), and every other harness
+ * offers nothing.
  */
 export async function plannerCatalog(
 	harness: string,
 	channelId: string,
 	operatorModel: string | undefined,
+	owner?: CatalogOwner,
 ): Promise<Wire.ModelCatalog | undefined> {
 	if (harness === "remote") return remoteCatalog(attachedLink(channelId)?.catalog, operatorModel);
 	let atomic = selected as { catalog?: (model: string | undefined) => Promise<Wire.ModelCatalog> };
 	if (harness === "atomic" && atomic?.catalog) return atomic.catalog(operatorModel);
+	let copilot = selected as { catalog?: CopilotCatalog };
+	if (harness === "copilot-sdk" && copilot?.catalog && owner) {
+		return ownersCatalog(copilot.catalog, channelId, operatorModel, owner);
+	}
 	return undefined;
+}
+
+type CopilotCatalog = (
+	token: string,
+	operatorModel: string | undefined,
+) => Promise<Wire.ModelCatalog | undefined>;
+
+/**
+ * The models Copilot offers the account of `token`, as a Copilot SDK Planner lists them, with the
+ * default a turn that names none runs (`operatorModel`, else Copilot's own default) where it offers
+ * that: undefined where its list can't be read, or another harness runs.
+ */
+export async function copilotModels(
+	token: string,
+	operatorModel: string | undefined,
+): Promise<Wire.ModelCatalog | undefined> {
+	let copilot = selected as { catalog?: CopilotCatalog } | undefined;
+	return await copilot?.catalog?.(token, operatorModel).catch(() => undefined);
+}
+
+const OWNER_CATALOG_HELD_MS = 60_000;
+/**
+ * Each document's Copilot SDK catalog as last read for its Planner owner: when, the read, and once
+ * it has settled what it listed (`""` for none).
+ */
+let ownerCatalogs = new Map<
+	string,
+	{ at: number; read: Promise<Wire.ModelCatalog | undefined>; listed?: string }
+>();
+
+/**
+ * A Copilot SDK Planner's catalog: what Copilot lists for the document's Planner owner. Finding the
+ * owner asks GitHub, so a list is held a minute for the document and read once for callers that ask
+ * together. None (nobody owns it, or the list can't be read) is not held, so the models are there
+ * from the turn that claims the Planner, and when a read lists other models than the last one did,
+ * the room is told again.
+ */
+function ownersCatalog(
+	list: CopilotCatalog,
+	channelId: string,
+	operatorModel: string | undefined,
+	owner: CatalogOwner,
+): Promise<Wire.ModelCatalog | undefined> {
+	let now = Date.now();
+	let last = ownerCatalogs.get(channelId);
+	if (last && (last.listed === undefined || last.listed && now - last.at < OWNER_CATALOG_HELD_MS)) {
+		return last.read;
+	}
+	let read = owner.token().then(token => token ? list(token, operatorModel) : undefined);
+	let entry: { at: number; read: typeof read; listed?: string } = { at: now, read };
+	ownerCatalogs.set(channelId, entry);
+	void read.then(
+		catalog => {
+			entry.listed = catalog ? JSON.stringify(catalog) : "";
+			if (last && last.listed !== entry.listed) owner.changed();
+		},
+		() => {
+			entry.listed = "";
+		},
+	);
+	return read;
 }
 
 /**
@@ -200,6 +278,18 @@ export function plannerSteers(channelId: string): boolean {
 }
 
 /**
+ * Whether the document's Planner runs each turn on the AI accounts of the person who caused it, or
+ * refuses it: a remote Planner of a Chopin that hands out AI launches, whatever its client offers
+ * (one that takes no launches runs only its own person's turns), or a Copilot SDK Planner, which
+ * runs each turn on its payer's GitHub token. Such a turn takes no other person's message while it
+ * runs.
+ */
+export function plannerRunsPerPerson(harness: string, channelId: string): boolean {
+	if (harness === "copilot-sdk") return true;
+	return harness === "remote" && attachedLink(channelId)?.perPerson === true;
+}
+
+/**
  * Whether what the document's Planner offers is known now, though it may be nothing. A remote
  * Planner's is known only while a client is attached and has told it, or offered no catalog to tell
  * it with: with nobody attached (a machine that is away, a server that has just restarted) there is
@@ -209,6 +299,18 @@ export function plannerOfferKnown(harness: string, channelId: string): boolean {
 	if (harness !== "remote") return true;
 	let link = attachedLink(channelId);
 	return link !== undefined && !link.catalogPending;
+}
+
+/**
+ * Whether the attached remote client offered its models and has yet to make its first report on
+ * this link: the moment, one round trip long, between its attach (a new Planner's, or one resumed
+ * after a deploy) and its report. Never for a client that reported once, whose report a change of
+ * its person's accounts only made stale, nor for any other harness.
+ */
+export function plannerFirstOfferPending(harness: string, channelId: string): boolean {
+	if (harness !== "remote") return false;
+	let link = attachedLink(channelId);
+	return !!link?.catalogPending && link.lastReport === undefined;
 }
 
 /** How long a turn waits for an attached client to report what it offers before it runs. */
@@ -272,6 +374,16 @@ export function plannerRanWithoutOffer(harness: string, channelId: string): bool
 	return true;
 }
 
+/**
+ * The AI credit limit session `id` was registered with, as its worker asked: only the Copilot SDK
+ * harness reads it, and raises one below Copilot's minimum there (`COPILOT_MIN_AI_CREDITS`). Atomic
+ * and remote harnesses take none.
+ */
+export function creditLimit(id: string): { maxAiCredits: number } | undefined {
+	let maxAiCredits = credentials.get(id)?.maxAiCredits;
+	return maxAiCredits === undefined ? undefined : { maxAiCredits };
+}
+
 export function registerCredential(
 	id: string,
 	currentToken: () => string | undefined,
@@ -287,6 +399,7 @@ export function registerCredential(
 export async function shutdownHarnesses(): Promise<void> {
 	credentials.clear();
 	atomicCommands.clear();
+	ownerCatalogs.clear();
 	await selected?.shutdown();
 	selected = undefined;
 	forgetWorkspaces();

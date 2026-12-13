@@ -3,14 +3,14 @@ import { createHash, randomBytes, randomInt } from "node:crypto";
 import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { Subprocess } from "bun";
-import { sourceHash } from "./conversation-plan-worker";
+import { shardOf, sourceHash } from "./conversation-plan-worker";
 
 const OWNER = "org.chopin.conversation-plan-run";
 const COMMIT = "org.chopin.source-commit";
 // Past the worker's own 20-minute limit on the suite, with room to start and clean up.
 const LIMIT_MS = 1_500_000;
 
-type Options = { image: string; postgresImage: string };
+type Options = { image: string; postgresImage: string; shard?: string };
 type Container = { name: string; id?: string };
 
 export function options(args: string[]): Options {
@@ -18,16 +18,27 @@ export function options(args: string[]): Options {
 	for (let index = 0; index < args.length; index += 2) {
 		let flag = args[index]!;
 		let value = args[index + 1];
-		if (
-			!["--image", "--postgres-image"].includes(flag) || values.has(flag)
-			|| !value || !/^[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(value)
-		) {
-			throw new Error("Use exactly --image <local tag> --postgres-image <local tag>");
+		let valid = flag === "--shard"
+			? shardOf(value) === value
+			: ["--image", "--postgres-image"].includes(flag) && !!value
+				&& /^[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(value);
+		if (!valid || values.has(flag)) {
+			throw new Error(
+				"Use exactly --image <local tag> --postgres-image <local tag>, and optionally"
+					+ " --shard <current>/<total>",
+			);
 		}
-		values.set(flag, value);
+		values.set(flag, value!);
 	}
-	if (values.size !== 2) throw new Error("Both prebuilt local image tags are required");
-	return { image: values.get("--image")!, postgresImage: values.get("--postgres-image")! };
+	if (!values.has("--image") || !values.has("--postgres-image")) {
+		throw new Error("Both prebuilt local image tags are required");
+	}
+	let shard = values.get("--shard");
+	return {
+		image: values.get("--image")!,
+		postgresImage: values.get("--postgres-image")!,
+		...(shard ? { shard } : {}),
+	};
 }
 
 type Command = (
@@ -113,7 +124,11 @@ async function main(): Promise<void> {
 	process.on("SIGINT", onSignal);
 	process.on("SIGTERM", onSignal);
 
-	async function command(args: string[], label: string, timeout = 15_000, optional = false) {
+	// Docker answers when it can. Right after a large image is built, a busy daemon took more than
+	// any fixed bound to create a container, and a create killed at the bound leaves a container the
+	// run cannot tell exists. So a run's commands are held only to the run's deadline; cleaning up,
+	// once that may have passed, each command has a bound of its own.
+	async function command(args: string[], label: string, timeout?: number, optional = false) {
 		if (!cleaning && (interrupted || Date.now() >= deadline)) {
 			throw new Error("Run interrupted or deadline exceeded");
 		}
@@ -128,10 +143,15 @@ async function main(): Promise<void> {
 		creating = args[0] === "docker" && args[1] === "create"
 			? args[args.indexOf("--name") + 1]
 			: undefined;
-		let timer = setTimeout(() => {
-			if (creating) uncertainCreations.add(creating);
-			child.kill("SIGKILL");
-		}, cleaning ? timeout : Math.max(1, Math.min(timeout, deadline - Date.now())));
+		let timer = setTimeout(
+			() => {
+				if (creating) uncertainCreations.add(creating);
+				child.kill("SIGKILL");
+			},
+			cleaning
+				? timeout ?? 15_000
+				: Math.max(1, Math.min(timeout ?? LIMIT_MS, deadline - Date.now())),
+		);
 		try {
 			let [code, stdout, stderr] = await Promise.all([
 				child.exited,
@@ -253,6 +273,7 @@ async function main(): Promise<void> {
 			DATABASE_URL: url,
 			SESSION_SIGNING_KEY: randomBytes(32).toString("hex"),
 			CHOPIN_SOURCE_COMMIT: commit,
+			...(selected.shard ? { CHOPIN_CONVERSATION_PLAN_SHARD: selected.shard } : {}),
 		};
 		let environment: string[] = [];
 		// Docker otherwise preserves arbitrary ENV entries embedded in the runtime image.

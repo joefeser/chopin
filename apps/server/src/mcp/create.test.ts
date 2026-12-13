@@ -104,6 +104,38 @@ describe("the MCP creation protocol", () => {
 		).toMatch(/<Callout (?=[^>]*id="[0-7][0-9A-HJKMNP-TV-Z]{25}")(?=[^>]*type="note")/);
 	});
 
+	it("gives the host the OS the document's Planner runs on, Linux unless it names Windows", async () => {
+		let asked: string[] = [];
+		let mcp = handler({
+			caller: () => "octocat",
+			documents: reader(),
+			create: {
+				async create(_caller: string, input: CreateDocumentInput, os) {
+					asked.push(os);
+					return {
+						kind: "created" as const,
+						document: {
+							id: "created",
+							title: input.title,
+							brief: input.brief,
+							source: input.plan,
+							revision: 0,
+							url: "/channels/created",
+						},
+					};
+				},
+			},
+		});
+		expect((await json(await mcp(call(7, creation)))).error).toBeUndefined();
+		expect((await json(await mcp(call(8, { ...creation, os: "windows" })))).error)
+			.toBeUndefined();
+		expect((await json(await mcp(call(9, { ...creation, os: "linux" })))).error).toBeUndefined();
+		expect(asked).toEqual(["linux", "windows", "linux"]);
+		let refused = await json(await mcp(call(10, { ...creation, os: "macos" })));
+		expect(refused.error).toMatchObject({ code: -32602 });
+		expect(asked).toHaveLength(3);
+	});
+
 	it("returns dialect issues without asking the host to persist an invalid plan", async () => {
 		let created = false;
 		let mcp = handler({
@@ -145,6 +177,56 @@ describe("the MCP creation protocol", () => {
 
 		expect((result.result as { structuredContent: { issues: unknown[] } }).structuredContent.issues)
 			.toEqual([expect.objectContaining({ code: "parse", path: "root" })]);
+	});
+
+	it("refuses a wireframe or seecode fence its validator refuses, naming the line and the fence, before the host persists it", async () => {
+		let received: CreateDocumentInput[] = [];
+		let mcp = handler({
+			caller: () => "octocat",
+			documents: reader(),
+			create: {
+				async create(_caller, input) {
+					received.push(input);
+					return { kind: "forbidden" as const };
+				},
+			},
+		});
+		let issues = async (id: number, plan: string) => {
+			let result = await json(await mcp(call(id, { ...creation, plan })));
+			expect((result.result as { isError: boolean }).isError).toBe(true);
+			return (result.result as { structuredContent: { issues: unknown[] } }).structuredContent
+				.issues;
+		};
+		let wireframe = '```wireframe\npanel "Review"\n  slider "Volume"\n```\n';
+
+		expect(await issues(10, `# Draft\n\nPrivate rollout notes.\n\n${wireframe}`)).toEqual([{
+			code: "invalid-wireframe",
+			message:
+				'Invalid wireframe (lines count from inside the fence): line 2: Unknown kind "slider".',
+			path: "root > code[0]",
+		}]);
+		// A fence inside a component is named by its place there.
+		expect(
+			await issues(11, `# Draft\n\n<Callout type="note">\n\n${wireframe}\n</Callout>\n`),
+		).toEqual([expect.objectContaining({
+			code: "invalid-wireframe",
+			path: "root > Callout[0] > code[0]",
+		})]);
+		expect(await issues(12, '# Draft\n\n```seecode\n{"type":"architecture"}\n```\n')).toEqual([
+			expect.objectContaining({
+				code: "invalid-seecode",
+				message: expect.stringContaining("Invalid seecode diagram"),
+				path: "root > code[0]",
+			}),
+		]);
+		expect(received).toHaveLength(0);
+
+		// A wireframe its validator takes is created.
+		await mcp(call(13, {
+			...creation,
+			plan: '# Draft\n\n```wireframe\npanel "Review"\n  button "Save"\n```\n',
+		}));
+		expect(received).toHaveLength(1);
 	});
 
 	it("allows a corrected retry with the same idempotency key after validation fails", async () => {

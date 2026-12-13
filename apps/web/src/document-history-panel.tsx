@@ -1,13 +1,14 @@
 import { AgentFace, Face } from "@chopin/editor/face";
-import { personName, PLANNER_NAME } from "@chopin/editor/people";
 import { StaticPlanEditor } from "@chopin/editor/static";
 import { ArrowLeftIcon, CloseIcon } from "@chopin/icons";
+import { AI_ACCOUNTS_PATH } from "@chopin/protocol/ai-credentials";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import {
 	documentHistory,
 	documentVersion,
+	editsBy,
 	historyAge,
 	historyEntries,
 	historyExact,
@@ -16,8 +17,12 @@ import {
 	requestHistorySummaries,
 	restoreDocumentVersion,
 	SUMMARIZED_SESSIONS,
+	versionAuthors,
+	who,
+	whoAll,
 } from "./document-history";
 import { IconButton } from "./icon-button";
+import { navigateTo } from "./chat/navigate";
 
 import "./document-history.css";
 
@@ -39,15 +44,29 @@ const DETAIL_DELAY_MS = 900;
 const SUMMARY_POLL_MS = 2_000;
 const SUMMARY_WAIT_MS = 30_000;
 
-function who(author: VersionAuthor | undefined, self: string): string {
-	if (!author) return PLANNER_NAME;
-	return author.login === self ? "You" : personName(author.login);
-}
-
 function Mark({ author }: { author?: VersionAuthor }) {
 	return author
 		? <Face decorative handle={author.login} size={18} textSize="2xs" />
 		: <AgentFace size={18} />;
+}
+
+/** The faces of a session's first two people, or Chopin's. */
+function Marks({ authors }: { authors: VersionAuthor[] }) {
+	if (authors.length < 2) return <Mark {...(authors[0] ? { author: authors[0] } : {})} />;
+	return (
+		<span className="history-entry-faces">
+			{authors.slice(0, 2).map(author => (
+				<Face
+					decorative
+					handle={author.login}
+					key={author.login}
+					ring="page"
+					size={18}
+					textSize="2xs"
+				/>
+			))}
+		</span>
+	);
 }
 
 type Detail = { label: string; at: string; top: number; left: number };
@@ -84,8 +103,11 @@ export function DocumentHistoryPanel(
 	// Rows show at once; summaries the server has not written yet are asked for when History
 	// opens, shown as skeletons, and filled in as they arrive.
 	let [summarising, setSummarising] = useState(false);
+	// Summaries would be written on this person's AI accounts, and they have none.
+	let [noAccount, setNoAccount] = useState(false);
 	useEffect(() => {
 		let controller = new AbortController();
+		setNoAccount(false);
 		let asked = false;
 		let waitUntil = 0;
 		let poll: number | undefined;
@@ -103,11 +125,13 @@ export function DocumentHistoryPanel(
 					}
 					if (asked) return;
 					asked = true;
-					let state = await requestHistorySummaries(channelId, controller.signal).then(
-						result => result.state,
-						() => "unavailable" as const,
+					let answer = await requestHistorySummaries(channelId, controller.signal).then(
+						result => result,
+						() => ({ state: "unavailable" as const, reason: undefined }),
 					);
-					if (state !== "pending" || controller.signal.aborted) return;
+					if (controller.signal.aborted) return;
+					setNoAccount(answer.reason === "no-ai-account");
+					if (answer.state !== "pending") return;
 					waitUntil = Date.now() + SUMMARY_WAIT_MS;
 					setSummarising(true);
 					poll = window.setInterval(() => void load(), SUMMARY_POLL_MS);
@@ -197,6 +221,25 @@ export function DocumentHistoryPanel(
 					</p>
 				)}
 				{!history && !failed && <p className="history-note">Loading history…</p>}
+				{noAccount && (
+					<p className="history-note">
+						Summaries are written on your AI account. Add one in{" "}
+						<a
+							className="history-note-link"
+							href={AI_ACCOUNTS_PATH}
+							onClick={event => {
+								if (
+									event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey
+									|| event.altKey
+								) return;
+								event.preventDefault();
+								navigateTo(AI_ACCOUNTS_PATH);
+							}}
+						>
+							AI accounts
+						</a>.
+					</p>
+				)}
 				<ol className="history-entries">
 					{entries.map((entry, index) => {
 						let gap = index === 0 ? 0 : historyGap(entries[index - 1]!.at, entry.at);
@@ -221,7 +264,7 @@ export function DocumentHistoryPanel(
 								</li>
 							);
 						}
-						let name = who(entry.version.author, self);
+						let name = whoAll(versionAuthors(entry.version), self);
 						let current = entry.current ? !selected : selected === entry.version.id;
 						let what = entry.version.summary ?? "made edits";
 						let pending = !entry.version.summary && summarising && index < SUMMARIZED_SESSIONS;
@@ -235,7 +278,7 @@ export function DocumentHistoryPanel(
 									onMouseLeave={hideDetail}
 									type="button"
 								>
-									<Mark {...(entry.version.author ? { author: entry.version.author } : {})} />
+									<Marks authors={versionAuthors(entry.version)} />
 									<span className="history-entry-who">{name}</span>
 									{pending
 										? <span aria-label="Summarising" className="history-entry-skeleton" />
@@ -292,7 +335,7 @@ export function DocumentVersionBar(
 			mounted.current = false;
 		};
 	}, []);
-	let name = version.author?.login === self ? "Your edits" : `${who(version.author, self)}’s edits`;
+	let name = editsBy(version, self);
 	return (
 		<div className="history-version-bar">
 			<button className="btn btn-sm btn-ghost shrink-0" onClick={onBack} type="button">

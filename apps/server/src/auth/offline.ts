@@ -75,6 +75,9 @@ function denied(): never {
 /** Adapter for the existing identity/repository port. No method performs network I/O. */
 export class OfflineIdentity implements GitHub {
 	constructor(readonly directory: OfflineDirectory, private key: Uint8Array) {}
+	async teamMembership() {
+		return undefined;
+	}
 	#sign(value: string): string {
 		return createHmac("sha256", this.key).update(`chopin-offline:${value}`).digest("hex");
 	}

@@ -93,3 +93,86 @@ test("reduced motion also applies to pointer-opened overlays", async ({ page }) 
 	await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
 	await expect(dialog).toHaveCount(0);
 });
+
+test("OS chip: both systems until chopin is asked to work, then only a new document on the other, by keyboard", async ({ page }) => {
+	let chat = plate(page, "chat");
+	// Other plates hold menus drawn open; the chip's is the one saying what its document runs on.
+	let menuOf = (note: string) => page.getByRole("menu").filter({ hasText: note });
+	let choosing = chat.getByRole("button", { name: "Runs on Linux", exact: true });
+	await choosing.focus();
+	await page.keyboard.press("ArrowDown");
+	let choices = menuOf(
+		"Runs on Linux. Choose the OS before asking chopin to work on this document.",
+	);
+	await expect(choices).toBeVisible();
+	await expect(choices.getByRole("menuitemradio")).toHaveCount(2);
+	await expect(choices.getByRole("menuitemradio", { name: "Linux", exact: true }))
+		.toHaveAttribute("aria-checked", "true");
+	await page.keyboard.press("Escape");
+	await expect(choices).toHaveCount(0);
+	await expect(choosing).toBeFocused();
+	let fixed = chat.getByRole("button", { name: "Runs on Windows", exact: true });
+	await fixed.focus();
+	await page.keyboard.press("ArrowDown");
+	let other = menuOf("Runs on Windows. To use Linux, start a new document.");
+	await expect(other).toBeVisible();
+	await expect(other.getByRole("menuitemradio")).toHaveCount(0);
+	await expect(other.getByRole("menuitem", { name: "New document on Linux", exact: true }))
+		.toBeFocused();
+	await page.keyboard.press("Escape");
+	await expect(other).toHaveCount(0);
+	await expect(fixed).toBeFocused();
+});
+
+test("account menu: the chosen theme reads as chosen under the pointer that chose it, at rest and under the keyboard", async ({ page }) => {
+	let menu = plate(page, "dropdowns").getByRole("menu");
+	let row = menu.getByRole("group", { name: "Theme", exact: true });
+	let segment = (name: string) => row.getByRole("menuitemradio", { name, exact: true });
+	// The petrol wash and edge and the hover surface, as the page resolves them in its theme now.
+	let roles = () =>
+		menu.evaluate(element => {
+			let probe = document.createElement("span");
+			probe.style.background = "var(--color-brand-wash)";
+			probe.style.color = "var(--color-brand)";
+			probe.style.borderColor = "var(--color-hover)";
+			element.append(probe);
+			let style = getComputedStyle(probe);
+			let resolved = {
+				wash: style.backgroundColor,
+				edge: style.color,
+				hover: style.borderTopColor,
+			};
+			probe.remove();
+			return resolved;
+		});
+	await row.scrollIntoViewIfNeeded();
+	for (
+		let [name, other] of [["Dark", "Light"], ["Light", "System"], ["System", "Dark"]] as const
+	) {
+		await segment(name).click();
+		await expect(segment(name)).toHaveAttribute("aria-checked", "true");
+		let { edge, hover, wash } = await roles();
+		// Still under the pointer, the segment just chosen is the petrol wash inside the petrol edge.
+		await expect(segment(name)).toHaveCSS("background-color", wash);
+		await expect(segment(name)).toHaveCSS("outline-style", "solid");
+		await expect(segment(name)).toHaveCSS("outline-color", edge);
+		// Another segment under the pointer takes the hover surface, never the chosen look.
+		await segment(other).hover();
+		await expect(segment(other)).toHaveCSS("background-color", hover);
+		await expect(segment(other)).toHaveCSS("outline-style", "none");
+		await expect(segment(name)).toHaveCSS("background-color", wash);
+		await page.mouse.move(0, 0);
+		await expect(segment(name)).toHaveCSS("background-color", wash);
+		await expect(segment(other)).not.toHaveCSS("background-color", wash);
+	}
+	// The keyboard's focus ring takes the edge's place on the chosen segment, which keeps its wash.
+	let { wash } = await roles();
+	await segment("System").focus();
+	await page.keyboard.press("ArrowLeft");
+	await expect(segment("Dark")).toBeFocused();
+	await expect(segment("Dark")).not.toHaveCSS("background-color", wash);
+	await page.keyboard.press("ArrowRight");
+	await expect(segment("System")).toBeFocused();
+	await expect(segment("System")).toHaveCSS("background-color", wash);
+	await expect(segment("System")).toHaveCSS("outline-width", "2px");
+});

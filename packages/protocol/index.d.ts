@@ -10,6 +10,8 @@
  * and the browser can depend on it without either pulling the other in.
  */
 
+import type { AgainReason, RefusalCode, RunnerReason, StartCode } from "./reasons";
+
 /** Every frame on the wire. */
 export type Frame = {
 	kind: string;
@@ -39,7 +41,7 @@ export type Request<T> = T & { rid: string };
  * invite frames that disagree with the connection that carried them.
  */
 export declare namespace Session {
-	export type Incoming = Request<Ping>;
+	export type Incoming = Request<Ping> | Focus;
 
 	export type Outgoing =
 		| Hello
@@ -49,6 +51,7 @@ export declare namespace Session {
 		| Channel
 		| Deleted
 		| Planner
+		| Runner
 		| Restarting
 		| Failure
 		| Ping;
@@ -186,13 +189,27 @@ export declare namespace Session {
 			machine?: string;
 			failure?: PlannerStartFailure;
 			attempt?: number;
+			/**
+			 * Its place in the line every machine takes from, from 1, while no machine with room may take
+			 * it yet: no machine is asked to start it until one does.
+			 */
+			waiting?: number;
+			/** The machine asked to start it is one of the pool's, which no one owns. */
+			pool?: true;
+			/**
+			 * Why it is starting again, where it is (`AGAIN_REASONS` in `@chopin/protocol/reasons`): its
+			 * last machine didn't start it in time, its backend stopped before it started there, or its
+			 * machine was lost. Gone once it attaches.
+			 */
+			again?: AgainReason;
 		}
 		| { state: "none" };
 
 	/**
 	 * Why a machine's Planner backend keeps failing to start, as its connector last said.
-	 * `reason` is the last line the backend wrote to stderr that says why, else how it ended,
-	 * with credentials masked and the home directory as `~`. `attempts` counts the launches
+	 * `reason` is Chopin's words for the kind of failure and how it ended (`startFailureSaid` in
+	 * `@chopin/protocol/planner-start`), never the line the backend printed, which can echo a
+	 * provider's key and stays in the machine's log. `attempts` counts the launches
 	 * in a row that exited before staying up and `at` is when the last one did (ISO 8601).
 	 * The connector is retrying until the Planner attaches, which clears it.
 	 *
@@ -205,6 +222,16 @@ export declare namespace Session {
 		attempts: number;
 		reason: string;
 		at: string;
+		/**
+		 * Why, as a code a client reads instead of `reason` (`START_REASONS` in
+		 * `@chopin/protocol/reasons`): the kind its machine reported (`StartFailureKind`, `sandbox`
+		 * among them); Chopin's own word where its connector can't say (`stopped-silently`,
+		 * `not-connected-yet`, `not-answering`, or `image-outdated` for a chopin too old to say why);
+		 * or why Chopin itself holds it back on the pool: `start-stalled`, it didn't start on 2 pool
+		 * machines in a row and waits until someone asks for it again; `pool-start-paused`, the pool's
+		 * start breaker holds every Planner back until it tries one again by itself.
+		 */
+		code?: StartCode;
 	};
 
 	/**
@@ -217,11 +244,54 @@ export declare namespace Session {
 	export type Planner = KIND<"session:planner"> & { planner: PlannerAttachment };
 
 	/**
+	 * Where a server runs a pool, the OS the document's runner runs (`os`), whether it is fixed
+	 * (`fixed`), and how far the runner its next launch will use has come (`phase`): `waiting` for a
+	 * VM, at `position` (from 1) among the documents waiting for one of its OS, with
+	 * `reason: "no-machine-for-os"` while the pool has no VM of that OS at all,
+	 * `reason: "no-machine-of-size"` while it has some but none made at the pool's
+	 * current size for it, or with no position and `reason: "pool-start-paused"` while the pool's start
+	 * breaker holds its Planner back (sessions haven't been starting on the pool's machines, so it
+	 * asks for none until the pool tries one again); `starting`, a VM coming for it; `connecting`, its
+	 * first launch there being prepared; `ready`, a launch of it started there. No `phase` while the
+	 * document has no work on the pool and no runner. Sent once after `Hello` and to the whole room on
+	 * every change; a server without a pool never sends it.
+	 */
+	export type Runner = KIND<"session:runner"> & {
+		os: "linux" | "windows";
+		/**
+		 * Its OS is fixed: its Planner has started (its first message or turn), or an agent made it.
+		 * Only a new document runs on the other.
+		 */
+		fixed?: true;
+		phase?: "waiting" | "starting" | "connecting" | "ready";
+		position?: number;
+		reason?: RunnerReason;
+	};
+
+	/**
 	 * The server is about to close this socket with 1012 because it is restarting, and a new process
 	 * is expected to take over within `reconnectWithinMs`. Sent just before the close, so a client
 	 * that sees the close as anything but 1012 still treats it as a restart. Older clients ignore it.
 	 */
-	export type Restarting = KIND<"session:restarting"> & { reconnectWithinMs: number };
+	export type Restarting = KIND<"session:restarting"> & {
+		reconnectWithinMs: number;
+		/**
+		 * How long the client spreads its first attempt to come back, from 0: 0 behind a proxy that
+		 * holds that attempt until the next process is ready. Absent, the client spreads it over its
+		 * own interval.
+		 */
+		reconnectSpreadMs?: number;
+		/**
+		 * Set when this notice arrives ahead of close so the client can pre-connect its next socket
+		 * while the current socket continues serving edits (`make-before-break`).
+		 */
+		early?: true;
+		/**
+		 * Same-origin WebSocket path (`/ws/handover`) for pre-connecting to the incoming standby slot
+		 * while this socket stays open. Clients must accept only the literal `"/ws/handover"`.
+		 */
+		nextPath?: "/ws/handover";
+	};
 
 	/** Broadcast whenever the membership of the room changes. */
 	export type Presence = KIND<"session:presence"> & {
@@ -247,11 +317,11 @@ export declare namespace Session {
 		 * Set for a refusal the client presents in full rather than as a generic
 		 * failure. `planner-not-attached`: a Planner request under `HARNESS=remote`
 		 * to a document no client is attached to; `message` says how to attach one.
-		 * `planner-busy`: a message to the Planner while a turn runs on a harness taking no input
-		 * mid-run: it is refused, never held, and `message` says to stop the turn to ask now. Final.
-		 * `planner-starting`: a message to the Planner while another person's turn waits to start on a
-		 * harness taking no input mid-run: it is refused, never held, and `message` says to send again
-		 * once that turn has answered, and asks for no Stop. Final.
+		 * `queue-full`: a message to the Planner when as many messages as a Chat keeps already wait in
+		 * line for it: it is not added, and `message` says so. Final.
+		 * `planner-busy`, `planner-starting`: what an earlier server answered a message to the Planner
+		 * while a turn ran, or waited to start, on a harness taking no input mid-run; a server that
+		 * keeps such a message in line never sends them for a message. Final.
 		 * `no-ai-account`: a message to the Planner from a person with no AI account it can use (no
 		 * Copilot access and no API key), or whose Copilot access couldn't be checked and who has no
 		 * key: it is refused, never held, and `message` says which, to that person alone, with where
@@ -261,24 +331,41 @@ export declare namespace Session {
 		 * child that failed, the person's AI accounts changing while they were read). The message is
 		 * fine and is sent again, with the same request id, and is kept once even if an earlier
 		 * attempt was saved before its answer was lost. Any refusal of a send without a code, or with
-		 * `planner-not-attached`, `planner-busy`, `planner-starting` or `no-ai-account`, is final.
+		 * `planner-not-attached`, `queue-full`, `planner-busy`, `planner-starting` or
+		 * `no-ai-account`, is final.
 		 */
 		code?:
 			| "planner-not-attached"
 			| "planner-busy"
 			| "planner-starting"
+			| "queue-full"
 			| "no-ai-account"
 			| "temporarily-unavailable";
+		/**
+		 * With `planner-not-attached`, why, as a code a client reads instead of `message`
+		 * (`REFUSALS` in `@chopin/protocol/reasons`): `no-machine` (the pool has none for it),
+		 * `no-client`, `offline`, `reconnecting`, `waiting`, `still-starting`, `cant-start`,
+		 * `start-stalled`, `pool-start-paused`, `runner-moving` or `turn-unrecorded`.
+		 */
+		reason?: RefusalCode;
 	};
 
 	/** Liveness, and the smallest thing that proves request correlation works. */
 	export type Ping = KIND<"session:ping">;
+
+	/**
+	 * The document is in view with focus: the page is visible and its window has focus. Sent when it
+	 * gains focus and every minute while it keeps it, never while hidden. It keeps a runner the
+	 * document already has from going to sleep; it never starts one.
+	 */
+	export type Focus = KIND<"session:focus">;
 }
 
 /**
  * The Projects sidebar's own socket at `/ws/sidebar`, which carries unanswered
  * decision counts for every repository the sidebar shows whether or not a
- * document is open, and says when a repository's documents change. Admission authenticates the browser session only; each
+ * document is open, says when a document's open decision cards change, and says
+ * when a repository's documents change. Admission authenticates the browser session only; each
  * repository is authorized when it is watched. Room sockets carry none of these
  * frames. Requests fail with `Session.Failure`, and `Session.Ping` works here too.
  */
@@ -287,8 +374,10 @@ export declare namespace Sidebar {
 
 	export type Outgoing =
 		| Decisions
+		| Cards
 		| Catalogue
 		| Watched
+		| Unwatched
 		| Snapshot
 		| Session.Restarting
 		| Session.Failure
@@ -323,6 +412,21 @@ export declare namespace Sidebar {
 		revision: number;
 	};
 
+	/**
+	 * A document's open decision cards changed: one was asked, answered, discarded, closed or
+	 * reopened, retitled, or someone started or cleared an unsaved answer on one. Sent to every
+	 * socket watching the repository after the commit, even when the document's unanswered count is
+	 * unchanged, and never for an edit within an unsaved answer. It carries no card: read the
+	 * document's cards again (`GET /api/decisions?channel=<channelId>`,
+	 * `@chopin/protocol/decision-inbox`).
+	 */
+	export type Cards = KIND<"sidebar:cards"> & {
+		repositoryId: string;
+		channelId: string;
+		/** The channel storage revision the change was committed at. */
+		revision: number;
+	};
+
 	/** One repository the Projects sidebar shows, and loaded documents to reconcile there. */
 	export type WatchedRepository = {
 		/** GitHub node ID; authoritative, and must match what `owner/name` resolves to. */
@@ -338,9 +442,9 @@ export declare namespace Sidebar {
 	 * additive: a socket watches at most 200 repositories and refuses the excess.
 	 * The server checks GitHub read access before subscribing a repository it is not
 	 * already watching under the same name, and rechecks every watched repository
-	 * periodically, dropping it when access is denied. Repeat a watched repository
-	 * to reconcile documents loaded since; send more than 500 documents for one
-	 * repository across several frames. Repeating a watched repository, even with no
+	 * periodically, dropping it when access is denied and saying so with `Unwatched`.
+	 * Repeat a watched repository to reconcile documents loaded since; send more than
+	 * 500 documents for one repository across several frames. Repeating a watched repository, even with no
 	 * documents, also sends a fresh `Snapshot` ordered after every earlier frame, so
 	 * a client can resynchronize a total it can no longer order. Send the full list
 	 * after every connection.
@@ -364,6 +468,15 @@ export declare namespace Sidebar {
 		watched: string[];
 		refused: string[];
 		unavailable: string[];
+	};
+
+	/**
+	 * The server stopped watching these repositories because GitHub refused the person when it
+	 * checked their access again. Drop what the socket said of them, counts and open cards alike;
+	 * watch one again only once the person can read it.
+	 */
+	export type Unwatched = KIND<"sidebar:unwatched"> & {
+		repositoryIds: string[];
 	};
 
 	/**

@@ -104,7 +104,8 @@ test("saved room messages name a document with analysis off, then allow later re
 test("detached naming coalesces durably, bypasses gated analysis jobs, and wakes once attached", async () => {
 	let h = await headingMemory(false);
 	let attached = false;
-	h.context.plannerNotAttached = async () => attached ? undefined : "Attach the Planner";
+	h.context.plannerNotAttached = async () =>
+		attached ? undefined : { reason: "no-machine", message: "Attach the Planner" };
 	try {
 		h.plan.conversationPlanJobs = Jobs.enqueue([], {
 			kind: "refine",
@@ -163,12 +164,10 @@ test("the production build-release callback activates titles and resumes naming 
 		h.plan.persistence.documentTitles = true;
 		// A generated name, so the title is still the job's to draft.
 		h.plan.persistence.committedTitle = "quiet-river";
-		h.plan.persistence.liveBuild = false;
 		h.plan.persistence.onEditingUnlocked = createEditingUnlocked({
 			withDocumentLock: async (_id, action) => action(),
 			opened: id => id === h.plan.id ? h.plan : undefined,
 			wake: h.runtime.wake,
-			refreshSpikes: () => undefined,
 			onError: (_message, error) => h.errors.push(error),
 		});
 		h.onStart(async () => {
@@ -211,7 +210,10 @@ test("the production build-release callback activates titles and resumes naming 
 
 test("pending detached naming survives reopen and uses a newly bound authenticated context", async () => {
 	let h = await headingMemory(false);
-	h.context.plannerNotAttached = async () => "Attach the Planner";
+	h.context.plannerNotAttached = async () => ({
+		reason: "no-machine",
+		message: "Attach the Planner",
+	});
 	let reopened: Plan.Plan | undefined;
 	let owners = new ActiveOwnerBindings(h.context.auth);
 	try {

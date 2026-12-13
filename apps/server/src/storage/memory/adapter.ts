@@ -1,5 +1,15 @@
+import { ulid } from "@chopin/dialect";
+import { digestPrefix, inventoryTime, type PoolWorkRow, sessionsPrefix } from "../pool-work";
 import { finalizeTitleReceipt } from "../title";
-import { conflict, missing, unavailable } from "../errors";
+import {
+	ChannelArchived,
+	ChannelEpochChanged,
+	ChannelMissing,
+	conflict,
+	missing,
+	unavailable,
+	WriterLeaseLost,
+} from "../errors";
 import { documentSlug, documentSlugCandidate } from "../../channels/slug";
 import { sidecarUnansweredDecisions } from "../../questions/unanswered";
 import { childSidecarWithoutConversation } from "../child-conversation";
@@ -8,32 +18,55 @@ import { MemoryExperimentStore } from "./experiments";
 import { MemoryChatAttachmentStore } from "./chat-attachments";
 import { MemoryImageStore } from "./images";
 import { MemoryDecisionAnswerStore } from "./decision-answers";
+import { MemoryDecisionInboxStore } from "./decision-inbox";
 import { MemoryDocumentVersionStore } from "./versions";
 import { MemoryMachineStore } from "./machines";
+import { MemoryPoolStore } from "./pool";
 import { MemoryDeferredTurnStore } from "./deferred-turns";
 import { MemoryMcpInvocationStore } from "./mcp-invocations";
+import { MemorySystemInstructionStore } from "./system-instructions";
 import { MemoryMcpSessionStore } from "./mcp-sessions";
 import { MemoryPlannerCredentialStore } from "./planner-credentials";
 import { MemoryMachineDatabaseStore } from "./machine-databases";
+import { MemoryRepositoryLoginStore } from "./repository-logins";
+import { MemoryCredentialFormStore } from "./credential-forms";
 import { MemoryAiCredentialStore, MemoryAiPlaceholderStore } from "./ai-credentials";
 import { MemoryAiUsageStore } from "./ai-usage";
+import { MemoryAllowedTeamStore } from "./allowed-teams";
+import { MemoryDocumentRefStore } from "./document-refs";
+import { MemoryGitHubRefusalStore } from "./github-refusals";
+import { MemoryOAuthStore } from "./oauth";
+import { MemoryCopilotAnswerStore } from "./copilot-answers";
 import { AiCutoffs } from "../ai-cutoffs";
+import { REVOCATION_LOGINS } from "../port";
 import { MemoryChatThreadStore } from "./chat-threads";
 import { MemoryPlannerLinkHoldStore } from "./planner-holds";
 import { MemoryPlannerCatalogStore } from "./planner-catalogs";
 import { MemoryPlannerModelChoiceStore } from "./planner-model-choices";
 import { MemoryResearchWorkspaceStore } from "./research";
-import { researchProjectionAllowed, ResearchProjectionConflict } from "../model";
+import {
+	changesOs,
+	CHECKPOINT_RETAIN_UPDATES,
+	fixedOsNeeds,
+	researchProjectionAllowed,
+	ResearchProjectionConflict,
+	StandingEnded,
+} from "../model";
 
+import { SIGN_OUT_PENDING } from "../sign-out-pending";
 import type {
 	AddUserProject,
 	AddUserProjectResult,
 	AgentState,
+	BuildHold,
+	CatchUpResult,
 	ChannelArchiveInput,
 	ChannelArchiveResult,
 	ChannelCursor,
 	ChannelDecisionCount,
 	ChannelDelete,
+	ChannelNeedsInput,
+	ChannelNeedsResult,
 	ChannelPage,
 	ChannelRecord,
 	ChannelScanCursor,
@@ -41,51 +74,85 @@ import type {
 	ChannelSnapshot,
 	ChannelUpdate,
 	ChannelWidthInput,
+	ChatQueueRow,
 	CommitChannel,
 	CommitResult,
 	CreateChannel,
+	FixChannelOsInput,
 	JsonValue,
 	Lease,
 	LeasePeek,
+	LoginRest,
+	PreReadCursor,
 	PublishChannelDescription,
 	PublishChannelDescriptionResult,
 	RecordNavigationVisit,
 	RenameChannel,
 	RenameResult,
 	ReplaceChannel,
+	RestTurn,
 	SaveCheckpoint,
 	StoredChannel,
 	StoredEvent,
 	StoredWebSession,
+	TranscriptDelta,
+	TranscriptEntryRow,
 	UpdateAgentContext,
 	UserNavigation,
 	UserProject,
 	UserRecord,
 } from "../model";
 import type {
+	AiCredentialStore,
 	AiPlaceholderStore,
 	BackgroundJobStore,
+	BuildHoldStore,
 	ChannelStore,
 	ChatAttachmentStore,
+	ChatQueueStore,
 	ChatThreadStore,
 	CollaborationStore,
+	CredentialFormStore,
 	DecisionAnswerStore,
+	DecisionInboxStore,
 	DeferredTurnStore,
+	DocumentRefStore,
 	DocumentVersionStore,
+	GitHubRefusalStore,
 	ImageStore,
 	LeaseStore,
+	MachineDatabaseStore,
 	MachineStore,
 	McpInvocationStore,
 	NavigationStore,
+	OAuthStore,
+	OwedRevocation,
 	PlannerCatalogStore,
 	PlannerCredentialStore,
 	PlannerLinkHoldStore,
 	PlannerModelChoiceStore,
+	PoolStore,
+	RepositoryLoginStore,
 	ResearchWorkspaceStore,
+	RevocationOwedStore,
+	SealedValue,
 	SessionStore,
 	StorageAdapter,
 	UserStore,
 } from "../port";
+
+/**
+ * Whether a sidecar holds threads storage keeps beside it, as the PostgreSQL rows do (`threadRows`):
+ * threads each told apart by an id, and whole-number counters.
+ */
+function holdsThreads(sidecar: JsonValue | undefined): boolean {
+	if (!sidecar || typeof sidecar !== "object" || Array.isArray(sidecar)) return false;
+	let { threads, revision, documentSeq } = sidecar;
+	if (!Array.isArray(threads) || !Number.isSafeInteger(revision)) return false;
+	if (!Number.isSafeInteger(documentSeq)) return false;
+	let ids = threads.map(thread => (thread as { id?: unknown } | null)?.id);
+	return ids.every(id => typeof id === "string") && new Set(ids).size === ids.length;
+}
 
 function bytes(value: Uint8Array): Uint8Array {
 	return new Uint8Array(value);
@@ -104,6 +171,7 @@ function session(value: StoredWebSession): StoredWebSession {
 		...value,
 		expiresAt: new Date(value.expiresAt),
 		createdAt: new Date(value.createdAt),
+		...(value.presented ? { presented: bytes(value.presented) } : {}),
 		...(value.credentials
 			? {
 				credentials: {
@@ -116,12 +184,23 @@ function session(value: StoredWebSession): StoredWebSession {
 	};
 }
 
+/** A rest's key on its login: one per work and agent session. */
+function restKey(work: string, turn: RestTurn): string {
+	return `${work}\u0000${turn.session}`;
+}
+
 function project(value: UserProject): UserProject {
 	return { ...value, addedAt: new Date(value.addedAt) };
 }
 
 function navigation(value: UserNavigation): UserNavigation {
 	return { ...value, updatedAt: new Date(value.updatedAt) };
+}
+
+/** `value` needing `needs`, none where the list is empty. */
+function withNeeds(value: ChannelRecord, needs: readonly string[]): ChannelRecord {
+	let { needs: _, ...rest } = value;
+	return needs.length ? { ...rest, needs: [...needs] } : rest;
 }
 
 function channel(value: ChannelRecord): ChannelRecord {
@@ -137,11 +216,12 @@ function channel(value: ChannelRecord): ChannelRecord {
 	};
 }
 
-function snapshot(value: ChannelSnapshot): ChannelSnapshot {
+/** A copy of a checkpoint, its sidecar left out (`null`) where a lean load does not read it. */
+function snapshot(value: ChannelSnapshot, withoutSidecar = false): ChannelSnapshot {
 	return {
 		...value,
 		document: bytes(value.document),
-		sidecar: json(value.sidecar),
+		sidecar: withoutSidecar ? null : json(value.sidecar),
 		createdAt: new Date(value.createdAt),
 	};
 }
@@ -162,6 +242,24 @@ export class MemoryStorage implements StorageAdapter {
 	/** Internal transaction checkpoint; callbacks and pending work are not persisted. */
 	checkpoint() {
 		return {
+			chatQueue: this.#chatQueue,
+			buildHolds: this.#buildHolds,
+			rests: this.#rests,
+			everywhere: this.#everywhere,
+			everywherePending: this.#everywherePending,
+			everywhereGeneration: this.#everywhereGeneration,
+			presentedAt: this.#presentedAt,
+			owed: this.#owed,
+			decisionInbox: this.#decisionInbox.checkpoint(),
+			pool: this.#pool.checkpoint(),
+			oauth: this.#oauth.checkpoint(),
+			systemInstructions: this.systemInstructions.checkpoint(),
+			documentRefs: this.#documentRefs.checkpoint(),
+			forms: this.#forms.checkpoint(),
+			allowedTeams: this.allowedTeams.checkpoint(),
+			githubRefusals: this.#githubRefusals.checkpoint(),
+			repositoryLogins: this.#repositoryLogins.checkpoint(),
+			copilotAnswers: this.copilotAnswers.checkpoint(),
 			users: this.#users,
 			sessions: this.#sessions,
 			projects: this.#projects,
@@ -190,8 +288,8 @@ export class MemoryStorage implements StorageAdapter {
 			plannerCatalogs: this.#plannerCatalogs.checkpoint(),
 			chatThreads: this.#chatThreads.checkpoint(),
 			plannerCredentials: this.#plannerCredentials.checkpoint(),
-			machineDatabases: this.machineDatabases.checkpoint(),
-			aiCredentials: this.aiCredentials.checkpoint(),
+			machineDatabases: this.#machineDatabases.checkpoint(),
+			aiCredentials: this.#aiCredentials.checkpoint(),
 			aiPlaceholders: this.#aiPlaceholders.checkpoint(),
 			aiUsage: this.aiUsage.checkpoint(),
 			mcpSessions: this.mcpSessions.checkpoint(),
@@ -202,6 +300,24 @@ export class MemoryStorage implements StorageAdapter {
 	}
 
 	restore(state: ReturnType<MemoryStorage["checkpoint"]>): void {
+		this.#chatQueue = state.chatQueue;
+		this.#buildHolds = state.buildHolds;
+		this.#rests = state.rests;
+		this.#everywhere = state.everywhere;
+		this.#everywherePending = state.everywherePending;
+		this.#everywhereGeneration = state.everywhereGeneration;
+		this.#presentedAt = state.presentedAt;
+		this.#owed = state.owed;
+		this.#decisionInbox.restore(state.decisionInbox);
+		this.#pool.restore(state.pool);
+		this.#oauth.restore(state.oauth);
+		this.systemInstructions.restore(state.systemInstructions);
+		this.#documentRefs.restore(state.documentRefs);
+		this.#forms.restore(state.forms);
+		this.allowedTeams.restore(state.allowedTeams);
+		this.#githubRefusals.restore(state.githubRefusals);
+		this.#repositoryLogins.restore(state.repositoryLogins);
+		this.copilotAnswers.restore(state.copilotAnswers);
 		this.#users = state.users;
 		this.#sessions = state.sessions;
 		this.#projects = state.projects;
@@ -230,8 +346,8 @@ export class MemoryStorage implements StorageAdapter {
 		this.#plannerCatalogs.restore(state.plannerCatalogs);
 		this.#chatThreads.restore(state.chatThreads);
 		this.#plannerCredentials.restore(state.plannerCredentials);
-		this.machineDatabases.restore(state.machineDatabases);
-		this.aiCredentials.restore(state.aiCredentials);
+		this.#machineDatabases.restore(state.machineDatabases);
+		this.#aiCredentials.restore(state.aiCredentials);
 		this.#aiPlaceholders.restore(state.aiPlaceholders);
 		this.aiUsage.restore(state.aiUsage);
 		this.mcpSessions.restore(state.mcpSessions);
@@ -245,6 +361,8 @@ export class MemoryStorage implements StorageAdapter {
 		exists: id => this.#channels.has(id),
 		active: id => !this.#channels.get(id)?.archivedAt,
 		fence: lease => this.#assertLease(lease),
+		runnerHolds: (documentId, claim) =>
+			this.#machines.runnerHolds(claim.machineId, documentId, claim.tokenHash),
 		channel: id => this.#channels.get(id),
 		createChannel: input =>
 			this.#createChannel({
@@ -269,6 +387,7 @@ export class MemoryStorage implements StorageAdapter {
 	#operations = new Map<string, Map<string, Operation>>();
 	#agents = new Map<string, AgentState>();
 	#leases = new Map<string, Lease>();
+	#leaseWatchers = new Map<string, Set<() => void>>();
 	/** How many times each document has been archived, which a restore never takes back. */
 	#archiveGenerations = new Map<string, number>();
 	readonly #images = new MemoryImageStore({
@@ -281,8 +400,88 @@ export class MemoryStorage implements StorageAdapter {
 		userExists: id => this.#users.has(id),
 	});
 	readonly chatAttachments: ChatAttachmentStore = this.#chatAttachments;
+	#chatQueue = new Map<string, ChatQueueRow>();
+	readonly chatQueue: ChatQueueStore = {
+		put: async (lease, row) => {
+			this.#assertLease(lease);
+			if (!this.#channels.has(row.channelId)) throw new Error("channel is missing");
+			this.#chatQueue.set(
+				JSON.stringify([row.channelId, row.thread, row.entryId]),
+				structuredClone(row),
+			);
+		},
+		delete: async (lease, channelId, thread, entryId) => {
+			this.#assertLease(lease);
+			this.#chatQueue.delete(JSON.stringify([channelId, thread, entryId]));
+		},
+		list: async channelId =>
+			[...this.#chatQueue.values()]
+				.filter(row => row.channelId === channelId && this.#channels.has(channelId))
+				.sort((a, b) =>
+					a.createdAt.getTime() - b.createdAt.getTime() || a.entryId.localeCompare(b.entryId)
+				)
+				.map(row => structuredClone(row)),
+		channels: async () =>
+			[...new Set([...this.#chatQueue.values()].map(row => row.channelId))]
+				.filter(id => {
+					let channel = this.#channels.get(id);
+					return !!channel && !channel.archivedAt && !channel.parentChannelId;
+				})
+				.sort(),
+	};
+	#buildHolds = new Map<string, BuildHold>();
+	readonly buildHolds: BuildHoldStore = {
+		hold: async (lease, hold) => {
+			this.#assertLease(lease);
+			if (!this.#channels.has(hold.channelId)) throw new Error("channel is missing");
+			let kept = this.#buildHolds.get(hold.channelId);
+			if (!kept || kept.endedAt) {
+				let next: BuildHold = { ...structuredClone(hold), seq: (kept?.seq ?? 0) + 1 };
+				delete next.endedAt;
+				delete next.ended;
+				delete next.draftedAt;
+				kept = next;
+				this.#buildHolds.set(hold.channelId, kept);
+			}
+			return structuredClone(kept);
+		},
+		get: async channelId => {
+			let kept = this.#buildHolds.get(channelId);
+			return kept && structuredClone(kept);
+		},
+		drafting: async (lease, channelId, id, at) => {
+			this.#assertLease(lease);
+			let kept = this.#buildHolds.get(channelId);
+			if (kept?.id !== id || kept.endedAt) return false;
+			kept.draftedAt = new Date(at);
+			return true;
+		},
+		end: async (lease, channelId, id, at, ended) => {
+			this.#assertLease(lease);
+			let kept = this.#buildHolds.get(channelId);
+			if (kept?.id !== id || kept.endedAt) return false;
+			Object.assign(kept, { endedAt: new Date(at), ...(ended === undefined ? {} : { ended }) });
+			return true;
+		},
+		live: async () =>
+			[...this.#buildHolds.values()]
+				.filter(hold => {
+					let channel = this.#channels.get(hold.channelId);
+					return !hold.endedAt && !!channel && !channel.archivedAt && !channel.parentChannelId;
+				})
+				.sort((a, b) =>
+					a.createdAt.getTime() - b.createdAt.getTime() || a.channelId.localeCompare(b.channelId)
+				)
+				.map(hold => structuredClone(hold)),
+	};
 	readonly #decisionAnswers = new MemoryDecisionAnswerStore(id => this.#channels.has(id));
 	readonly decisionAnswers: DecisionAnswerStore = this.#decisionAnswers;
+	readonly #decisionInbox = new MemoryDecisionInboxStore({
+		channels: () => this.#channels.values(),
+		channel: id => this.#channels.get(id),
+		sidecar: id => this.#sidecars.get(id),
+	});
+	readonly decisionInbox: DecisionInboxStore = this.#decisionInbox;
 	readonly #versions = new MemoryDocumentVersionStore({
 		channelExists: id => this.#channels.has(id),
 		user: id => this.#users.get(id),
@@ -291,16 +490,94 @@ export class MemoryStorage implements StorageAdapter {
 	readonly #aiCutoffs = new AiCutoffs();
 	readonly #machines = new MemoryMachineStore(
 		id => this.#users.has(id),
-		id => this.#channels.has(id),
 		held => this.#assertLease(held),
 		() => this.#aiCutoffs.cut(),
+		id => {
+			let channel = this.#channels.get(id);
+			return channel && !channel.archivedAt
+				? `planner-${this.#plannerResets.get(id)?.getTime() ?? 0}`
+				: undefined;
+		},
+		digest => this.#pool.scalerLive(digest),
+		userId => this.#githubRefusals.refusalNow(userId),
+		(credential, machine, document) =>
+			this.#plannerCredentials.holds(
+				credential.digest,
+				machine.id,
+				document,
+				machine.tokenHash,
+				!!machine.tokenIssuedAt,
+			),
+		machineId => this.#poolWorkOn(machineId),
+		id => {
+			let channel = this.#channels.get(id);
+			return channel && {
+				repositoryId: channel.repositoryId,
+				chain: `planner-${this.#plannerResets.get(id)?.getTime() ?? 0}`,
+			};
+		},
 	);
 	readonly machines: MachineStore = this.#machines;
+	/**
+	 * The work the other stores record on a machine, as an operator's inventory names it
+	 * (`PoolWorkRow`): its Planner credentials, AI launches, claimed investigations, link holds and the
+	 * builds documents placed there, in any state.
+	 */
+	#poolWorkOn(machineId: string): PoolWorkRow[] {
+		let rows: PoolWorkRow[] = [];
+		for (let credential of this.#plannerCredentials.onMachine(machineId)) {
+			rows.push({
+				id: `credential:${credential.channelId}:${digestPrefix(credential.digest)}`,
+				active: true,
+			});
+		}
+		for (let placeholder of this.#aiPlaceholders.onMachine(machineId)) {
+			rows.push({
+				id: `launch:${placeholder.launchId}:${placeholder.provider}:${
+					digestPrefix(placeholder.digest)
+				}`,
+				active: true,
+			});
+		}
+		for (let item of this.experiments.claimedOn(machineId)) {
+			rows.push({
+				id: `investigation:${item.id}@${inventoryTime(item.attemptAt)}`,
+				active: ["queued", "running", "publishing"].includes(item.state),
+			});
+		}
+		for (let hold of this.#plannerHolds.onMachine(machineId)) {
+			rows.push({
+				id: `hold:${hold.channelId}:${hold.generation}:${hold.fencing}:${
+					sessionsPrefix(hold.sessions)
+				}`,
+				active: true,
+			});
+		}
+		for (let [channelId, sidecar] of this.#sidecars) {
+			let builds = (sidecar as { builds?: unknown } | null)?.builds;
+			if (!Array.isArray(builds)) continue;
+			for (let build of builds as Array<{ id?: unknown; state?: unknown; machineId?: unknown }>) {
+				if (build?.machineId !== machineId) continue;
+				rows.push({
+					id: `build:${channelId}:${String(build.id)}`,
+					active: ["queued", "starting", "running"].includes(build.state as string),
+				});
+			}
+		}
+		return rows;
+	}
+	readonly #pool = new MemoryPoolStore(
+		id => this.#users.has(id),
+		id => this.#machines.has(id),
+		held => this.#assertLease(held),
+	);
+	readonly pool: PoolStore = this.#pool;
 	readonly #plannerHolds = new MemoryPlannerLinkHoldStore({
 		channelExists: id => this.#channels.has(id),
 		userExists: id => this.#users.has(id),
 		sessionExists: id => this.#sessions.has(id),
 		machineExists: id => this.#machines.has(id),
+		machineRevoked: id => this.#machines.isRevoked(id),
 		assertLease: held => this.#assertLease(held),
 	});
 	readonly plannerHolds: PlannerLinkHoldStore = this.#plannerHolds;
@@ -322,23 +599,134 @@ export class MemoryStorage implements StorageAdapter {
 	});
 	readonly chatThreads: ChatThreadStore = this.#chatThreads;
 	readonly #plannerCredentials = new MemoryPlannerCredentialStore({
+		assertLease: held => this.#assertLease(held),
 		machineExists: id => this.#machines.has(id),
+		machineHolds: (id, tokenHash) => this.#machines.holds(id, tokenHash),
+		signerStands: id => this.#machines.signerStands(id),
 		channelExists: id => this.#channels.has(id),
+		userExists: id => this.#users.has(id),
+		document: id => {
+			let channel = this.#channels.get(id);
+			if (!channel) return undefined;
+			let reset = this.#plannerResets.get(id);
+			return {
+				...(channel.archivedAt ? { archivedAt: new Date(channel.archivedAt) } : {}),
+				...(reset ? { plannerResetAt: new Date(reset) } : {}),
+			};
+		},
+		signedOutEverywhereAt: userId => this.#everywhere.get(userId),
+		signOutGeneration: userId => ({
+			generation: this.#everywhereGeneration.get(userId) ?? 0,
+			pending: this.#everywherePending.has(userId),
+		}),
+		loginBrowsed: (id, userId, at) => {
+			let login = this.#sessions.get(id);
+			return !!login && login.userId === userId && login.expiresAt > (at ?? new Date())
+				&& !login.signedOutAt;
+		},
 	});
 	readonly plannerCredentials: PlannerCredentialStore = this.#plannerCredentials;
-	readonly machineDatabases = new MemoryMachineDatabaseStore({
+	readonly #machineDatabases = new MemoryMachineDatabaseStore({
 		machineExists: id => this.#machines.has(id),
 		machineRevoked: id => this.#machines.isRevoked(id),
+		admit: (bytes, kept) => this.#forms.admit(bytes, kept),
 	});
-	readonly aiCredentials = new MemoryAiCredentialStore({
+	readonly machineDatabases: MachineDatabaseStore = this.#machineDatabases;
+	readonly #forms: MemoryCredentialFormStore = new MemoryCredentialFormStore(async () => {
+		let found: SealedValue[] = [];
+		for (let [id, value] of this.#sessions) {
+			if (!value.credentials) continue;
+			found.push({
+				column: value.signedOutAt
+					? "web_sessions.held_ciphertext"
+					: "web_sessions.credential_ciphertext",
+				key: id,
+				bytes: value.credentials.ciphertext,
+			});
+		}
+		for (let [id, owed] of this.#owed) {
+			found.push({
+				column: "revocations_owed.ciphertext",
+				key: id,
+				bytes: owed.credentials.ciphertext,
+			});
+		}
+		for (let login of await this.repositoryLogins.list()) {
+			found.push({
+				column: "repository_logins.ciphertext",
+				key: login.role,
+				bytes: login.ciphertext,
+			});
+		}
+		for (let record of this.#aiCredentials.all()) {
+			let key = `${record.userId}\n${record.provider}`;
+			if (record.ciphertext) {
+				found.push({ column: "ai_credentials.ciphertext", key, bytes: record.ciphertext });
+			}
+			if (record.tokens) found.push({ column: "ai_credentials.tokens", key, bytes: record.tokens });
+		}
+		for (let login of this.#machineDatabases.all()) {
+			found.push({
+				column: "machine_databases.ciphertext",
+				key: login.machineId,
+				bytes: login.ciphertext,
+			});
+			if (login.candidate) {
+				found.push({
+					column: "machine_databases.candidate_ciphertext",
+					key: login.machineId,
+					bytes: login.candidate.ciphertext,
+				});
+			}
+		}
+		return found;
+	}, {
+		move: (value, bytes) => {
+			let same = (stored: Uint8Array) => Buffer.from(stored).equals(value.bytes);
+			if (value.column === "repository_logins.ciphertext") {
+				return this.#repositoryLogins.move(value.key, value.bytes, bytes);
+			}
+			if (value.column === "revocations_owed.ciphertext") {
+				let owed = this.#owed.get(value.key);
+				if (!owed || !same(owed.credentials.ciphertext)) return false;
+				owed.credentials = { ...owed.credentials, ciphertext: new Uint8Array(bytes) };
+				return true;
+			}
+			let login = this.#sessions.get(value.key);
+			let column = login?.signedOutAt
+				? "web_sessions.held_ciphertext"
+				: "web_sessions.credential_ciphertext";
+			if (!login?.credentials || column !== value.column || !same(login.credentials.ciphertext)) {
+				return false;
+			}
+			this.#sessions.set(value.key, {
+				...login,
+				credentials: { ...login.credentials, ciphertext: new Uint8Array(bytes) },
+			});
+			return true;
+		},
+		assertLease: lease => this.#assertLease(lease),
+	});
+	readonly credentialForms: CredentialFormStore = this.#forms;
+	readonly #repositoryLogins = new MemoryRepositoryLoginStore({
+		assertLease: held => this.#assertLease(held),
+		machineExists: id => this.#machines.has(id),
+		admit: (bytes, kept) => this.#forms.admit(bytes, kept),
+	});
+	readonly repositoryLogins: RepositoryLoginStore = this.#repositoryLogins;
+	readonly #aiCredentials = new MemoryAiCredentialStore({
 		userExists: id => this.#users.has(id),
 		assertLease: held => this.#assertLease(held),
 		cutoffs: this.#aiCutoffs,
+		admit: (bytes, kept) => this.#forms.admit(bytes, kept),
+		settled: attempt => this.#forms.settled(attempt),
 	});
+	readonly aiCredentials: AiCredentialStore = this.#aiCredentials;
 	readonly #aiPlaceholders = new MemoryAiPlaceholderStore({
 		userExists: id => this.#users.has(id),
 		assertLease: held => this.#assertLease(held),
 		machineExists: id => this.#machines.has(id),
+		machineHolds: (id, tokenHash) => this.#machines.holds(id, tokenHash),
 		channelExists: id => this.#channels.has(id),
 		generation: id => {
 			let found = this.#channels.get(id);
@@ -347,16 +735,63 @@ export class MemoryStorage implements StorageAdapter {
 		cutoffs: this.#aiCutoffs,
 	});
 	readonly aiPlaceholders: AiPlaceholderStore = this.#aiPlaceholders;
+	readonly copilotAnswers = new MemoryCopilotAnswerStore({
+		assertLease: held => this.#assertLease(held),
+	});
+	readonly allowedTeams = new MemoryAllowedTeamStore({
+		assertLease: held => this.#assertLease(held),
+	});
+	readonly #githubRefusals = new MemoryGitHubRefusalStore({
+		userExists: id => this.#users.has(id),
+		assertLease: held => this.#assertLease(held),
+		endGrants: (userId, at) => this.#oauth.endFor(userId, at),
+		sealedRevisions: (userId, at) =>
+			new Map(
+				[...this.#sessions.values()]
+					.filter(value => value.userId === userId && value.credentials && value.expiresAt > at)
+					.toSorted((a, b) =>
+						b.createdAt.getTime() - a.createdAt.getTime() || a.id.localeCompare(b.id)
+					)
+					.slice(0, REVOCATION_LOGINS)
+					.map(value => [value.id, value.credentials!.revision]),
+			),
+	});
+	readonly githubRefusals: GitHubRefusalStore = this.#githubRefusals;
+	readonly #documentRefs = new MemoryDocumentRefStore({
+		channelExists: id => this.#channels.has(id),
+		assertLease: held => this.#assertLease(held),
+	});
+	readonly documentRefs: DocumentRefStore = this.#documentRefs;
 	readonly aiUsage = new MemoryAiUsageStore({
 		userExists: id => this.#users.has(id),
 		assertLease: held => this.#assertLease(held),
 	});
 	readonly mcpSessions = new MemoryMcpSessionStore();
+	readonly #oauth = new MemoryOAuthStore({
+		userExists: id => this.#users.has(id),
+		loginLive: (sessionId, userId, at) => {
+			let login = this.#sessions.get(sessionId);
+			return !!login && login.userId === userId && login.expiresAt > at && !login.signedOutAt;
+		},
+		logins: userId =>
+			[...this.#sessions.values()].filter(login => login.userId === userId).map(login => login.id),
+		loginKept: sessionId => this.#sessions.has(sessionId),
+		withheld: userId => this.#githubRefusals.withheldNow(userId),
+		pending: userId => this.#githubRefusals.pendingNow(userId),
+	});
+	readonly oauth: OAuthStore = this.#oauth;
 	readonly #mcpInvocations = new MemoryMcpInvocationStore({
 		channelExists: id => this.#channels.has(id),
 		assertLease: held => this.#assertLease(held),
 	});
 	readonly mcpInvocations: McpInvocationStore = this.#mcpInvocations;
+	readonly systemInstructions = new MemorySystemInstructionStore({
+		live: id => {
+			let channel = this.#channels.get(id);
+			return !!channel && !channel.archivedAt;
+		},
+		assertLease: held => this.#assertLease(held),
+	});
 	readonly deferredTurns: DeferredTurnStore = new MemoryDeferredTurnStore({
 		assertLease: held => this.#assertLease(held),
 	});
@@ -388,72 +823,427 @@ export class MemoryStorage implements StorageAdapter {
 	};
 
 	readonly sessions: SessionStore = {
-		create: input => {
+		create: async (input, attempt) => {
 			if (!this.#users.has(input.userId)) throw missing(`user ${input.userId} does not exist`);
 			if (this.#sessions.has(input.id)) throw conflict(`session ${input.id} already exists`);
+			this.#forms.admit(input.credentials?.ciphertext);
 			this.#sessions.set(input.id, session(input));
-			return Promise.resolve();
+			this.#forms.settled(attempt);
+		},
+		createAuthorized: async (input, authorizedAt, attempt) => {
+			if (!this.#users.has(input.userId)) throw missing(`user ${input.userId} does not exist`);
+			if (this.#sessions.has(input.id)) throw conflict(`session ${input.id} already exists`);
+			// Checked and created in one step, as the transaction Postgres runs.
+			let refused = this.#githubRefusals.lastRefusedNow(input.userId);
+			if (refused && refused >= authorizedAt) return false;
+			this.#forms.admit(input.credentials?.ciphertext);
+			this.#sessions.set(input.id, session(input));
+			this.#forms.settled(attempt);
+			return true;
 		},
 		get: (id, now) => {
 			let found = this.#sessions.get(id);
-			return Promise.resolve(found && found.expiresAt > now ? session(found) : undefined);
+			return Promise.resolve(
+				found && found.expiresAt > now ? this.#withRests(session(found)) : undefined,
+			);
 		},
-		rotate: (id, expectedRevision, credentials) => {
+		sealed: async now => {
+			let found: StoredWebSession[] = [];
+			for (let value of this.#sessions.values()) {
+				if (!value.credentials || value.expiresAt <= now) continue;
+				// GitHub refused this person since they last signed in: none of theirs comes back.
+				if (await this.githubRefusals.refusedAt(value.userId)) continue;
+				found.push(value);
+			}
+			return found.toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+				.map(value => this.#withRests(session(value)));
+		},
+		sealedOf: async (userId, now, limit) =>
+			[...this.#sessions.values()]
+				.filter(value => value.userId === userId && value.credentials && value.expiresAt > now)
+				.toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+				.slice(0, limit)
+				.map(session),
+		signedIn: async (userId, now) =>
+			[...this.#sessions.values()].some(value =>
+				value.userId === userId && value.expiresAt > now && !value.signedOutAt
+			),
+		rotate: async (id, expectedRevision, credentials, lease, createdAt, attempt) => {
+			if (lease) {
+				try {
+					this.#assertLease(lease);
+				} catch (err) {
+					throw unavailable("ending a login needs the writer lease", err);
+				}
+			}
 			let current = this.#sessions.get(id);
-			if (current?.credentials?.revision !== expectedRevision) return Promise.resolve(false);
+			if (current?.credentials?.revision !== expectedRevision) return false;
 			if (credentials.revision !== expectedRevision + 1) {
 				throw conflict("invalid credential revision");
 			}
-			this.#sessions.set(id, session({ ...current, credentials }));
-			return Promise.resolve(true);
+			// What an attempt let go of is never stored after (`CredentialFormStore.unknown`).
+			if (attempt && !this.#forms.unmarked(attempt)) return false;
+			this.#forms.admit(credentials.ciphertext, [current.credentials.ciphertext]);
+			let { presented: _, ...next } = current;
+			this.#sessions.set(
+				id,
+				session({
+					...next,
+					credentials,
+					...(createdAt ? { createdAt: new Date(createdAt) } : {}),
+				}),
+			);
+			this.#presentedAt.delete(id);
+			this.#forms.settled(attempt);
+			return true;
 		},
-		delete: id => {
-			let deleted = this.#sessions.delete(id);
-			if (deleted) {
-				this.#expireOwners(new Set([id]), new Date());
-				this.#plannerHolds.deleteSessions([id]);
+		reseal: async (id, expectedRevision, credentials) => {
+			let current = this.#sessions.get(id);
+			if (current?.credentials?.revision === expectedRevision && current.presented) {
+				return "claimed";
 			}
-			return Promise.resolve(deleted);
+			return this.sessions.rotate(id, expectedRevision, credentials);
 		},
-		deleteExpired: now => {
-			let expired = new Set<string>();
-			for (let [id, value] of this.#sessions) {
-				if (value.expiresAt <= now) {
-					this.#sessions.delete(id);
-					expired.add(id);
+		present: async (id, revision, claim, lease, now, intent) => {
+			if (lease) {
+				try {
+					this.#assertLease(lease);
+				} catch (err) {
+					throw unavailable("a renewal needs the writer lease", err);
 				}
 			}
-			this.#expireOwners(expired, now);
-			this.#plannerHolds.deleteSessions(expired);
-			return Promise.resolve(expired.size);
+			let current = this.#sessions.get(id);
+			if (current?.credentials?.revision !== revision || current.presented) return false;
+			this.#forms.recorded(intent);
+			this.#sessions.set(id, session({ ...current, presented: claim }));
+			this.#presentedAt.set(id, new Date(now));
+			return true;
+		},
+		unpresent: async (id, claim, attempt) => {
+			this.#forms.settled(attempt);
+			let current = this.#sessions.get(id);
+			if (!current?.presented || !Buffer.from(current.presented).equals(claim)) return;
+			let { presented: _, ...rest } = current;
+			this.#sessions.set(id, session(rest));
+			this.#presentedAt.delete(id);
+		},
+		delete: async (id, lease, now) => {
+			this.#signOutLease(lease);
+			// The apps it approved end with it, in the same step, unless it ended by its expiry.
+			let login = this.#sessions.get(id);
+			if (login && (!now || login.expiresAt > now)) this.#oauth.signedOut(id, now ?? new Date());
+			return this.#deleteSessions([id]).length > 0;
+		},
+		deleteRefusedOf: async (userId, held, { lease, notAfter } = {}) => {
+			if (lease) {
+				try {
+					this.#assertLease(lease);
+				} catch (err) {
+					throw unavailable("ending refused logins needs the writer lease", err);
+				}
+			}
+			// Read and deleted in one step, as the transaction Postgres runs.
+			let refusedAt = this.#githubRefusals.refusedAtNow(userId);
+			let covers = (createdAt: Date) =>
+				!!refusedAt && createdAt <= refusedAt && (!notAfter || createdAt <= notAfter);
+			let deleted = [...this.#sessions.values()]
+				.filter(stored => stored.userId === userId && covers(stored.createdAt))
+				.map(stored => stored.id);
+			this.#deleteSessions(deleted);
+			let absent = held.filter(id => !deleted.includes(id) && !this.#sessions.has(id));
+			return { deleted, absent };
+		},
+		deleteExpired: now => {
+			let expired = [...this.#sessions].filter(([, value]) => value.expiresAt <= now)
+				.map(([id]) => id);
+			return Promise.resolve(this.#deleteSessions(expired, now).length);
+		},
+		rest: async (id, work, turn, now, lease) => {
+			this.#signOutLease(lease);
+			let login = this.#sessions.get(id);
+			if (!login || login.expiresAt <= now || login.signedOutAt) return { ended: [] };
+			// The agent session's earlier turns are over: their rests go, with any held login they leave.
+			let emptied: string[] = [];
+			for (let [other, rests] of this.#rests) {
+				for (let [key, rest] of rests) {
+					if (rest.turn.session === turn.session && rest.turn.turn !== turn.turn) rests.delete(key);
+				}
+				if (rests.size > 0) continue;
+				this.#rests.delete(other);
+				if (this.#sessions.get(other)?.signedOutAt) emptied.push(other);
+			}
+			let ended = this.#deleteSessions(emptied, now);
+			let restId = crypto.randomUUID();
+			let rests = this.#rests.get(id) ?? new Map<string, LoginRest>();
+			this.#rests.set(id, rests.set(restKey(work, turn), { work, restId, turn: { ...turn } }));
+			return { restId, ended };
+		},
+		unrest: async (id, restId, lease) => {
+			this.#signOutLease(lease);
+			let rests = this.#rests.get(id);
+			let found = [...rests ?? []].find(([, rest]) => rest.restId === restId);
+			if (!rests || !found) return false;
+			rests.delete(found[0]);
+			if (rests.size > 0) return false;
+			this.#rests.delete(id);
+			if (!this.#sessions.get(id)?.signedOutAt) return false;
+			return this.#deleteSessions([id]).length > 0;
+		},
+		signOut: async (id, now, lease) => {
+			this.#signOutLease(lease);
+			let login = this.#sessions.get(id);
+			if (!login) return { outcome: "missing" };
+			// The apps it approved are disconnected in the same write, whichever way it goes.
+			this.#oauth.signedOut(id, now);
+			let rests = this.#restsOf(id);
+			if (rests.length === 0) {
+				this.#deleteSessions([id], now);
+				return { outcome: "deleted" };
+			}
+			// Signed out of already: it stays as that sign-out kept it.
+			let signedOutAt = login.signedOutAt ?? now;
+			this.#sessions.set(id, session({ ...login, signedOutAt }));
+			return { outcome: "held", rests, signedOutAt: new Date(signedOutAt) };
+		},
+		deleteForUser: async (userId, now, lease, operation = crypto.randomUUID()) => {
+			this.#signOutLease(lease);
+			let at = this.#everywhere.get(userId);
+			let pending = this.#everywherePending.get(userId);
+			this.#everywhereGeneration.set(userId, (this.#everywhereGeneration.get(userId) ?? 0) + 1);
+			this.#everywherePending.set(userId, {
+				operation,
+				...(pending ? pending.finished && { finished: pending.finished } : at && { finished: at }),
+			});
+			this.#everywhere.set(userId, SIGN_OUT_PENDING);
+			this.#oauth.endFor(userId, now);
+			let ids = [...this.#sessions].filter(([, value]) => value.userId === userId)
+				.map(([id]) => id);
+			return this.#deleteSessions(ids, now);
+		},
+		finishSignOutEverywhere: async (userId, operation, at, lease) => {
+			this.#signOutLease(lease);
+			let pending = this.#everywherePending.get(userId);
+			if (pending?.operation !== operation) return false;
+			this.#everywherePending.delete(userId);
+			this.#everywhereGeneration.set(userId, (this.#everywhereGeneration.get(userId) ?? 0) + 1);
+			this.#everywhere.set(
+				userId,
+				new Date(Math.max(at.getTime(), pending.finished?.getTime() ?? 0)),
+			);
+			return true;
+		},
+		pendingSignOutsEverywhere: async () =>
+			[...this.#everywherePending].map(([userId, { operation }]) => ({ userId, operation }))
+				.toSorted((a, b) => a.userId < b.userId ? -1 : a.userId > b.userId ? 1 : 0),
+		signedOutEverywhereAt: async userId => {
+			if (this.#everywherePending.has(userId)) return "pending";
+			let at = this.#everywhere.get(userId);
+			return at && new Date(at);
+		},
+		signOutStanding: async userId => {
+			let generation = this.#everywhereGeneration.get(userId) ?? 0;
+			if (this.#everywherePending.has(userId)) return { at: "pending", generation };
+			let at = this.#everywhere.get(userId);
+			return at ? { at: new Date(at), generation } : { generation };
 		},
 		reset: async (now, held, ttlMs) => {
 			this.#assertLease(held);
 			// A document whose Planner hold names a login this reset keeps stays owned by it.
+			let kept = (sessionId: string) => {
+				let value = this.#sessions.get(sessionId);
+				return value?.credentials !== undefined && value.expiresAt > now
+					&& (!value.signedOutAt || this.#restsOf(sessionId).length > 0);
+			};
 			this.#expireOwners(
 				new Set(this.#sessions.keys()),
 				now,
-				(channelId, sessionId) => {
-					let kept = this.#sessions.get(sessionId);
-					return this.#plannerHolds.holds(channelId, sessionId)
-						&& kept?.credentials !== undefined && kept.expiresAt > now;
-				},
+				(channelId, sessionId) => this.#plannerHolds.holds(channelId, sessionId) && kept(sessionId),
 			);
-			let deleted = 0;
-			let removed: string[] = [];
-			for (let [id, value] of this.#sessions) {
-				if (!value.credentials || value.expiresAt <= now) {
-					this.#sessions.delete(id);
-					removed.push(id);
-					deleted++;
-				}
+			let removed = [...this.#sessions.keys()].filter(id => !kept(id));
+			for (let id of removed) {
+				this.#owe(id);
+				this.#sessions.delete(id);
+				this.#rests.delete(id);
 			}
 			this.#plannerHolds.deleteSessions(removed);
 			let renewed = await this.#renew(held, ttlMs);
 			if (!renewed) throw conflict(`storage lease ${held.name} is no longer held`);
-			return { deleted, lease: renewed };
+			return { deleted: removed.length, lease: renewed };
 		},
 	};
+
+	/** The work resting on each login, by its id, then by the work and its agent session. */
+	#rests = new Map<string, Map<string, LoginRest>>();
+	/** When each person was last signed out everywhere. */
+	#everywhere = new Map<string, Date>();
+	/**
+	 * Each sign-out everywhere still pending (`#everywhere` holds `SIGN_OUT_PENDING` for it): the
+	 * operation that may finish it, and the time the person's last finished one was given.
+	 */
+	#everywherePending = new Map<string, { operation: string; finished?: Date }>();
+	/** Each person's sign-out generation (`signOutStanding`): grows as each is written and finished. */
+	#everywhereGeneration = new Map<string, number>();
+
+	#restsOf(id: string): LoginRest[] {
+		return [...this.#rests.get(id)?.values() ?? []]
+			.toSorted((a, b) => restKey(a.work, a.turn).localeCompare(restKey(b.work, b.turn)))
+			.map(rest => ({ ...rest, turn: { ...rest.turn } }));
+	}
+
+	#withRests(value: StoredWebSession): StoredWebSession {
+		let rests = this.#restsOf(value.id);
+		return rests.length ? { ...value, rests } : value;
+	}
+
+	/** What a sign-out, or a rest of work on a login, needs: the writer lease, where one is given. */
+	#signOutLease(lease: Lease | undefined): void {
+		if (!lease) return;
+		try {
+			this.#assertLease(lease);
+		} catch (err) {
+			throw unavailable("a sign-out needs the writer lease", err);
+		}
+	}
+
+	/** Owes the revocation of login `id`'s grant, if it holds credentials, as it is deleted. */
+	#owe(id: string): void {
+		let value = this.#sessions.get(id);
+		let presentedAt = this.#presentedAt.get(id);
+		this.#presentedAt.delete(id);
+		if (!value?.credentials || this.#owed.has(id)) return;
+		this.#owed.set(id, {
+			session: { id, userId: value.userId, createdAt: value.createdAt, expiresAt: value.expiresAt },
+			credentials: value.credentials,
+			...(value.presented ? { presented: value.presented } : {}),
+			...(presentedAt ? { presentedAt } : {}),
+			endedAt: new Date(),
+			attempts: 0,
+			nextAt: new Date(0),
+		});
+	}
+
+	/** When each login's claim (`SessionStore.present`) was recorded, by the `now` it was given. */
+	#presentedAt = new Map<string, Date>();
+
+	/** Revocations owed for ended logins, by login. */
+	#owed = new Map<string, OwedRevocation & { nextAt: Date; presentedAt?: Date }>();
+
+	/** `owed` as storage gives it out. */
+	#owedCopy(
+		{ nextAt: _, presentedAt: __, ...owed }: OwedRevocation & { nextAt: Date; presentedAt?: Date },
+	): OwedRevocation {
+		return {
+			...owed,
+			session: { ...owed.session },
+			credentials: {
+				...owed.credentials,
+				secretHash: bytes(owed.credentials.secretHash),
+				ciphertext: bytes(owed.credentials.ciphertext),
+			},
+			...(owed.presented ? { presented: bytes(owed.presented) } : {}),
+		};
+	}
+
+	readonly revocationsOwed: RevocationOwedStore = {
+		due: async (now, limit) =>
+			[...this.#owed.values()]
+				.filter(owed => owed.nextAt <= now)
+				.toSorted((a, b) => a.endedAt.getTime() - b.endedAt.getTime())
+				.slice(0, limit)
+				.map(owed => this.#owedCopy(owed)),
+		get: async sessionId => {
+			let owed = this.#owed.get(sessionId);
+			return owed && this.#owedCopy(owed);
+		},
+		present: async (sessionId, revision, claim, lease, now, intent) => {
+			this.#assertLease(lease);
+			let owed = this.#owed.get(sessionId);
+			if (!owed || owed.credentials.revision !== revision || owed.presented) return false;
+			this.#forms.recorded(intent);
+			owed.presented = bytes(claim);
+			owed.presentedAt = new Date(now);
+			return true;
+		},
+		unpresent: async (sessionId, claim, attempt) => {
+			this.#forms.settled(attempt);
+			let owed = this.#owed.get(sessionId);
+			if (owed?.presented && Buffer.from(owed.presented).equals(claim)) {
+				delete owed.presented;
+				delete owed.presentedAt;
+			}
+		},
+		restage: async (sessionId, claim, credentials, attempt) => {
+			let owed = this.#owed.get(sessionId);
+			if (!owed?.presented || !Buffer.from(owed.presented).equals(claim)) return false;
+			// As `rotate`: nothing its attempt let go of is kept after.
+			if (attempt && !this.#forms.unmarked(attempt)) return false;
+			this.#forms.admit(credentials.ciphertext, [owed.credentials.ciphertext]);
+			this.#forms.settled(attempt);
+			delete owed.presented;
+			delete owed.presentedAt;
+			owed.credentials = {
+				...credentials,
+				secretHash: bytes(credentials.secretHash),
+				ciphertext: bytes(credentials.ciphertext),
+			};
+			return true;
+		},
+		reclaim: async (sessionId, revision, from, to, olderThanMs, lease, now, intent) => {
+			this.#assertLease(lease);
+			let owed = this.#owed.get(sessionId);
+			if (
+				owed?.credentials.revision !== revision || !owed.presented
+				|| !Buffer.from(owed.presented).equals(from)
+				|| (owed.presentedAt && owed.presentedAt.getTime() > now.getTime() - olderThanMs)
+			) {
+				return false;
+			}
+			this.#forms.recorded(intent);
+			owed.presented = bytes(to);
+			owed.presentedAt = new Date(now);
+			return true;
+		},
+		failed: async (sessionId, nextAt, lease) => {
+			this.#assertLease(lease);
+			let owed = this.#owed.get(sessionId);
+			if (!owed) return;
+			owed.attempts++;
+			owed.nextAt = new Date(nextAt);
+		},
+		done: async (sessionId, covered, lease, attempt) => {
+			this.#assertLease(lease);
+			this.#forms.settled(attempt);
+			let owed = this.#owed.get(sessionId);
+			let claimed = owed?.presented && Buffer.from(owed.presented);
+			if (
+				!owed || owed.credentials.revision !== covered.revision
+				|| (claimed ? !covered.claim || !claimed.equals(covered.claim) : !!covered.claim)
+			) {
+				return false;
+			}
+			return this.#owed.delete(sessionId);
+		},
+		count: async () => {
+			let all = [...this.#owed.values()];
+			let oldest = all.reduce<Date | undefined>(
+				(found, owed) => !found || owed.endedAt < found ? owed.endedAt : found,
+				undefined,
+			);
+			return { count: all.length, ...(oldest ? { oldest } : {}) };
+		},
+	};
+
+	/** Deletes these logins, their rests and the Planner ownership they held; returns those deleted. */
+	#deleteSessions(ids: readonly string[], now = new Date()): string[] {
+		for (let id of ids) this.#owe(id);
+		let deleted = ids.filter(id => this.#sessions.delete(id));
+		for (let id of ids) this.#rests.delete(id);
+		if (deleted.length) {
+			this.#expireOwners(new Set(deleted), now);
+			this.#plannerHolds.deleteSessions(deleted);
+		}
+		return deleted;
+	}
 
 	readonly navigation: NavigationStore = {
 		snapshot: userId => {
@@ -517,6 +1307,14 @@ export class MemoryStorage implements StorageAdapter {
 	readonly channels: ChannelStore = {
 		create: async input => this.#createChannel(input),
 		get: id => Promise.resolve(this.#channels.get(id)).then(value => value && channel(value)),
+		getMany: ids => {
+			let found = new Map<string, ChannelRecord>();
+			for (let id of new Set(ids)) {
+				let value = this.#channels.get(id);
+				if (value) found.set(id, channel(value));
+			}
+			return Promise.resolve(found);
+		},
 		children: (parentId, limit) =>
 			this.#channelsWhere(value => value.parentChannelId === parentId, limit),
 		createdFrom: (sourceId, limit) =>
@@ -537,6 +1335,8 @@ export class MemoryStorage implements StorageAdapter {
 		},
 		rename: input => this.#renameChannel(input),
 		setFullWidth: input => this.#setChannelWidth(input),
+		setNeeds: input => this.#setChannelNeeds(input),
+		fixOs: async input => this.#fixChannelOs(input),
 		markPlannerReset: (id, now) => this.#markPlannerReset(id, now),
 		plannerReset: async id => {
 			let at = this.#plannerResets.get(id);
@@ -544,7 +1344,9 @@ export class MemoryStorage implements StorageAdapter {
 		},
 		archive: async input => {
 			this.#assertLease(input.lease);
-			return this.#setChannelArchived(input, true);
+			let outcome = this.#setChannelArchived(input, true);
+			this.systemInstructions.forget(input.id);
+			return outcome;
 		},
 		restore: input => this.#setChannelArchived(input, false),
 		delete: input => this.#deleteChannel(input),
@@ -554,6 +1356,34 @@ export class MemoryStorage implements StorageAdapter {
 		scan: (repositoryId, limit, after, includeArchived) =>
 			this.#scanChannels(repositoryId, limit, after, includeArchived),
 		unansweredDecisions: repositoryId => Promise.resolve(this.#unansweredDecisions(repositoryId)),
+		building: () => {
+			let found: Array<{ id: string; machineId?: string }> = [];
+			for (let channel of this.#channels.values()) {
+				if (channel.parentChannelId) continue;
+				let builds = (this.#sidecars.get(channel.id) as { builds?: unknown } | null)?.builds;
+				let latest = Array.isArray(builds)
+					? builds.at(-1) as { state?: unknown; machineId?: unknown } | undefined
+					: undefined;
+				if (!["queued", "starting", "running"].includes(latest?.state as string)) continue;
+				found.push({
+					id: channel.id,
+					...(typeof latest?.machineId === "string" ? { machineId: latest.machineId } : {}),
+				});
+			}
+			return Promise.resolve(found.toSorted((a, b) => a.id.localeCompare(b.id)));
+		},
+		recentActive: (limit, since) => {
+			let count = Math.max(1, Math.min(Math.floor(limit), 500));
+			return Promise.resolve(
+				[...this.#channels.values()]
+					.filter(value => !value.archivedAt && value.updatedAt.getTime() >= since.getTime())
+					.toSorted((a, b) =>
+						b.updatedAt.getTime() - a.updatedAt.getTime() || a.id.localeCompare(b.id)
+					)
+					.slice(0, count)
+					.map(value => value.id),
+			);
+		},
 		unansweredDecisionCounts: (repositoryId, channelIds) =>
 			Promise.resolve(this.#unansweredDecisionCounts(repositoryId, channelIds)),
 		claimAgentOwner: (channelId, sessionId, now) =>
@@ -565,7 +1395,11 @@ export class MemoryStorage implements StorageAdapter {
 	};
 
 	readonly collaboration: CollaborationStore = {
-		load: (channelId, now) => this.#load(channelId, now),
+		load: (channelId, now, lean) => this.#load(channelId, now, lean),
+		transcript: (channelId, revision) => this.#transcript(channelId, revision),
+		transcriptEntries: (channelId, revision) => this.#transcriptEntries(channelId, revision),
+		catchUp: (channelId, cursor, now, includeChatQueue) =>
+			this.#catchUp(channelId, cursor, now, includeChatQueue),
 		commit: input => this.#commit(input),
 		replace: input => this.#replace(input),
 		checkpoint: input => this.#checkpoint(input),
@@ -613,6 +1447,7 @@ export class MemoryStorage implements StorageAdapter {
 		acquire: (name, owner, ttlMs) => this.#acquire(name, owner, ttlMs),
 		renew: (held, ttlMs) => this.#renew(held, ttlMs),
 		release: held => this.#release(held),
+		watch: (name, onRelease, signal) => this.#watchLease(name, onRelease, signal),
 	};
 
 	async migrate(): Promise<void> {}
@@ -764,16 +1599,16 @@ export class MemoryStorage implements StorageAdapter {
 				throw conflict(`channel ${input.id} must be created from a document of its repository`);
 			}
 		}
-		let { initial, now, modelChoice: _modelChoice, ...record } = input;
+		let { initial, now, modelChoice: _modelChoice, needs, ...record } = input;
 		let slug = this.#reserveSlug(input.repositoryId, input.id, input.title);
-		let saved: ChannelRecord = {
+		let saved = withNeeds({
 			...record,
 			slug,
 			revision: 0,
 			createdAt: now,
 			updatedAt: now,
 			unansweredDecisions: sidecarUnansweredDecisions(initial?.sidecar),
-		};
+		}, needs ?? []);
 		this.#channels.set(saved.id, saved);
 		this.#sequences.set(saved.id, 1);
 		this.#sidecars.set(saved.id, initial ? json(initial.sidecar) : null);
@@ -822,6 +1657,33 @@ export class MemoryStorage implements StorageAdapter {
 		return { channel: channel(saved), changed: true };
 	}
 
+	async #setChannelNeeds(input: ChannelNeedsInput): Promise<ChannelNeedsResult> {
+		let found = this.#channels.get(input.id);
+		if (!found) throw missing(`channel ${input.id} does not exist`);
+		if (found.archivedAt) throw conflict(`channel ${input.id} is archived`);
+		if ((found.needs ?? []).join(",") === input.needs.join(",")) {
+			return { channel: channel(found), changed: false };
+		}
+		if (found.osFixed && changesOs(found, input.needs)) {
+			return { channel: channel(found), changed: false, refused: "os-fixed" };
+		}
+		let saved = withNeeds(found, input.needs);
+		this.#channels.set(saved.id, saved);
+		return { channel: channel(saved), changed: true };
+	}
+
+	async #fixChannelOs(input: FixChannelOsInput): Promise<RenameResult> {
+		let found = this.#channels.get(input.id);
+		if (!found) throw missing(`channel ${input.id} does not exist`);
+		if (found.osFixed) return { channel: channel(found), changed: false };
+		let saved: ChannelRecord = {
+			...withNeeds(found, fixedOsNeeds(found.needs, input.fallback)),
+			osFixed: true,
+		};
+		this.#channels.set(saved.id, saved);
+		return { channel: channel(saved), changed: true };
+	}
+
 	async #markPlannerReset(id: string, now: Date): Promise<void> {
 		if (!this.#channels.has(id)) throw missing(`channel ${id} does not exist`);
 		let last = this.#plannerResets.get(id);
@@ -835,7 +1697,9 @@ export class MemoryStorage implements StorageAdapter {
 		let found = this.#channels.get(input.id);
 		if (!found) throw missing(`channel ${input.id} does not exist`);
 		if ((found.archivedAt !== undefined) === archived) {
-			return { channel: channel(found), changed: false };
+			let epoch = this.#snapshots.get(input.id)?.epoch
+				?? this.#updates.get(input.id)?.at(-1)?.epoch;
+			return { channel: channel(found), changed: false, ...(epoch ? { epoch } : {}) };
 		}
 		let updatedAt = input.now > found.updatedAt
 			? new Date(input.now)
@@ -850,7 +1714,19 @@ export class MemoryStorage implements StorageAdapter {
 			saved = { ...active, updatedAt };
 		}
 		this.#channels.set(saved.id, saved);
-		return { channel: channel(saved), changed: true };
+		let epoch = ulid();
+		let existingSnapshot = this.#snapshots.get(input.id);
+		if (existingSnapshot) {
+			this.#snapshots.set(input.id, { ...existingSnapshot, epoch });
+		}
+		let existingUpdates = this.#updates.get(input.id);
+		if (existingUpdates?.length) {
+			this.#updates.set(
+				input.id,
+				existingUpdates.map(item => ({ ...item, epoch })),
+			);
+		}
+		return { channel: channel(saved), changed: true, epoch };
 	}
 
 	async #deleteChannel(input: ChannelDelete): Promise<ChannelRecord[]> {
@@ -871,10 +1747,14 @@ export class MemoryStorage implements StorageAdapter {
 			let id = item.id;
 			this.#channels.delete(id);
 			this.#plannerResets.delete(id);
+			this.#machines.forgetSnapshotState(id);
 			this.#jobs.deleteChannel(id);
 			this.#images.deleteChannel(id);
 			this.#chatAttachments.deleteChannel(id);
+			for (let [key, row] of this.#chatQueue) if (row.channelId === id) this.#chatQueue.delete(key);
+			this.#buildHolds.delete(id);
 			this.#decisionAnswers.deleteChannel(id);
+			this.#decisionInbox.deleteChannel(id);
 			this.#versions.deleteChannel(id);
 			this.#plannerHolds.deleteChannel(id);
 			this.#plannerModelChoices.deleteChannel(id);
@@ -883,7 +1763,8 @@ export class MemoryStorage implements StorageAdapter {
 			this.#plannerCredentials.deleteChannel(id);
 			this.#aiPlaceholders.deleteChannel(id);
 			this.#mcpInvocations.deleteChannel(id);
-			this.#machines.deleteChannel(id);
+			this.#documentRefs.deleteChannel(id);
+			this.systemInstructions.forget(id);
 			this.#archiveGenerations.delete(id);
 			this.#snapshots.delete(id);
 			this.#sequences.delete(id);
@@ -1130,7 +2011,7 @@ export class MemoryStorage implements StorageAdapter {
 		return Promise.resolve({ channel: channel(found), agent: saved });
 	}
 
-	#load(channelId: string, now: Date): Promise<StoredChannel | undefined> {
+	#load(channelId: string, now: Date, lean = false): Promise<StoredChannel | undefined> {
 		let found = this.#channels.get(channelId);
 		if (!found) return Promise.resolve(undefined);
 		let storedAgent = this.#agents.get(channelId) ? agent(this.#agents.get(channelId)!) : undefined;
@@ -1140,24 +2021,184 @@ export class MemoryStorage implements StorageAdapter {
 				storedAgent = { ...storedAgent, ownerSessionId: undefined, status: "unavailable" };
 			}
 		}
+		let snap = this.#snapshots.get(channelId);
+		let through = snap?.throughSequence ?? 0;
 		return Promise.resolve({
 			channel: channel(found),
 			latestSequence: (this.#sequences.get(channelId) ?? 1) - 1,
-			snapshot: this.#snapshots.get(channelId)
-				? snapshot(this.#snapshots.get(channelId)!)
+			snapshot: snap
+				? snapshot(
+					snap,
+					lean && (this.#sidecars.get(channelId) ?? null) !== null,
+				)
 				: undefined,
-			updates: (this.#updates.get(channelId) ?? []).map(value => ({
-				...value,
-				update: bytes(value.update),
-			})),
+			updates: (this.#updates.get(channelId) ?? [])
+				.filter(value => value.sequence > through)
+				.map(value => ({
+					...value,
+					update: bytes(value.update),
+				})),
 			events: (this.#events.get(channelId) ?? []).map(value => ({
 				...value,
 				payload: json(value.payload),
 				createdAt: new Date(value.createdAt),
 			})),
-			sidecar: json(this.#sidecars.get(channelId) ?? null),
+			...this.#leanSidecar(channelId, lean),
+			// This store keeps the whole sidecar, so its threads are true wherever it holds them.
+			...(holdsThreads(this.#sidecars.get(channelId)) ? { threadsCurrent: true as const } : {}),
 			agent: storedAgent,
 		});
+	}
+
+	/**
+	 * The sidecar a load returns: less its transcript, which `transcript` reads, for a lean load of a
+	 * saved one. This store writes the transcript with every sidecar, so its rows are never behind.
+	 */
+	#leanSidecar(
+		channelId: string,
+		lean: boolean,
+	): Pick<StoredChannel, "sidecar" | "transcriptRows"> {
+		let sidecar = json(this.#sidecars.get(channelId) ?? null);
+		if (!lean || !sidecar || typeof sidecar !== "object" || Array.isArray(sidecar)) {
+			return { sidecar };
+		}
+		let { transcript, ...core } = sidecar;
+		if (!Array.isArray(transcript)) return { sidecar };
+		return { sidecar: core, transcriptRows: true };
+	}
+
+	#transcript(channelId: string, revision: number): Promise<JsonValue[] | undefined> {
+		let found = this.#channels.get(channelId);
+		let sidecar = this.#sidecars.get(channelId);
+		if (!found || found.revision !== revision || !sidecar || typeof sidecar !== "object") {
+			return Promise.resolve(undefined);
+		}
+		let transcript = (sidecar as Record<string, JsonValue>).transcript;
+		return Promise.resolve(Array.isArray(transcript) ? json(transcript) as JsonValue[] : undefined);
+	}
+
+	#transcriptEntriesSync(channelId: string, revision: number): TranscriptEntryRow[] | undefined {
+		let found = this.#channels.get(channelId);
+		let sidecar = this.#sidecars.get(channelId);
+		if (
+			!found || found.revision !== revision || !sidecar || typeof sidecar !== "object"
+			|| Array.isArray(sidecar)
+		) return undefined;
+		let transcript = (sidecar as Record<string, JsonValue>).transcript;
+		if (!Array.isArray(transcript)) return undefined;
+		let seen = new Set<string>();
+		let rows: TranscriptEntryRow[] = [];
+		for (let [ord, value] of transcript.entries()) {
+			let entryId = (value as { id?: unknown } | null)?.id;
+			if (typeof entryId !== "string" || seen.has(entryId)) return undefined;
+			seen.add(entryId);
+			let encoded = JSON.stringify(value);
+			let digest = new Bun.CryptoHasher("sha256").update(encoded).digest("hex");
+			rows.push({ id: entryId, ord, digest, entry: JSON.parse(encoded) as JsonValue });
+		}
+		return rows;
+	}
+
+	#transcriptEntries(
+		channelId: string,
+		revision: number,
+	): Promise<TranscriptEntryRow[] | undefined> {
+		return Promise.resolve(this.#transcriptEntriesSync(channelId, revision));
+	}
+
+	async #catchUp(
+		channelId: string,
+		cursor: PreReadCursor,
+		now: Date,
+		includeChatQueue = true,
+	): Promise<CatchUpResult> {
+		let found = this.#channels.get(channelId);
+		if (!found) return { kind: "missing" };
+		let hasChatQueue = includeChatQueue
+			&& [...this.#chatQueue.values()].some(row => row.channelId === channelId);
+		let storedAgent = this.#agents.get(channelId) ? agent(this.#agents.get(channelId)!) : undefined;
+		if (storedAgent?.ownerSessionId) {
+			let owner = this.#sessions.get(storedAgent.ownerSessionId);
+			if (!owner || owner.expiresAt <= now) {
+				storedAgent = { ...storedAgent, ownerSessionId: undefined, status: "unavailable" };
+			}
+		}
+		let latestSequence = (this.#sequences.get(channelId) ?? 1) - 1;
+		let snap = this.#snapshots.get(channelId);
+		let fullFallback = async (): Promise<CatchUpResult> => {
+			let loaded = await this.#load(channelId, now, true);
+			if (!loaded) return { kind: "missing" };
+			return { kind: "full", loaded, hasChatQueue };
+		};
+		if (
+			!snap || snap.epoch !== cursor.epoch
+			|| latestSequence < cursor.sequence || found.revision < cursor.revision
+		) {
+			return fullFallback();
+		}
+		if (found.revision === cursor.revision && latestSequence === cursor.sequence) {
+			return {
+				kind: "unchanged",
+				channel: channel(found),
+				latestSequence,
+				throughSequence: snap.throughSequence,
+				agent: storedAgent,
+				hasChatQueue,
+			};
+		}
+		let rawSidecar = this.#sidecars.get(channelId) ?? null;
+		if (rawSidecar === null) return fullFallback();
+		let leanSidecar = this.#leanSidecar(channelId, true);
+		let threadsCurrent = holdsThreads(rawSidecar);
+		let transcriptDelta: TranscriptDelta | undefined;
+		if (leanSidecar.transcriptRows && cursor.transcriptDigests) {
+			let entries = this.#transcriptEntriesSync(channelId, found.revision);
+			if (entries) {
+				transcriptDelta = {
+					orderedIds: entries.map(row => row.id),
+					changed: entries.filter(row =>
+						cursor.transcriptDigests!.get(row.id)?.digest !== row.digest
+					),
+				};
+			}
+		}
+		let storedUpdates = this.#updates.get(channelId) ?? [];
+		let canDelta = snap.throughSequence <= cursor.sequence
+			|| storedUpdates.some(value => value.sequence <= cursor.sequence + 1);
+		if (canDelta) {
+			let updates = storedUpdates
+				.filter(value => value.sequence > cursor.sequence)
+				.map(value => ({ ...value, update: bytes(value.update) }));
+			return {
+				kind: "delta",
+				channel: channel(found),
+				latestSequence,
+				throughSequence: snap.throughSequence,
+				updates,
+				sidecar: leanSidecar.sidecar,
+				...(leanSidecar.transcriptRows ? { transcriptRows: true as const } : {}),
+				...(threadsCurrent ? { threadsCurrent: true as const } : {}),
+				...(transcriptDelta ? { transcriptDelta } : {}),
+				agent: storedAgent,
+				hasChatQueue,
+			};
+		}
+		let updates = storedUpdates
+			.filter(value => value.sequence > snap.throughSequence)
+			.map(value => ({ ...value, update: bytes(value.update) }));
+		return {
+			kind: "checkpoint",
+			channel: channel(found),
+			latestSequence,
+			snapshot: snapshot(snap, true),
+			updates,
+			sidecar: leanSidecar.sidecar,
+			...(leanSidecar.transcriptRows ? { transcriptRows: true as const } : {}),
+			...(threadsCurrent ? { threadsCurrent: true as const } : {}),
+			...(transcriptDelta ? { transcriptDelta } : {}),
+			agent: storedAgent,
+			hasChatQueue,
+		};
 	}
 
 	async #commit(input: CommitChannel): Promise<CommitResult> {
@@ -1174,18 +2215,36 @@ export class MemoryStorage implements StorageAdapter {
 				throw new ResearchProjectionConflict(change.id);
 			}
 		}
+		if (input.standing) {
+			// In the same synchronous turn as the commit, as PostgreSQL reads it in its transaction.
+			let { userId, since, generation } = input.standing;
+			let at = this.#everywhere.get(userId);
+			if (
+				this.#everywherePending.has(userId)
+				|| (generation === undefined
+					? at !== undefined && since.getTime() <= at.getTime()
+					: generation < (this.#everywhereGeneration.get(userId) ?? 0))
+			) throw new StandingEnded(userId);
+		}
 		this.#assertLease(input.lease);
 		let found = this.#channels.get(input.channelId);
-		if (!found) throw missing(`channel ${input.channelId} does not exist`);
+		if (!found) throw new ChannelMissing(input.channelId);
 		let operations = this.#operations.get(input.channelId) ?? new Map<string, Operation>();
 		this.#operations.set(input.channelId, operations);
 		let repeated = operations.get(input.operationId);
 		if (repeated) return { ...repeated, repeated: true };
 		if (found.archivedAt && !input.allowArchived) {
-			throw conflict(`channel ${input.channelId} is archived`);
+			throw new ChannelArchived(input.channelId);
 		}
 		if (input.allowArchived && (input.update || input.events.length > 0)) {
 			throw conflict("archived channel maintenance must be sidecar-only");
+		}
+		if (input.update) {
+			let storedEpoch = this.#snapshots.get(input.channelId)?.epoch
+				?? this.#updates.get(input.channelId)?.at(-1)?.epoch;
+			if (storedEpoch !== undefined && storedEpoch !== input.epoch) {
+				throw new ChannelEpochChanged(input.channelId);
+			}
 		}
 		if (found.revision !== input.expectedRevision) {
 			throw conflict(
@@ -1204,7 +2263,10 @@ export class MemoryStorage implements StorageAdapter {
 		let sequence = this.#sequences.get(input.channelId) ?? 1;
 		let revision = found.revision + 1;
 		let title = input.title ?? found.title;
-		let sidecar = input.sidecar;
+		let sidecar = input.transcriptKept && input.sidecar !== undefined
+			? this.#keptTranscript(input.channelId, input.sidecar)
+			: input.sidecar;
+		if (input.anchors) sidecar = this.#anchored(input.channelId, input.anchors);
 		if (input.finalizeTitleReceipt && sidecar !== undefined) {
 			sidecar = finalizeTitleReceipt(sidecar, { ...found, title, revision });
 		}
@@ -1252,6 +2314,8 @@ export class MemoryStorage implements StorageAdapter {
 			revision,
 			sequence,
 			repeated: false,
+			// This store keeps the whole sidecar, so its threads are true wherever it holds them.
+			...(sidecar !== undefined && holdsThreads(sidecar) ? { threadsCurrent: true as const } : {}),
 			...(input.finalizeTitleReceipt && sidecar !== undefined ? { sidecar } : {}),
 			...(input.title !== undefined
 				? { channel: channel(this.#channels.get(input.channelId)!) }
@@ -1261,14 +2325,57 @@ export class MemoryStorage implements StorageAdapter {
 		return Promise.resolve(result);
 	}
 
-	#checkpoint(input: SaveCheckpoint): Promise<void> {
+	/**
+	 * The stored sidecar with `anchors`' threads in place of those of the same id, and its revision
+	 * and sequence. Refused where it holds no threads kept beside it (`holdsThreads`), as PostgreSQL
+	 * refuses where its rows are not true, and where it holds no such thread, which a commit of
+	 * anchors never adds.
+	 */
+	#anchored(channelId: string, anchors: NonNullable<CommitChannel["anchors"]>): JsonValue {
+		let stored = this.#sidecars.get(channelId);
+		if (!holdsThreads(stored)) throw conflict(`channel ${channelId} keeps no threads to anchor`);
+		let next = [...(stored as { threads: Array<{ id: string }> }).threads];
+		for (let thread of anchors.threads) {
+			let id = (thread as { id?: unknown }).id;
+			let at = next.findIndex(value => value.id === id);
+			if (at === -1) throw conflict(`channel ${channelId} keeps no thread ${String(id)}`);
+			next[at] = json(thread) as { id: string };
+		}
+		return {
+			...(stored as Record<string, JsonValue>),
+			threads: next,
+			revision: anchors.revision,
+			documentSeq: anchors.documentSeq,
+		};
+	}
+
+	/** `sidecar` with the transcript this channel's stored sidecar holds, where it holds one. */
+	#keptTranscript(channelId: string, sidecar: JsonValue): JsonValue {
+		let stored = this.#sidecars.get(channelId) ?? this.#snapshots.get(channelId)?.sidecar;
+		let transcript = stored && typeof stored === "object" && !Array.isArray(stored)
+			? (stored as Record<string, JsonValue>).transcript
+			: undefined;
+		if (
+			!Array.isArray(transcript) || !sidecar || typeof sidecar !== "object"
+			|| Array.isArray(sidecar)
+		) {
+			return sidecar;
+		}
+		return { ...sidecar, transcript };
+	}
+
+	async #checkpoint(input: SaveCheckpoint): Promise<void> {
 		this.#assertLease(input.lease);
 		let found = this.#channels.get(input.channelId);
-		if (!found) throw missing(`channel ${input.channelId} does not exist`);
+		if (!found) throw new ChannelMissing(input.channelId);
+		let previous = this.#snapshots.get(input.channelId);
+		let storedEpoch = previous?.epoch ?? this.#updates.get(input.channelId)?.at(-1)?.epoch;
+		if (storedEpoch !== undefined && storedEpoch !== input.epoch) {
+			throw new ChannelEpochChanged(input.channelId);
+		}
 		if (found.revision !== input.expectedRevision || input.revision !== input.expectedRevision) {
 			throw conflict(`channel ${input.channelId} changed before its checkpoint`);
 		}
-		let previous = this.#snapshots.get(input.channelId);
 		if (previous && previous.throughSequence > input.throughSequence) {
 			throw conflict(`channel ${input.channelId} already has a newer checkpoint`);
 		}
@@ -1277,24 +2384,27 @@ export class MemoryStorage implements StorageAdapter {
 			throw conflict(`checkpoint for channel ${input.channelId} is ahead of its journal`);
 		}
 		this.#snapshots.set(input.channelId, snapshot(input));
-		this.#updates.set(
-			input.channelId,
-			(this.#updates.get(input.channelId) ?? []).filter(
-				value => value.sequence > input.throughSequence,
-			),
-		);
-		return Promise.resolve();
+		let pruneThrough = input.throughSequence - CHECKPOINT_RETAIN_UPDATES;
+		if (pruneThrough > 0) {
+			this.#updates.set(
+				input.channelId,
+				(this.#updates.get(input.channelId) ?? []).filter(
+					value => value.sequence > pruneThrough,
+				),
+			);
+		}
+		return;
 	}
 
 	#replace(input: ReplaceChannel): Promise<CommitResult> {
 		this.#assertLease(input.lease);
 		let found = this.#channels.get(input.channelId);
-		if (!found) throw missing(`channel ${input.channelId} does not exist`);
+		if (!found) throw new ChannelMissing(input.channelId);
 		let operations = this.#operations.get(input.channelId) ?? new Map<string, Operation>();
 		this.#operations.set(input.channelId, operations);
 		let repeated = operations.get(input.operationId);
 		if (repeated) return Promise.resolve({ ...repeated, repeated: true });
-		if (found.archivedAt) throw conflict(`channel ${input.channelId} is archived`);
+		if (found.archivedAt) throw new ChannelArchived(input.channelId);
 		if (found.revision !== input.expectedRevision) {
 			throw conflict(
 				`channel ${input.channelId} is at revision ${found.revision}, expected ${input.expectedRevision}`,
@@ -1333,6 +2443,7 @@ export class MemoryStorage implements StorageAdapter {
 			revision,
 			sequence,
 			repeated: false,
+			...(holdsThreads(input.sidecar) ? { threadsCurrent: true as const } : {}),
 			...(input.title !== undefined
 				? { channel: channel(this.#channels.get(input.channelId)!) }
 				: {}),
@@ -1343,8 +2454,9 @@ export class MemoryStorage implements StorageAdapter {
 
 	#peek(name: string): Promise<LeasePeek | undefined> {
 		let existing = this.#leases.get(name);
+		let left = existing ? existing.expiresAt.getTime() - Date.now() : 0;
 		return Promise.resolve(
-			existing && { lease: lease(existing), free: existing.expiresAt <= new Date() },
+			existing && { lease: lease(existing), free: left <= 0, leftMs: Math.max(0, left) },
 		);
 	}
 
@@ -1386,7 +2498,36 @@ export class MemoryStorage implements StorageAdapter {
 			return Promise.resolve(false);
 		}
 		this.#leases.set(held.name, { ...existing, expiresAt: new Date(0) });
+		let watchers = this.#leaseWatchers.get(held.name);
+		if (watchers) {
+			for (let notify of Array.from(watchers)) notify();
+		}
 		return Promise.resolve(true);
+	}
+
+	async #watchLease(
+		name: string,
+		onRelease: () => void,
+		signal?: AbortSignal,
+	): Promise<() => Promise<void>> {
+		if (signal?.aborted) return async () => {};
+		let watchers = this.#leaseWatchers.get(name);
+		if (!watchers) {
+			watchers = new Set();
+			this.#leaseWatchers.set(name, watchers);
+		}
+		watchers.add(onRelease);
+		let active = true;
+		let stop = async () => {
+			if (!active) return;
+			active = false;
+			signal?.removeEventListener("abort", onAbort);
+			watchers.delete(onRelease);
+			if (watchers.size === 0) this.#leaseWatchers.delete(name);
+		};
+		let onAbort = () => void stop();
+		signal?.addEventListener("abort", onAbort, { once: true });
+		return stop;
 	}
 
 	async #dropChildConversations(lease: Lease): Promise<{ cleared: string[]; kept: string[] }> {
@@ -1425,6 +2566,6 @@ export class MemoryStorage implements StorageAdapter {
 			|| existing.owner !== held.owner
 			|| existing.fencing !== held.fencing
 			|| existing.expiresAt <= now
-		) throw conflict(`storage lease ${held.name} is no longer held`);
+		) throw new WriterLeaseLost(held.name);
 	}
 }

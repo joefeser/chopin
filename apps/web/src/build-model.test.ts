@@ -1,4 +1,5 @@
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { describe, expect, it } from "bun:test";
 
 import {
@@ -24,25 +25,29 @@ import {
 	linkParts,
 	liveTaskGroups,
 	liveTaskState,
+	NO_MACHINE,
 	planSourceLine,
+	planStateBlocker,
 	pullRequestCommits,
 	pullRequestNumber,
-	retryAction,
 	shortUrl,
 	startedBy,
 	startingHint,
-	syncHint,
 	syncStatus,
 	taskRowName,
 	taskStartsOpen,
 	unfinishedReason,
 } from "./build-model";
 import { inlineText } from "./chat/inline-text";
+import { clockTime } from "@chopin/protocol/provider-wait";
 
+import type { RefusalCode } from "@chopin/protocol/reasons";
 import type {
 	BuildRequest,
 	ImplementationSnapshot,
 	LiveSnapshot,
+	PlanStateView,
+	WaitingForPlanner,
 } from "@chopin/protocol/implementation";
 
 type History = ImplementationSnapshot["lifecycle"]["history"][number];
@@ -67,7 +72,6 @@ function snapshot(change: Partial<ImplementationSnapshot> = {}): ImplementationS
 				}],
 			},
 		},
-		localAgent: false,
 		blockers: [],
 		buildReady: true,
 		lifecycle: { execution: { state: "idle" }, history: [] },
@@ -139,7 +143,12 @@ describe("endedCard", () => {
 		let at = "2026-10-10T17:54:55.000Z";
 		let time = new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 		expect(returned(
-			{ ...build("failed"), error: "Stopped in Chopin.", stoppedBy: "ana", finishedAt: at },
+			{
+				...build("failed"),
+				error: chopinWords("Stopped in Chopin."),
+				stoppedBy: "ana",
+				finishedAt: at,
+			},
 			"Stopped in Chopin by @ana.",
 		)).toEqual({ title: "Stopped by @ana", detail: `At ${time}. Build plan builds it again.` });
 	});
@@ -157,18 +166,51 @@ describe("endedCard", () => {
 
 	it("says a build failed, and why", () => {
 		expect(returned(
-			{ ...build("failed"), error: "Your local agent disconnected." },
+			{ ...build("failed"), error: chopinWords("Your local agent disconnected.") },
 			"Your local agent disconnected.",
 		)).toEqual({
 			title: "Build failed",
-			detail: "Your local agent disconnected. Build plan builds it again.",
+			detail: "Its session disconnected. Build plan builds it again.",
+		});
+		// A connector Chopin forgot the connection of asks nobody to connect again.
+		expect(returned(
+			{
+				...build("failed"),
+				error: chopinWords(
+					"Chopin no longer recognizes this connection (it may have restarted). Run `chopin connect` again.",
+				),
+			},
+			"Chopin no longer recognizes this connection (it may have restarted). Run `chopin connect` again.",
+		)).toEqual({
+			title: "Build failed",
+			detail: "Its machine lost its link to Chopin. Build plan builds it again.",
 		});
 		expect(returned(
-			{ ...build("failed"), error: "Stopped from the connector terminal." },
+			{ ...build("failed"), error: chopinWords("Stopped from the connector terminal.") },
 			"Stopped from the connector terminal.",
 		)).toEqual({
-			title: "Stopped from the connector terminal",
+			title: "Stopped on its machine",
 			detail: "Build plan builds it again.",
+		});
+	});
+
+	it("says a build that failed on its model provider's wait when to try again, until then", () => {
+		let now = Date.UTC(2026, 11, 3, 15, 0);
+		let retryAt = Date.UTC(2026, 11, 3, 15, 20);
+		let limited = {
+			...build("failed"),
+			error: chopinWords("Provider rate limit reached (HTTP 429)."),
+			retryAt,
+		};
+		expect(endedCard(snapshot({ build: limited }), now)).toEqual({
+			title: "Build failed",
+			detail: `Provider rate limit reached (HTTP 429). Try again at ${
+				clockTime(retryAt, now)
+			}. Build plan builds it again.`,
+		});
+		expect(endedCard(snapshot({ build: limited }), retryAt)).toEqual({
+			title: "Build failed",
+			detail: "Provider rate limit reached (HTTP 429). Build plan builds it again.",
 		});
 	});
 
@@ -396,46 +438,137 @@ describe("first build", () => {
 			});
 	});
 
-	it("keeps Build plan inert while no machine is connected to draft its tasks", () => {
+	it("blocks drafting only when the server doesn't run a Planner", () => {
 		let context = {
 			state: idle,
-			live: false,
 			canEdit: true,
 			connected: true,
 			planner: true,
 			hasContent: true,
 		};
-		expect(buildLook(fresh, { ...context, plannerDetached: true })).toEqual({
+		expect(buildLook(fresh, { ...context, planner: false })).toMatchObject({
 			kind: "plan",
-			blocked: "Connect a machine to this document to build",
+			blocked: expect.stringContaining("isn’t running for this document"),
 		});
-		expect(buildLook(fresh, context)).not.toMatchObject({
-			blocked: "Connect a machine to this document to build",
+		expect(buildLook(fresh, context)).toEqual({ kind: "plan" });
+	});
+
+	it("ends a press no machine would ever start as stopped, saying who can help, with Build plan again", () => {
+		let pressed = advanceFirstBuild(advanceFirstBuild(idle, { type: "press" }), {
+			type: "draft-sent",
+		});
+		let message = draftRefusalCopy("not attached", "planner-not-attached", "no-machine");
+		let state = advanceFirstBuild(pressed, { type: "draft-refused", message });
+		let look = buildLook(fresh, {
+			state,
+			canEdit: true,
+			connected: true,
+			planner: true,
+			hasContent: true,
+		});
+		expect(look).toEqual({
+			kind: "stopped",
+			tip: "No machine for this session yet. Ask whoever runs this Chopin server to add runners.",
+			retry: true,
+		});
+		expect(buildLabel(look)).toBe("Build stopped");
+		expect(advanceFirstBuild(state, { type: "press" }).stage).toBe("drafting");
+	});
+
+	describe("a press kept until the session runs", () => {
+		let context = { canEdit: true, connected: true, planner: true, hasContent: true };
+		let pressed = advanceFirstBuild(advanceFirstBuild(idle, { type: "press" }), {
+			type: "draft-sent",
+		});
+		let held = advanceFirstBuild(pressed, { type: "held", id: "press-1", seq: 2 });
+		let kept = (buildHeld: ImplementationSnapshot["buildHeld"]) => ({ ...fresh, buildHeld });
+		let waiting = kept({
+			id: "press-1",
+			seq: 2,
+			by: "U_ana",
+			until: "2026-03-01T11:00:00.000Z",
+			state: "waiting",
+		});
+
+		it("reads Queued with Cancel, and the page takes no step of its own", () => {
+			expect(held).toEqual({ stage: "held", id: "press-1", seq: 2 });
+			expect(firstBuildStep(waiting, held, "U_ana")).toEqual({ view: "held" });
+			let look = buildLook(waiting, { ...context, state: held, userId: "U_ana" });
+			expect(look).toEqual({
+				kind: "queued",
+				tip: "Waiting for this session to start. It builds once the session runs, "
+					+ "or stops after an hour.",
+				cancel: true,
+			});
+			expect(buildLabel(look)).toBe("Queued");
+			// Another page of the presser's, and a reader, see it too; neither drafts or cancels.
+			let drafting = kept({ ...waiting.buildHeld!, state: "drafting" });
+			let theirs = { ...drafting, buildRequested: { by: "U_ana", revision: 4 } };
+			expect(firstBuildStep(theirs, idle, "U_ana")).toEqual({ view: "held" });
+			expect(buildLook(theirs, { ...context, state: idle, userId: "U_ana" })).toEqual({
+				kind: "tasks",
+				tip: "Breaking the document into tasks",
+			});
+			expect(buildLook(waiting, { ...context, canEdit: false, state: idle })).toMatchObject({
+				kind: "queued",
+				cancel: false,
+			});
+		});
+
+		it("waits for a read that shows it, and lets go once its own hold says it built", () => {
+			// A read from before the press was kept shows no hold: the page doesn't drop the press,
+			// whatever build it shows, an older one that failed included.
+			let older = snapshot({
+				build: { ...snapshot().build!, id: "an-older-build", state: "failed" },
+			});
+			for (let read of [fresh, older]) {
+				expect(firstBuildStep(read, held, "U_ana")).toEqual({ view: "held" });
+				expect(buildLook(read, { ...context, state: held, userId: "U_ana" })).toMatchObject({
+					kind: "queued",
+				});
+			}
+			// A read holding an earlier press's ended hold is from before this one was kept, too.
+			for (let state of ["built", "ended"] as const) {
+				let earlier = kept({ ...waiting.buildHeld!, id: "press-0", seq: 1, state });
+				expect(firstBuildStep(earlier, held, "U_ana")).toEqual({ view: "held" });
+			}
+			let built = kept({ ...waiting.buildHeld!, state: "built" });
+			expect(firstBuildStep(built, held, "U_ana")).toEqual({ view: "idle", next: "reset" });
+		});
+
+		it("stops with the server's reason when it ends without a build, and Build plan presses again", () => {
+			let ended = kept({
+				...waiting.buildHeld!,
+				state: "ended",
+				ended: "Build didn’t start: @lee cancelled it.",
+			});
+			expect(firstBuildStep(ended, held, "U_ana")).toEqual({ view: "idle", next: "held-ended" });
+			let state = advanceFirstBuild(held, {
+				type: "held-ended",
+				message: ended.buildHeld!.ended!,
+			});
+			expect(buildLook(ended, { ...context, state, userId: "U_ana" })).toEqual({
+				kind: "stopped",
+				tip: "Build didn’t start: @lee cancelled it.",
+				retry: true,
+			});
+			expect(advanceFirstBuild(state, { type: "press" }).stage).toBe("drafting");
+			// A page that didn't press it shows Build plan again, and so does one whose press a later one
+			// replaced.
+			expect(firstBuildStep(ended, idle, "U_ana")).toEqual({ view: "idle" });
+			let later = kept({ ...ended.buildHeld!, id: "press-3", seq: 3 });
+			expect(firstBuildStep(later, held, "U_ana")).toEqual({ view: "idle", next: "reset" });
 		});
 	});
 
-	it("says a disconnected machine must reconnect to draft tasks, not that none is connected", () => {
-		let context = {
-			state: idle,
-			live: false,
-			canEdit: true,
-			connected: true,
-			planner: true,
-			hasContent: true,
-			plannerDetached: true,
-		};
-		expect(buildLook(fresh, { ...context, plannerDisconnected: true })).toEqual({
-			kind: "plan",
-			blocked: "Reconnect the machine to build",
-		});
-		// A machine that stepped away, or was never connected, is still told to connect one.
-		expect(buildLook(fresh, context)).toMatchObject({
-			blocked: "Connect a machine to this document to build",
-		});
+	it("says the document moved on when a press found a newer revision than the page read", () => {
+		let words =
+			"The document changed as you pressed Build plan. Select Build plan to build it as it is now.";
+		expect(draftRefusalCopy(words)).toBe(words);
 	});
 
 	it("maps refused starts and rebuilds to plain copy", () => {
-		expect(buildRefusalCopy("no-workspace")).toBe("Start your local agent, then retry");
+		expect(buildRefusalCopy("no-workspace")).toBe(NO_MACHINE);
 		expect(buildRefusalCopy("reviewed graph has changed")).toBe("The tasks changed. Try again");
 		expect(buildRefusalCopy("plan-source-unavailable"))
 			.toBe("The plan’s commit isn’t on GitHub. Ask chopin to push it again");
@@ -453,23 +586,22 @@ describe("first build", () => {
 				"build-box is offline. Start chopin connect on it, or choose another machine.",
 			),
 		).toBe("build-box is offline");
-		expect(draftRefusalCopy("Connect a machine to get a reply. Connect an agent client to …"))
-			.toBe("Connect a machine to this document to build.");
 		expect(draftRefusalCopy("anything", "planner-not-attached"))
-			.toBe("Connect a machine to this document to build.");
-		// Chopin says so when the machine was connected but its connection dropped.
-		expect(
-			draftRefusalCopy(
-				"@mona's machine is offline, so this message wasn't sent. Send it again when it's back.",
-				"planner-not-attached",
-			),
-		).toBe("Reconnect the machine to build.");
-		expect(
-			draftRefusalCopy(
-				"Still connecting to @mona's machine, so this message wasn't sent. Send it again in a moment.",
-				"planner-not-attached",
-			),
-		).toBe("Still connecting to @mona's machine. Try again in a moment.");
+			.toBe("This session isn't running yet. Select Build plan once it's running.");
+		// Read by why the session refused it, never by its words.
+		expect(draftRefusalCopy("anything", "planner-not-attached", "offline")).toBe(
+			"This session's machine is offline. Select Build plan once it's back.",
+		);
+		expect(draftRefusalCopy("anything", "planner-not-attached", "reconnecting")).toBe(
+			"This session is reconnecting to its machine. Try again in a moment.",
+		);
+		expect(draftRefusalCopy("anything", "planner-not-attached", "no-machine")).toBe(
+			"No machine for this session yet. Ask whoever runs this Chopin server to add runners.",
+		);
+		// A reason a newer server added, read by a page loaded before it, says the session isn't running.
+		expect(draftRefusalCopy("anything", "planner-not-attached", "newer" as RefusalCode)).toBe(
+			"This session isn't running yet. Select Build plan once it's running.",
+		);
 	});
 
 	it("returns to the button when drafting or starting fails", () => {
@@ -486,9 +618,9 @@ describe("first build", () => {
 		});
 
 		let starting = advanceFirstBuild(sent, { type: "start" });
-		let noAgent = advanceFirstBuild(starting, { type: "start-refused", agent: true });
-		expect(noAgent).toEqual({ stage: "failed", agent: true, message: undefined });
-		expect(firstBuildStep(snapshot(), noAgent)).toEqual({ view: "idle" });
+		let noMachine = advanceFirstBuild(starting, { type: "start-refused", noMachine: true });
+		expect(noMachine).toEqual({ stage: "failed", noMachine: true, message: undefined });
+		expect(firstBuildStep(snapshot(), noMachine)).toEqual({ view: "idle" });
 	});
 
 	it("waits through a blocker the draft raised, then redrafts and starts", () => {
@@ -558,7 +690,6 @@ function live(change: Partial<LiveSnapshot> = {}): ImplementationSnapshot {
 			commits: [],
 			tasks: [],
 			outOfSync: false,
-			builderConnected: true,
 			...change,
 		},
 	});
@@ -594,6 +725,51 @@ describe("living document sync", () => {
 			.toBe("Starts when your agent finishes another document");
 	});
 
+	it("explains a first build queued behind several builds on an agent that runs them at once", () => {
+		let waiting = (waitingForDocument: { title?: string; ahead?: number; running?: number }) =>
+			startingHint(snapshot({ build: build("queued"), waitingForDocument }));
+		// Next in line behind the only build the agent runs: that build's document is named.
+		expect(waiting({ title: "Docs site", ahead: 0, running: 1 }))
+			.toBe("Starts when your agent finishes “Docs site”");
+		// Next in line behind several: any of them finishing starts it.
+		expect(waiting({ ahead: 0, running: 3 }))
+			.toBe("Starts when one of the 3 builds on your agent finishes");
+		// Further back in line, it waits for those ahead of it too, whatever holds the agent.
+		expect(waiting({ title: "Docs site", ahead: 2, running: 1 }))
+			.toBe("Starts when a build on your agent finishes (2 ahead)");
+		expect(waiting({ ahead: 1, running: 4 })).toBe(
+			"Starts when a build on your agent finishes (1 ahead)",
+		);
+	});
+
+	it("explains a first build waiting in the line for a machine with room", () => {
+		let line = { ...build("queued"), connectionId: "pool" };
+		expect(startingHint(snapshot({ build: line, waitingForDocument: { ahead: 0 } })))
+			.toBe("Starts when a machine is free");
+		expect(startingHint(snapshot({ build: line, waitingForDocument: { ahead: 2 } })))
+			.toBe("Starts when a machine is free (2 ahead)");
+		expect(startingHint(snapshot({ build: line }))).toBe("Starts when a machine is free");
+	});
+
+	it("explains a first build waiting in the line for its document's Planner, and what to do", () => {
+		let line = { ...build("queued"), connectionId: "pool" };
+		let waits = (waitingForPlanner: WaitingForPlanner) =>
+			startingHint(snapshot({ build: line, waitingForDocument: { ahead: 0 }, waitingForPlanner }));
+		expect(waits({ replying: true })).toBe(
+			"Starts when this document’s Planner finishes its reply. They share one machine, and the "
+				+ "Planner starts again the next time you use it",
+		);
+		expect(waits({})).toBe(
+			"Starts when this document’s Planner stops. They share one machine, and the Planner "
+				+ "starts again the next time you use it",
+		);
+		expect(waits({ unsaved: true, closingBy: "2026-12-06T21:40:00Z" })).toBe(
+			"Starts when this document’s Planner saves the files its last reply left on its machine, "
+				+ "which Chopin keeps until then. Its next reply may save them: send it a message, or stop "
+				+ "the build",
+		);
+	});
+
 	it("explains a first build queued behind a prototype", () => {
 		let queued = snapshot({ build: build("queued"), waitingForPrototype: true });
 		expect(firstBuildStep(queued, { stage: "idle" }).view).toBe("working");
@@ -606,14 +782,8 @@ describe("living document sync", () => {
 	it("explains why it is out of sync", () => {
 		let pending = live({ outOfSync: true, rebuild: rebuild("stopped") });
 		expect(syncStatus(pending)).toEqual({ kind: "out-of-sync", reason: "pending", outstanding: 0 });
-		expect(syncHint(syncStatus(pending), pending, "me")).toBe("Changes will build shortly");
-		let waiting = { ...live({ outOfSync: true, builderConnected: false }), builtBy: "jev" };
-		expect(syncStatus(waiting)).toEqual({ kind: "out-of-sync", reason: "waiting", outstanding: 0 });
-		expect(syncHint(syncStatus(waiting), waiting, "me")).toBe("Waiting for @jev’s agent");
-		expect(syncHint(syncStatus(waiting), waiting, "u")).toBe("Waiting for your agent");
 		let failed = live({ outOfSync: true, rebuild: rebuild("failed") });
 		expect(syncStatus(failed)).toEqual({ kind: "out-of-sync", reason: "failed", outstanding: 0 });
-		expect(syncHint(syncStatus(failed), failed, "me")).toBe("The last rebuild failed");
 	});
 
 	it("needs attention while a blocked task waits for an edit, even in sync", () => {
@@ -623,14 +793,12 @@ describe("living document sync", () => {
 		];
 		let stuck = live({ outstandingTasks });
 		expect(syncStatus(stuck)).toEqual({ kind: "needs-attention", outstanding: 2 });
-		expect(syncHint(syncStatus(stuck), stuck, "me"))
+		expect(attentionHint(stuck))
 			.toBe(
 				"“Store graphs” is blocked: Which database? (and 1 other). Edit the document to retry them.",
 			);
 		let edited = live({ outstandingTasks, outOfSync: true });
 		expect(syncStatus(edited)).toEqual({ kind: "out-of-sync", reason: "pending", outstanding: 2 });
-		expect(syncHint(syncStatus(edited), edited, "me"))
-			.toBe("Changes will build shortly. 2 blocked tasks will retry too");
 		// Syncing beats needing attention.
 		expect(syncStatus(live({ outstandingTasks, rebuild: rebuild("running") })))
 			.toEqual({ kind: "building" });
@@ -687,9 +855,9 @@ describe("living document sync", () => {
 	});
 
 	it("says why an unfinished task stopped: its last report, else where the agent stopped", () => {
-		expect(unfinishedReason(undefined)).toBe("Your agent stopped before opening a pull request");
+		expect(unfinishedReason(undefined)).toBe("The session stopped before opening a pull request");
 		expect(unfinishedReason({ pullRequest: { url: PR, state: "open" } }))
-			.toBe("Your agent stopped before finishing this task");
+			.toBe("The session stopped before finishing this task");
 		expect(unfinishedReason({ summary: "  Tests still fail on CI. " }))
 			.toBe("Tests still fail on CI.");
 		let task = (progress: object) => ({
@@ -706,7 +874,7 @@ describe("living document sync", () => {
 			tasks: [task({})],
 		});
 		expect(attentionHint(quiet)).toBe(
-			"“Ship” didn’t finish: your agent stopped before opening a pull request. Edit the document to retry it.",
+			"“Ship” didn’t finish: the session stopped before opening a pull request. Edit the document to retry it.",
 		);
 		let reported = live({
 			outstandingTasks: [{ id: "a", title: "Ship", state: "queued" }],
@@ -774,7 +942,6 @@ describe("living document sync", () => {
 
 	it("does not call a failed rebuild out of sync once later edits match", () => {
 		expect(syncStatus(live({ rebuild: rebuild("failed") }))).toEqual({ kind: "in-sync" });
-		expect(syncHint({ kind: "in-sync" }, live(), "me")).toBeUndefined();
 	});
 });
 
@@ -833,7 +1000,6 @@ describe("build status", () => {
 	let context = {
 		state: { stage: "idle" } as const,
 		userId: "u",
-		live: false,
 		canEdit: true,
 		connected: true,
 		planner: true,
@@ -951,46 +1117,91 @@ describe("build status", () => {
 		expect(buildLabel(failed)).toBe("Build stopped");
 		expect(look(snapshot({ build: build("failed") }), { canEdit: false }))
 			.toMatchObject({ retry: false });
-		// Nothing ran, so a press that found no local agent never reads as stopped.
-		let noAgent = look(snapshot(), { state: { stage: "failed", agent: true } });
-		expect(noAgent).toEqual({
-			kind: "agent",
-			tip: "Your local agent isn’t connected. Open Build for the command that starts it.",
+		// A press that found no machine to take it says who can add one, and offers Build plan again.
+		let noMachine = look(snapshot(), { state: { stage: "failed", noMachine: true } });
+		expect(noMachine).toEqual({
+			kind: "stopped",
+			tip: "No machine can run this. Ask whoever runs this Chopin server to add runners.",
 			retry: true,
 		});
-		expect(buildLabel(noAgent)).toBe("Agent offline");
-		expect(buildTabReady(snapshot(), noAgent)).toBe(true);
-		expect(retryAction(noAgent)).toBe("Retry");
-		expect(retryAction(failed)).toBe("Retry");
+		expect(buildTabReady(snapshot(), noMachine)).toBe(true);
 		// A Ctrl-C'd build still holds its tasks: only Return to planning, so no Retry to name.
 		let held = look(snapshot({
-			build: { ...build("stopped"), error: "Stopped from the connector terminal." },
+			build: { ...build("stopped"), error: chopinWords("Stopped from the connector terminal.") },
 			lifecycle: { execution: { state: "active" }, history: [] },
 		}));
 		expect(held).toMatchObject({ kind: "stopped", retry: false });
-		expect(retryAction(held)).toBeUndefined();
 		let refused = look(snapshot(), { state: { stage: "failed", message: "Answer first." } });
 		expect(refused).toMatchObject({ kind: "stopped", tip: "Answer first." });
 	});
 
-	it("counts changes to build since the last build, and waits for edits to settle when live", () => {
+	it("holds Retry on a build that failed on its model provider's wait until the wait ends, saying when", () => {
+		let now = Date.UTC(2026, 11, 3, 15, 0);
+		let retryAt = Date.UTC(2026, 11, 3, 15, 20);
+		let limited = snapshot({
+			build: {
+				...build("failed"),
+				error: chopinWords("Provider rate limit reached (HTTP 429)."),
+				retryAt,
+			},
+		});
+		let waiting = look(limited, { now });
+		expect(waiting).toEqual({
+			kind: "stopped",
+			tip: `Provider rate limit reached (HTTP 429). Try again at ${clockTime(retryAt, now)}.`,
+			retry: false,
+		});
+		expect(look(limited, { now: retryAt })).toMatchObject({ kind: "stopped", retry: true });
+		// A living document's rebuild holds its Retry the same way.
+		let rebuilt = live({
+			outOfSync: true,
+			rebuild: {
+				...rebuild("failed"),
+				error: chopinWords("Provider rate limit reached (HTTP 429)."),
+				retryAt,
+			},
+		});
+		expect(look(rebuilt, { now })).toMatchObject({
+			kind: "failed",
+			tip: `Provider rate limit reached (HTTP 429). Try again at ${clockTime(retryAt, now)}.`,
+			retry: false,
+		});
+		expect(look(rebuilt, { now: retryAt })).toMatchObject({ kind: "failed", retry: true });
+	});
+
+	it("holds Build plan on a first build its model provider's wait failed once its run began, which the server returns to planning", () => {
+		let now = Date.UTC(2026, 11, 3, 15, 0);
+		let retryAt = Date.UTC(2026, 11, 3, 15, 20);
+		let error = chopinWords(
+			"Its AI provider's rate limit was reached (HTTP 429, github-copilot/claude-opus-5.5).",
+		);
+		// As the server's releaseEndedRun leaves it: the run returned with the build's reason.
+		let returned = snapshot({
+			build: { ...build("failed"), error, retryAt },
+			lifecycle: {
+				execution: { state: "idle" },
+				history: [run({ kind: "revision_requested", reason: error })],
+			},
+		});
+		expect(buildPhase(returned)).toEqual({ kind: "drafting", draft: "returned" });
+		let held = `${error} Try again at ${clockTime(retryAt, now)}.`;
+		expect(look(returned, { now })).toEqual({ kind: "plan", blocked: held });
+		expect(endedCard(returned, now)).toEqual({
+			title: "Build failed",
+			detail: `${held} Build plan builds it again.`,
+		});
+		expect(look(returned, { now: retryAt })).toEqual({ kind: "plan", blocked: undefined });
+	});
+
+	it("counts changes to build since the last build", () => {
 		let stale = live({ outOfSync: true, changes: 3, rebuild: rebuild("stopped") });
 		let manual = look(stale);
-		expect(manual).toMatchObject({ kind: "stale", changes: 3, live: false, build: true });
+		expect(manual).toMatchObject({ kind: "stale", changes: 3, build: true });
 		expect(buildLabel(manual)).toBe("3 changes ready");
 		expect(manual).toMatchObject({ tip: "Edits since the last build" });
 		expect(buildLabel(look(live({ outOfSync: true, changes: 1 })))).toBe("1 change ready");
 		expect(look(stale, { canEdit: false })).toMatchObject({ build: false });
-		// Under LIVE_BUILD the edits build themselves, so there is nothing to press.
-		expect(look(stale, { live: true })).toMatchObject({
-			kind: "stale",
-			live: true,
-			tip: "Builds when editing settles",
-			build: false,
-		});
 		let theirs = { ...stale, builtBy: "maggie" };
-		expect(look(theirs, { userId: "other", live: true }))
-			.toMatchObject({ tip: "Builds on @maggie’s agent when editing settles" });
 		expect(look(theirs, { userId: "other" })).toMatchObject({
 			tip: "Edits since @maggie built it. Building them runs on your agent.",
 			build: true,
@@ -1012,19 +1223,6 @@ describe("build status", () => {
 			retry: true,
 			blocked: "Update the document for accepted comments first",
 		});
-	});
-
-	it("names live rebuild blockers even without a manual Build action", () => {
-		let blocked = live({ outOfSync: true, changes: 2 });
-		blocked.blockers = ["required investigations"];
-		blocked.buildInvestigations = [{ id: "evidence", brief: "Measure startup", reason: "Choose" }];
-		let result = look(blocked, { live: true });
-		expect(result).toMatchObject({
-			kind: "stale",
-			build: false,
-			tip: "Waiting on 1 investigation",
-		});
-		expect(buildLabel(result)).toBe("Waiting to build");
 	});
 
 	it("says building runs on your agent only to someone who can build", () => {
@@ -1096,20 +1294,20 @@ describe("endedReason", () => {
 
 	it("names a build stopped from the connector or by its agent disconnecting", () => {
 		expect(endedReason({ error: "Stopped from the connector terminal." }))
-			.toBe("Build stopped from the connector terminal.");
+			.toBe("Build stopped on its machine.");
 		expect(endedReason({ error: "Your local agent disconnected." }))
-			.toBe("Build stopped — your local agent disconnected.");
+			.toBe("Build stopped: its session disconnected.");
 	});
 
 	it("says a disconnect only when the agent disconnected", () => {
 		expect(endedReason({ error: "Your local agent stopped responding." }))
-			.toBe("Build stopped — your local agent stopped responding.");
+			.toBe("Build stopped: its session stopped responding.");
 		expect(endedReason({ error: "Chopin restarted, so this build ended." }))
-			.toBe("Build stopped — Chopin restarted.");
+			.toBe("Build stopped: Chopin restarted.");
 		// Builds that ended before Chopin could tell these apart.
 		expect(endedReason({
 			error: "Workspace disconnected or agent stopped responding. No automatic replay.",
-		})).toBe("Build stopped — your local agent disconnected or stopped responding.");
+		})).toBe("Build stopped: its session disconnected or stopped responding.");
 	});
 
 	it("leaves other failures to the phase's own words", () => {
@@ -1120,10 +1318,10 @@ describe("endedReason", () => {
 });
 
 describe("an agent stopped at its time limit", () => {
-	const SAID = "Its agent ran for 4 hours, so chopin stopped it.";
+	const SAID = chopinWords("Its agent ran for 4 hours, so chopin stopped it.");
 
 	it("is named when it ends a build short of its tasks", () => {
-		expect(endedReason({ error: SAID })).toBe("Build stopped — its agent ran for 4 hours.");
+		expect(endedReason({ error: SAID })).toBe("Build stopped: its session ran for 4 hours.");
 	});
 
 	it("stays Built when every task finished first, and the card says how its agent ended", () => {
@@ -1132,7 +1330,6 @@ describe("an agent stopped at its time limit", () => {
 			buildLook(ended, {
 				state: { stage: "idle" },
 				userId: "u",
-				live: false,
 				canEdit: true,
 				connected: true,
 				planner: true,
@@ -1140,7 +1337,7 @@ describe("an agent stopped at its time limit", () => {
 			}).kind,
 		).toBe("built");
 		expect(builtDetail(ended)).toBe(
-			"Every task finished, then its agent ran for 4 hours and chopin stopped it",
+			"Every task finished, then its session ran for 4 hours and Chopin stopped it",
 		);
 		expect(builtDetail(live())).toBeUndefined();
 	});
@@ -1235,5 +1432,123 @@ describe("the running build in Chat's build card", () => {
 				.toBeUndefined();
 		}
 		expect(buildRun(snapshot())).toBeUndefined();
+	});
+});
+
+describe("the plan's draft or ready state", () => {
+	let context = {
+		state: { stage: "idle" } as const,
+		userId: "u",
+		canEdit: true,
+		connected: true,
+		planner: true,
+		hasContent: true,
+	};
+	let look = (value: ImplementationSnapshot, change = {}) =>
+		buildLook(value, { ...context, ...change });
+	let draft: PlanStateView = {
+		state: "draft",
+		reason: "Planning is writing the plan files",
+		revision: 4,
+		by: { kind: "planner" },
+		at: "2026-12-01T10:00:00.000Z",
+		seq: 1,
+	};
+	let ready: PlanStateView = { ...draft, state: "ready", reason: "Spec and tests are in" };
+
+	it("holds Build plan while the plan is a draft, with its reason", () => {
+		expect(look(snapshot({ planState: draft }))).toEqual({
+			kind: "plan",
+			blocked: "The plan is a draft: Planning is writing the plan files",
+		});
+		// The server's blocker in the snapshot reads the same.
+		expect(look(snapshot({
+			planState: draft,
+			blockers: ["The plan is a draft: Planning is writing the plan files"],
+		}))).toEqual({
+			kind: "plan",
+			blocked: "The plan is a draft: Planning is writing the plan files",
+		});
+	});
+
+	it("builds a plan marked ready only at the revision it was marked on, as the server does", () => {
+		expect(look(snapshot({ planState: ready }))).toEqual({ kind: "plan", blocked: undefined });
+		// Marked at revision 3, and the document is at 4 since: a draft until it is checked again.
+		let moved = { ...ready, revision: 3 };
+		let blocked = "The plan changed after it was marked ready at revision 3; "
+			+ "it is a draft until the Planner checks revision 4.";
+		expect(look(snapshot({ planState: moved }))).toEqual({ kind: "plan", blocked });
+		expect(look(snapshot({
+			planState: { ...moved, changedSince: { readyRevision: 3, currentRevision: 4 } },
+		}))).toEqual({ kind: "plan", blocked });
+		expect(planStateBlocker(ready, 4)).toBeUndefined();
+		expect(planStateBlocker(undefined, 4)).toBeUndefined();
+	});
+
+	it("names investigations before the draft, and the draft before accepted comments", () => {
+		let held = snapshot({
+			planState: draft,
+			blockers: ["required investigations", "accepted comments awaiting plan changes"],
+			buildInvestigations: [{ id: "evidence", brief: "Measure startup", reason: "Choose" }],
+		});
+		expect(look(held)).toMatchObject({ blocked: "Waiting on 1 investigation" });
+		held.buildInvestigations = [];
+		expect(look(held)).toMatchObject({
+			blocked: "The plan is a draft: Planning is writing the plan files",
+		});
+	});
+
+	it("withholds Retry and Build changes while the plan is a draft", () => {
+		expect(look(snapshot({ build: build("failed"), planState: draft })))
+			.toMatchObject({ kind: "stopped", retry: false });
+		expect(look(snapshot({ build: build("failed"), planState: ready })))
+			.toMatchObject({ kind: "stopped", retry: true });
+		let stale = live({ outOfSync: true, changes: 2 });
+		stale.planState = draft;
+		expect(look(stale)).toMatchObject({
+			kind: "stale",
+			blocked: "The plan is a draft: Planning is writing the plan files",
+		});
+	});
+
+	it("says why a press was refused when the plan turned draft meanwhile, then lets it build again once ready", () => {
+		let refusal = "The plan is a draft: Converted to draft by @mona";
+		expect(buildRefusalCopy(refusal)).toBe(refusal);
+		let refused = { state: { stage: "failed", message: refusal } as const };
+		expect(
+			look(snapshot({ planState: { ...draft, reason: "Converted to draft by @mona" } }), refused),
+		)
+			.toEqual({ kind: "plan", blocked: refusal });
+		expect(look(snapshot({ planState: ready }), refused)).toEqual({
+			kind: "plan",
+			blocked: undefined,
+		});
+		// Any other refusal still reads as a stopped build.
+		expect(look(snapshot({ planState: ready }), { state: { stage: "failed", message: "Busy" } }))
+			.toMatchObject({ kind: "stopped", tip: "Busy" });
+	});
+
+	it("waits for the plan to be marked ready instead of spinning on a one-click Build", () => {
+		let held = snapshot({
+			planState: draft,
+			blockers: ["The plan is a draft: Planning is writing the plan files"],
+			buildRequested: { by: "u", revision: 4 },
+		});
+		expect(firstBuildStep(held, { stage: "waiting" }, "u")).toEqual({ view: "waiting" });
+		expect(look(held, { state: { stage: "waiting" } })).toEqual({
+			kind: "plan",
+			blocked: "The plan is a draft: Planning is writing the plan files",
+		});
+		// Marked ready: the waiting press starts the build.
+		expect(
+			firstBuildStep(snapshot({ planState: ready, buildRequested: { by: "u", revision: 4 } }), {
+				stage: "waiting",
+			}, "u"),
+		).toEqual({ view: "working", next: "start" });
+	});
+
+	it("leaves a document whose plan state was never set as it was", () => {
+		expect(look(snapshot())).toEqual({ kind: "plan", blocked: undefined });
+		expect(look(snapshot({ build: build("failed") }))).toMatchObject({ retry: true });
 	});
 });

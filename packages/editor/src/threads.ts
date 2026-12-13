@@ -18,7 +18,7 @@ import { useEffect } from "react";
 
 import { resolve } from "./anchors";
 import { clear as unpaint, holds, paintComments, pin, unpin } from "./marks";
-import { $blockPoints, $recover, locate } from "./passage";
+import { $blockPoints, $recover, $whole, locate } from "./passage";
 import { blockElement, scrollToKey } from "./scroll";
 
 import type { Binding } from "@lexical/yjs";
@@ -53,8 +53,7 @@ export type ThreadView = {
 	places: Points[];
 	/** Fallback block for an open thread whose exact phrase no longer resolves. */
 	targetKey?: string;
-	orphaned: boolean;
-	/** Nowhere left to point: the prose is gone and nothing replaced it. */
+	/** Its exact phrase no longer resolves, though a block of it is still here. */
 	drifted: boolean;
 	/**
 	 * The agent has said what an accepted thread produced.
@@ -73,6 +72,11 @@ export type ThreadView = {
 	 * ended without finishing. Absent once it finished, or if it never started.
 	 */
 	planner?: "working" | "stopped" | "failed" | "off";
+	/**
+	 * The light on its reply's edge while the document's machine starts for a note this person sent
+	 * to Chopin on it (`ThreadStore.lightReply`), or `ready`, the ring that settles once it is ready.
+	 */
+	light?: "waiting" | "starting" | "connecting" | "ready";
 };
 
 /**
@@ -135,6 +139,10 @@ export class ThreadStore {
 	/** Threads whose card, or whose block's list, is open. */
 	#opened: string[] = [];
 	#error: string | undefined;
+	/** The thread whose reply draws the machine's light, and what it draws. */
+	#light: { thread: string; drawn: NonNullable<ThreadView["light"]> } | undefined;
+	/** Who hears that this person sent a note to Chopin that Chopin will take up. */
+	#asks = new Set<(thread: string) => void>();
 	/**
 	 * Which card the reader last asked to be taken to, and how far along it.
 	 *
@@ -153,6 +161,20 @@ export class ThreadStore {
 	};
 
 	snapshot = (): ThreadState => this.#state;
+
+	/** Calls `listener` with the thread each time this person sends Chopin a note it will take up. */
+	onAsk(listener: (thread: string) => void): () => void {
+		this.#asks.add(listener);
+		return () => this.#asks.delete(listener);
+	}
+
+	/** Draws the machine's light on `thread`'s reply, or on none. */
+	lightReply(thread: string | undefined, drawn: ThreadView["light"]): void {
+		let next = thread && drawn ? { thread, drawn } : undefined;
+		if (next?.thread === this.#light?.thread && next?.drawn === this.#light?.drawn) return;
+		this.#light = next;
+		this.refresh();
+	}
 
 	attach(editor: LexicalEditor | undefined): void {
 		if (this.#editor && this.#editor !== editor) unpaint(this.#editor);
@@ -246,6 +268,23 @@ export class ThreadStore {
 			.catch(failed);
 	}
 
+	/**
+	 * Send the last note sent to Chopin on a thread whose turn failed to Chopin again; settles with
+	 * the server's reason when it is refused.
+	 */
+	retry(id: string): Promise<Sent> {
+		if (!this.#wire) return Promise.resolve(UNSENT);
+		return this.#wire
+			.ask<Comment.Retry.Reply>("comment:retry", { id })
+			.then((frame): Sent => {
+				if (!frame.ok) return { ok: false, message: frame.message };
+				this.#sent(id, frame.planner);
+				this.refresh();
+				return { ok: true };
+			})
+			.catch(failed);
+	}
+
 	/** A thread's status, including one that is hidden because it was resolved. */
 	status(id: string): Comment.Status | undefined {
 		return this.#threads.get(id)?.status;
@@ -260,6 +299,7 @@ export class ThreadStore {
 	#sent(id: string, planner: Comment.Planner | undefined): void {
 		if (!planner) return;
 		this.#planner.set(id, planner === "off" ? "off" : "working");
+		if (planner !== "off") { for (let ask of this.#asks) ask(id); }
 	}
 
 	/** Chopin started, finished or stopped working on a thread. */
@@ -323,8 +363,16 @@ export class ThreadStore {
 	/** Replace everything, from `comment:sync`. */
 	sync(threads: Comment.Thread[]): void {
 		this.#threads = new Map(threads.map(thread => [thread.id, thread]));
+		// A turn that failed after its note was accepted is kept on the thread, so it shows to
+		// whoever opens it later, with Retry.
 		this.#planner = new Map(
-			threads.flatMap(thread => thread.working ? [[thread.id, "working" as const]] : []),
+			threads.flatMap((thread): Array<[string, "working" | "failed"]> =>
+				thread.working
+					? [[thread.id, "working"]]
+					: thread.failed
+					? [[thread.id, "failed"]]
+					: []
+			),
 		);
 		this.refresh();
 	}
@@ -339,6 +387,7 @@ export class ThreadStore {
 	/** Unlike `opened`, leaves any draft alone: somebody else's undo is not a reply to it. */
 	reopened(thread: Comment.Thread): void {
 		this.#threads.set(thread.id, thread);
+		if (thread.failed) this.#planner.set(thread.id, "failed");
 		this.refresh();
 	}
 
@@ -540,22 +589,25 @@ export class ThreadStore {
 					let { places } = placement;
 					let targetKey = thread.status === "open" ? placement.targetKey : undefined;
 					let first = places[0];
+					// Every word it marks is gone and nothing it produced is here: the thread
+					// leaves with its text, and the server resolves it.
+					if (thread.status === "open" && editor && anchors && places.length === 0 && !targetKey) {
+						continue;
+					}
 
 					views.push({
 						thread,
 						places,
-						// Only when there is nowhere left to point. A thread
-						// whose subject was rewritten but whose result resolves
-						// has not lost its place; it has moved to the prose it
-						// produced, which is the whole point of accepting it.
+						// A thread whose subject was rewritten but whose result
+						// resolves has not lost its place; it has moved to the
+						// prose it produced, which is the whole point of accepting it.
 						drifted: !!editor && !!anchors && places.length === 0,
 						...(targetKey ? { targetKey } : {}),
-						orphaned: thread.status === "open" && !!editor && !!anchors
-							&& places.length === 0 && !targetKey,
 						applied: !!anchors && !anchors.result.pending,
 						quote: thread.quote ?? anchors?.subject.quote ?? "",
 						...(first && editor ? { at: order(editor, first.anchorKey) } : {}),
 						...(this.#planner.has(thread.id) ? { planner: this.#planner.get(thread.id) } : {}),
+						...(this.#light?.thread === thread.id ? { light: this.#light.drawn } : {}),
 					});
 
 					// Accepted threads render through their inline Decision instead.
@@ -567,7 +619,6 @@ export class ThreadStore {
 						thread,
 						places: [],
 						drifted: true,
-						orphaned: false,
 						applied: false,
 						quote: thread.quote ?? "",
 					});
@@ -636,10 +687,16 @@ export class ThreadStore {
 			if (places.length > 0) return { places };
 		}
 
+		let located = locate(binding, subject) ?? this.#recover(binding, subject);
+		let found = located && (this.#whole(binding, subject, located) ?? located);
+		// Positions into deleted text all resolve to where it was cut from: no words are left.
+		if (found && empty(found)) {
+			let places = open ? written() : [];
+			return { places };
+		}
 		let targetKey = subject.blocks
 			.map(block => resolve(binding, block))
 			.find((key): key is string => !!key);
-		let found = locate(binding, subject) ?? this.#recover(binding, subject);
 		if (!found && open) {
 			let places = written();
 			if (places.length > 0) return { places };
@@ -652,12 +709,22 @@ export class ThreadStore {
 
 	/** The phrase, read out of the prose, when its positions cannot be resolved. */
 	#recover(binding: Binding, subject: Plan.Passage): Points | undefined {
+		let keys = this.#keys(binding, subject);
+		return keys && $recover(subject, keys);
+	}
+
+	/** The phrase whole, when a format or a link left its positions short of it. */
+	#whole(binding: Binding, subject: Plan.Passage, points: Points): Points | undefined {
+		let keys = this.#keys(binding, subject);
+		return keys && $whole(subject, keys, points);
+	}
+
+	/** The keys of a passage's blocks here, if every one of them resolves. */
+	#keys(binding: Binding, subject: Plan.Passage): string[] | undefined {
 		let keys = subject.blocks
 			.map(block => resolve(binding, block))
 			.filter((key): key is string => !!key);
-		if (keys.length !== subject.blocks.length) return undefined;
-
-		return $recover(subject, keys);
+		return keys.length === subject.blocks.length ? keys : undefined;
 	}
 }
 
@@ -676,6 +743,11 @@ function produced(binding: Binding, anchors: Plan.ThreadAnchors): string[] {
 		if (key && !keys.includes(key)) keys.push(key);
 	}
 	return keys;
+}
+
+/** A range that covers no text. */
+function empty(points: Points): boolean {
+	return points.anchorKey === points.focusKey && points.anchorOffset === points.focusOffset;
 }
 
 function same(a: string[], b: string[]): boolean {
@@ -737,17 +809,18 @@ export function handlesOpenComment(layer: string | undefined, target: string | u
 
 /** What a layer does with a request for a thread: open it, wait for it to arrive, or say why not. */
 export function openOutcome(
-	view: { orphaned?: boolean; drifted?: boolean } | undefined,
+	view: { drifted?: boolean } | undefined,
 	status: Comment.Status | undefined,
 	waited: boolean,
 ): { open: true } | { wait: true } | { gone: string } {
 	if (status === "resolved") return { gone: "This comment was resolved" };
-	if (status === undefined) {
-		// Thread state arrives after the document does; a request waits for it.
+	// Thread state arrives after the document does, and a thread whose words were just removed
+	// is resolved a moment later; a request waits for either.
+	if (status === undefined || (status === "open" && !view)) {
 		return waited ? { gone: "This comment is no longer here" } : { wait: true };
 	}
 	if (status !== "open") return { gone: "This comment is no longer here" };
-	if (view?.orphaned || view?.drifted) return { gone: "This comment's passage has changed" };
+	if (view?.drifted) return { gone: "This comment's passage has changed" };
 	return { open: true };
 }
 

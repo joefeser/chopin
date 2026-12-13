@@ -3,6 +3,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { RepositoryLinksProvider } from "@chopin/editor";
 
+import { markupText } from "../html-markup.test-fixtures";
+
 import { defaultComponents, MarkdownText } from "@/components/assistant-ui/elements/markdown-text";
 import { markdownClass } from "./assistant-ui/markdown-classes.test-fixtures";
 import { inlineText } from "./inline-text";
@@ -449,7 +451,9 @@ test("a link containing only an empty-alt image is named by its title or destina
 
 test("a Markdown image's title is its caption on a single image, and a gallery keeps its tiles in order", () => {
 	let single = markdown('![alt text](https://example.invalid/u.png "The title of it")');
-	expect(single).toContain('<figcaption class="chat-image-text">The title of it</figcaption>');
+	expect(single).toContain(
+		'<figcaption class="chat-image-text caption">The title of it</figcaption>',
+	);
 
 	let gallery = markdown(
 		'![One](https://example.invalid/1.png "First caption") ![Two](https://example.invalid/2.png) ![Three][c]\n\n[c]: https://example.invalid/3.png "Third caption"',
@@ -629,7 +633,7 @@ test("indentation keeps nested lists and code blocks intact", () => {
 test("a numbered list that continues after a lead-in line still renders as a list", () => {
 	let source = [
 		"Can start right away:",
-		"1. `prove-core`: prove it.",
+		"1. `build-core`: build it.",
 		"2. `add-tests`: add the tests.",
 		"",
 		"Needs task 1 first:",
@@ -875,12 +879,12 @@ test("the plain text of inline Markdown is the text it shows, with single spaces
 		"Read [the docs](https://example.com)",
 		"<b>raw</b> ![image](https://example.invalid/i.png)",
 		"> quote &amp; `a  b`",
+		'Don\'t break [a > b](https://example.com "x > y")',
 		"one\n\ntwo",
 	];
 	for (let source of sources) {
-		let shown = inline(source, false).replace(/<[^>]+>/g, "").replaceAll("&lt;", "<")
-			.replaceAll("&gt;", ">").replaceAll("&amp;", "&");
-		expect(inlineText(source)).toBe(shown.replace(/\s+/g, " ").trim());
+		let shown = markupText(inline(source, false), { collapseWhitespace: true });
+		expect(inlineText(source)).toBe(shown);
 	}
 	expect(inlineText("Deploy on `main`")).toBe("Deploy on main");
 	expect(inlineText("<b>raw</b> ![image](https://example.invalid/i.png)")).toBe("<b>raw</b>");

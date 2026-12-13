@@ -6,12 +6,18 @@ import { MemoryStorage } from "../memory/adapter";
 import { corrupt, unavailable } from "../errors";
 import type { StorageAdapter } from "../port";
 
-const FORMAT = 1;
+const FORMAT = 2;
 const MAX_BYTES = 64 * 1024 * 1024;
 type EngineState = ReturnType<MemoryStorage["checkpoint"]>;
-type StoreName = Exclude<keyof StorageAdapter, "driver" | "migrate" | "health" | "close">;
+type StoreName = Exclude<
+	keyof StorageAdapter,
+	"driver" | "migrate" | "health" | "close" | "now" | "latestNow" | "detached"
+>;
 
 function checkpointShape(value: unknown, template: unknown): boolean {
+	if (template === null) return value === null || typeof value === "string";
+	if (template instanceof Set) return value instanceof Set;
+	if (Array.isArray(template)) return Array.isArray(value);
 	if (template instanceof Map) return value instanceof Map;
 	if (typeof template === "number") {
 		return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -190,4 +196,17 @@ export class SqliteStorage implements StorageAdapter {
 	readonly mcpSessions = this.#store("mcpSessions");
 	readonly mcpInvocations = this.#store("mcpInvocations");
 	readonly deferredTurns = this.#store("deferredTurns");
+	readonly revocationsOwed = this.#store("revocationsOwed");
+	readonly credentialForms = this.#store("credentialForms");
+	readonly chatQueue = this.#store("chatQueue");
+	readonly buildHolds = this.#store("buildHolds");
+	readonly decisionInbox = this.#store("decisionInbox");
+	readonly pool = this.#store("pool");
+	readonly repositoryLogins = this.#store("repositoryLogins");
+	readonly copilotAnswers = this.#store("copilotAnswers");
+	readonly allowedTeams = this.#store("allowedTeams");
+	readonly githubRefusals = this.#store("githubRefusals");
+	readonly documentRefs = this.#store("documentRefs");
+	readonly oauth = this.#store("oauth");
+	readonly systemInstructions = this.#store("systemInstructions");
 }

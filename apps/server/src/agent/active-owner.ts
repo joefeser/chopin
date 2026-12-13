@@ -1,3 +1,4 @@
+import { ChopinTurnError } from "../harness/turn-errors";
 import type { HostedAuth } from "../auth/routes";
 import type { HostedRepository } from "./repository";
 
@@ -90,7 +91,7 @@ export class ActiveOwnerBindings {
 		if (
 			!current
 			|| current.access.revision !== credentialRevision
-			|| !this.#auth.sessions.token(ownerSessionId, credentialRevision)
+			|| !this.#auth.sessions.token(ownerSessionId, credentialRevision, channelId)
 			|| latest?.agent?.ownerSessionId !== ownerSessionId
 			|| latest.agent.generation !== ownerGeneration
 			|| latest.channel.repositoryId !== repository.id
@@ -149,10 +150,16 @@ export class ActiveOwnerBindings {
 		}
 	}
 
-	revokeSession(sessionId: string): void {
-		this.#revokedSessions.add(sessionId);
+	/**
+	 * The login ended: every binding through it ends, and none is made again. A browser that signed
+	 * out of it while documents' Planner turns rested on it (`resting`) ends only the others' now.
+	 */
+	revokeSession(sessionId: string, resting?: ReadonlySet<string>): void {
+		if (!resting) this.#revokedSessions.add(sessionId);
 		for (let state of this.#states) {
-			if (state.ownerSessionId === sessionId) this.#abort(state, "session-revoked");
+			if (state.ownerSessionId === sessionId && !resting?.has(state.channelId)) {
+				this.#abort(state, "session-revoked");
+			}
 		}
 	}
 
@@ -172,7 +179,11 @@ export class ActiveOwnerBindings {
 
 	#currentToken(state: State): string | undefined {
 		if (!this.#locallyActive(state)) return undefined;
-		return this.#auth.sessions.token(state.ownerSessionId, state.credentialRevision);
+		return this.#auth.sessions.token(
+			state.ownerSessionId,
+			state.credentialRevision,
+			state.channelId,
+		);
 	}
 
 	async #revalidate(state: State): Promise<boolean> {
@@ -215,6 +226,6 @@ export class ActiveOwnerBindings {
 		if (state.timer) clearTimeout(state.timer);
 		state.timer = undefined;
 		this.#states.delete(state);
-		if (!state.controller.signal.aborted) state.controller.abort(new Error(reason));
+		if (!state.controller.signal.aborted) state.controller.abort(new ChopinTurnError(reason));
 	}
 }

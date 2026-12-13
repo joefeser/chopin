@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { CredentialKeyUnavailable } from "../auth/sealing";
+import { createHash } from "node:crypto";
 import { brotliCompressSync, brotliDecompressSync, gunzipSync, gzipSync } from "node:zlib";
 
 import { AI_KEY_VARIABLES, AI_LAUNCH_HEADER } from "@chopin/protocol/ai-credentials";
@@ -11,13 +13,15 @@ import { Router } from "../http/router";
 import { testLease } from "../storage/contract-support";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { WriterLease } from "../storage/writer-lease";
-import { copilotModels as readCopilotModels, copilotTokenExchange } from "./copilot";
+import { copilotModels as readCopilotModels, copilotTokenCheck } from "./copilot";
 import { AI_ACCOUNT_UNCHECKED, aiAccountRefusal } from "./account-check";
 import { accountModels } from "./account-models";
 import { CATALOG_OWNER } from "./launches";
 import { AiCredentialError, AiCredentials, launchSteps } from "./credentials";
 import { aiProxy, aiTransport } from "./proxy";
 import { githubSignIn, registerAiRoutes } from "./routes";
+import { storedMachineMay } from "../testing/machine-may";
+import { runnerKey } from "../experiments/runner-key";
 
 import type {
 	AiCredentialList,
@@ -116,10 +120,7 @@ async function setup() {
 	let mona = (await sessions.issue("U_mona", grant("ghu_mona_signed_in"))).cookie.split(";")[0]!;
 	let hubot = (await sessions.issue("U_hubot", grant("ghu_hubot"))).cookie.split(";")[0]!;
 	let machines = new Machines(storage, clock, {
-		origin: ORIGIN,
-		clientId: "client-id",
 		key: new Uint8Array(32).fill(9),
-		refresh: async () => grant("ghu_machine_renewed"),
 		lease: () => lease,
 	});
 	let auth: HostedAuth = {
@@ -129,10 +130,18 @@ async function setup() {
 		admission: new Admission(config, github, () => now.getTime()),
 		sessions,
 		machines,
-		pairings: {},
 		clock,
 	};
-	let upstreams = { openai: provider(), anthropic: provider(), copilot: provider() };
+	/** How Copilot's own model API answers what the proxy sends it, while a test says. */
+	let copilotAnswer: ((request: Request) => Response) | undefined;
+	let upstreams = {
+		openai: provider(),
+		anthropic: provider(),
+		copilot: provider(request =>
+			copilotAnswer?.(request)
+				?? Response.json({ ok: true }, { headers: { "set-cookie": "upstream=1" } })
+		),
+	};
 	let refusedKeys = new Set<string>();
 	let checkKey = (request: Request) => {
 		let key = request.headers.get("x-api-key")
@@ -145,64 +154,37 @@ async function setup() {
 	let catalog = provider(() =>
 		Response.json({ openai: { models: {} } }, { headers: { etag: '"v1"' } })
 	);
+	/**
+	 * What Copilot's model API answers a GitHub token with, by token: 200 (the default) takes it, 403
+	 * says its account can't use Copilot, 401 refuses to authenticate it, and any other status says
+	 * nothing about it.
+	 */
 	let entitled = new Map<string, number>();
-	/** The headers GitHub answers a token's refusal with, as a rate limit's are. */
+	/** The headers Copilot answers a token's refusal with, as a rate limit's are. */
 	let refusalHeaders = new Map<string, Record<string, string>>();
-	/**
-	 * Tokens GitHub won't exchange at all, whatever the account has, as it refuses a token from an app
-	 * that isn't one of Copilot's clients: a 403 page that says nothing about the account.
-	 */
-	let notExchanged = new Set<string>();
-	/**
-	 * GitHub tokens Copilot's model API takes as they are, as it takes a seat-holder's whichever app
-	 * they came from; it refuses any other as Copilot does a token it can't authenticate.
-	 */
-	let takenRaw = new Set<string>();
 	/** What Copilot's model list holds for every account that may read it. */
 	let copilotList: { data: unknown[] } = { data: [{ id: "gpt-e2e" }] };
-	let copilotModels = provider(request => {
-		let token = request.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
-		// A Copilot token GitHub gave (see `githubApi`), or a GitHub token Copilot takes itself.
-		let exchanged = /^tid=copilot;for=(.+)$/.exec(token)?.[1];
-		return takenRaw.has(token) || exchanged && (entitled.get(exchanged) ?? 200) === 200
-			? Response.json(copilotList)
-			: new Response("unauthorized: token authentication failed", { status: 401 });
-	});
-	let copilotLifetime = { seconds: 1_800 };
-	/** Replies GitHub decides when it is asked but delivers only once released, by token. */
+	/** Replies Copilot decides when it is asked but delivers only once released, by token. */
 	let heldReplies = new Map<
 		string,
 		{ asked: PromiseWithResolvers<void>; release: Promise<void> }
 	>();
-	let githubApi = provider(async request => {
-		let token = request.headers.get("authorization")?.replace(/^token /, "") ?? "";
-		let status = notExchanged.has(token) ? 403 : entitled.get(token) ?? 200;
-		let reply = notExchanged.has(token)
-			? new Response("403 Forbidden. For more on scraping GitHub, see the Terms of Service.\n", {
+	let copilotModels = provider(async request => {
+		let token = request.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
+		let status = entitled.get(token) ?? 200;
+		let reply = status === 200
+			? Response.json(copilotList)
+			: status === 401
+			? new Response("unauthorized: token authentication failed", { status })
+			: status === 403
+			? new Response("unauthorized: not authorized to use this Copilot feature\n", {
 				status,
-				headers: { "content-type": "text/plain; charset=utf-8" },
+				headers: refusalHeaders.get(token) ?? {},
 			})
-			: status === 200
-			? Response.json({
-				token: `tid=copilot;for=${token}`,
-				expires_at: Math.floor(now.getTime() / 1000) + copilotLifetime.seconds,
-			})
-			// A 403 is GitHub saying the account has no Copilot subscription; any other status says
-			// nothing about it.
-			: Response.json(
-				status === 403
-					? {
-						message: "You do not have access to GitHub Copilot.",
-						error_details: {
-							notification_id: "no_copilot_access",
-							message: "No access to GitHub Copilot found.",
-							title: "Account unavailable",
-							url: "https://github.com/features/copilot",
-						},
-					}
-					: { message: "Resource not accessible" },
-				{ status, headers: refusalHeaders.get(token) ?? {} },
-			);
+			: Response.json({ message: "Copilot is unavailable" }, {
+				status,
+				headers: refusalHeaders.get(token) ?? {},
+			});
 		let held = heldReplies.get(token);
 		if (held) {
 			heldReplies.delete(token);
@@ -213,12 +195,12 @@ async function setup() {
 	});
 	let credentials = new RunnerCredentials({
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		key: config.encryptionKey,
 		origin: ORIGIN,
 		clock,
 		githubToken: githubSignIn(auth),
-		copilotToken: copilotTokenExchange({
-			api: githubApi.url,
+		copilotToken: copilotTokenCheck({
 			copilotApi: copilotModels.url,
 			clock: () => now.getTime(),
 		}),
@@ -255,6 +237,21 @@ async function setup() {
 		createdBy: "U_mona",
 		now,
 	});
+	/** Each document's runner now, which the next one leased for it replaces. */
+	let runners = new Map<string, string>();
+	/**
+	 * A pool machine leased as `document`'s runner for mona, as the line leases one for her request;
+	 * the runner it had before is spent first, as the line spends it before leasing another.
+	 */
+	let leased = async (label: string, document = channel.id) => {
+		let before = runners.get(document);
+		if (before) await storage.machines.spend(lease, before, now);
+		let paired = await machines.pairPool(label);
+		let runner = { key: runnerKey(document, "U_mona"), document, userId: "U_mona" };
+		expect(await storage.machines.lease(lease, paired.machine.id, runner, now)).toBe(true);
+		runners.set(document, paired.machine.id);
+		return paired;
+	};
 	let api = (path: string, cookie: string, init: RequestInit = {}) =>
 		router.handle(
 			new Request(`${ORIGIN}${path}`, {
@@ -283,17 +280,23 @@ async function setup() {
 		sessions,
 		entitled,
 		refusalHeaders,
-		notExchanged,
-		takenRaw,
 		copilotModels,
+		/** How many times Copilot was asked about `token`, or about any token. */
+		checks(token?: string) {
+			return copilotModels.seen.filter(seen =>
+				token === undefined || seen.headers.authorization === `Bearer ${token}`
+			).length;
+		},
 		listCopilot(list: { data: unknown[] }) {
 			copilotList = list;
 		},
-		copilotLifetime,
-		githubApi,
+		answerCopilot(answer: (request: Request) => Response) {
+			copilotAnswer = answer;
+		},
 		router,
 		credentials,
 		machines,
+		leased,
 		upstreams,
 		refusedKeys,
 		keyChecks,
@@ -312,8 +315,8 @@ async function setup() {
 			entering = change;
 		},
 		/**
-		 * Holds GitHub's next reply to `token`: decided as it is asked, delivered once released.
-		 * Resolves `asked` once GitHub has decided it.
+		 * Holds Copilot's next reply about `token`: decided as it is asked, delivered once released.
+		 * Resolves `asked` once Copilot has decided it.
 		 */
 		holdReply(token: string) {
 			let asked = Promise.withResolvers<void>();
@@ -573,7 +576,7 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 			credentials: Array<{ copilotAccess?: string }>;
 		}).credentials[0]!.copilotAccess;
 
-	it("uses a signed-in person's Copilot with nothing saved, and withholds only Copilot when GitHub refuses it", async () => {
+	it("uses a signed-in person's Copilot with nothing saved, and withholds only Copilot when Copilot refuses the account", async () => {
 		let world = await setup();
 		expect(await (await world.api("/api/ai/credentials", world.mona)).json()).toEqual({
 			credentials: [{
@@ -590,7 +593,7 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 		});
 		expect(models.status).toBe(200);
 		expect(world.upstreams.copilot.seen.map(seen => seen.headers.authorization)).toEqual([
-			"Bearer tid=copilot;for=ghu_mona_signed_in",
+			"Bearer ghu_mona_signed_in",
 		]);
 		expect(await world.storage.aiCredentials.list("U_mona")).toEqual([]);
 
@@ -612,14 +615,17 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 		expect(hubot.withheld).toEqual([{ provider: "github-copilot", reason: "no-copilot-access" }]);
 	});
 
-	it("says a sign-in GitHub says has no Copilot subscription has no access, and checks again when asked", async () => {
+	it("says a sign-in Copilot says can't use Copilot has no access, and checks again when asked", async () => {
 		let world = await setup();
 		world.entitled.set("ghu_mona_signed_in", 403);
 		let connected = await world.connect(world.mona, "github-copilot", { kind: "github-sign-in" });
 		expect(connected.status).toBe(200);
 		expect(await connected.json()).toMatchObject({ copilotAccess: "none" });
-		expect(world.githubApi.seen[0]).toMatchObject({ path: "/copilot_internal/v2/token" });
-		expect(world.githubApi.seen[0]!.headers.authorization).toBe("token ghu_mona_signed_in");
+		expect(world.copilotModels.seen[0]).toMatchObject({ method: "GET", path: "/models" });
+		expect(world.copilotModels.seen[0]!.headers).toMatchObject({
+			authorization: "Bearer ghu_mona_signed_in",
+			"copilot-integration-id": "copilot-developer-cli",
+		});
 
 		world.entitled.set("ghu_mona_signed_in", 200);
 		expect(await access(world)).toBe("none");
@@ -629,8 +635,15 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 		expect(await checked.json()).toMatchObject({ copilotAccess: "access" });
 		expect(await access(world)).toBe("access");
 
+		// Copilot failing once the answer lapsed leaves the access it confirmed standing.
 		world.entitled.set("ghu_mona_signed_in", 502);
-		world.advance(5 * 60_000);
+		world.advance(30 * 60_000);
+		expect(await access(world)).toBe("access");
+		// Once that failure's hold passed, a sign-in Copilot refuses to authenticate has nothing to stand
+		// on: its check couldn't be done.
+		world.entitled.set("ghu_mona_signed_in", 401);
+		world.advance(60_000);
+		await world.api("/api/ai/credentials/github-copilot/check", world.mona, { method: "POST" });
 		expect(await access(world)).toBe("unknown");
 		let hubot = await world.api("/api/ai/credentials/github-copilot/check", world.hubot, {
 			method: "POST",
@@ -638,14 +651,13 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 		expect(await hubot.json()).toMatchObject({ copilotAccess: "access" });
 	});
 
-	it("never says a sign-in neither GitHub nor Copilot takes has no access: its check couldn't be done, nothing of it is kept, and a seat shows at once", async () => {
+	it("never says a sign-in Copilot won't authenticate, or can't answer for, has no access: its check couldn't be done, and a seat shows once checked again", async () => {
 		let world = await setup();
 		let checked = async () =>
 			((await (await world.api("/api/ai/credentials/github-copilot/check", world.mona, {
 				method: "POST",
 			})).json()) as AiCredentialSummary).copilotAccess;
-		// Mona has a seat, but GitHub won't exchange her sign-in's token for a Copilot token.
-		world.notExchanged.add("ghu_mona_signed_in");
+		world.entitled.set("ghu_mona_signed_in", 401);
 		expect(await checked()).toBe("unknown");
 		expect(await access(world)).toBe("unknown");
 		expect(await launch(world)).toMatchObject({
@@ -656,14 +668,19 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 			message: AI_ACCOUNT_UNCHECKED,
 			code: "no-ai-account",
 		});
-		world.notExchanged.delete("ghu_mona_signed_in");
-		for (let status of [401, 404]) {
+		// The page's check asks again at once after a failure Copilot named no time for; anything
+		// else waits the failure's hold out.
+		for (let status of [404, 500]) {
 			world.entitled.set("ghu_mona_signed_in", status);
 			expect(await checked()).toBe("unknown");
 			expect(await access(world)).toBe("unknown");
 		}
-
+		let asked = world.checks("ghu_mona_signed_in");
 		world.entitled.delete("ghu_mona_signed_in");
+		expect(await access(world)).toBe("unknown");
+		expect(world.checks("ghu_mona_signed_in")).toBe(asked);
+		expect(await checked()).toBe("access");
+		expect(await access(world)).toBe("access");
 		expect(await access(world)).toBe("access");
 		expect((await launch(world)).grants.map(grant => grant.provider)).toEqual(["github-copilot"]);
 	});
@@ -671,9 +688,6 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 	it("takes a token in place of a sign-in that has a seat, then gives launches the token's Copilot until the sign-in is chosen again", async () => {
 		let world = await setup();
 		let token = "github_pat_mona_other_account_beef";
-		// A fine-grained personal access token: GitHub won't exchange it, Copilot's model API takes it.
-		world.notExchanged.add(token);
-		world.takenRaw.add(token);
 		expect(await access(world)).toBe("access");
 		let sent = async () => {
 			let copilot = (await launch(world)).grants[0]!;
@@ -684,7 +698,7 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 			return world.upstreams.copilot.seen.at(-1)!.headers.authorization;
 		};
 		let before = (await launch(world)).grants[0]!;
-		expect(await sent()).toBe("Bearer tid=copilot;for=ghu_mona_signed_in");
+		expect(await sent()).toBe("Bearer ghu_mona_signed_in");
 
 		let connected = await world.connect(world.mona, "github-copilot", {
 			kind: "api-key",
@@ -710,10 +724,10 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 		});
 		expect(removed.status).toBe(204);
 		expect(await access(world)).toBe("access");
-		expect(await sent()).toBe("Bearer tid=copilot;for=ghu_mona_signed_in");
+		expect(await sent()).toBe("Bearer ghu_mona_signed_in");
 	});
 
-	it("saves a Copilot token only once GitHub or Copilot takes it, or GitHub says its account has no seat", async () => {
+	it("saves a Copilot token only once Copilot takes it, or says its account can't use Copilot", async () => {
 		let world = await setup();
 		let connect = (secret: string) =>
 			world.connect(world.mona, "github-copilot", { kind: "api-key", secret });
@@ -730,58 +744,48 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 			).toBe(200);
 			return world.upstreams.copilot.seen.at(-1)!.headers.authorization;
 		};
-		let refusedBoth = "github_pat_mona_typo_dead";
-		world.notExchanged.add(refusedBoth);
-		let unasked = "gho_mona_while_github_fails_f00d";
+		let refused = "ghp_mona_classic_dead";
+		world.entitled.set(refused, 401);
+		let unasked = "github_pat_mona_while_copilot_fails_f00d";
 		world.entitled.set(unasked, 503);
 		let refusals = async () => {
-			let refused = await connect(refusedBoth);
-			expect(refused.status).toBe(422);
-			expect(await refused.json()).toEqual({
-				error: "GitHub refused this token for Copilot. Check it and try again.",
+			let answer = await connect(refused);
+			expect(answer.status).toBe(422);
+			expect(await answer.json()).toEqual({
+				error: "GitHub Copilot refused this token. Check it and try again.",
 			});
 			let failed = await connect(unasked);
 			expect(failed.status).toBe(502);
 			expect(await failed.json()).toEqual({
-				error: "Chopin couldn't check this token with GitHub now. Try again in a moment.",
+				error: "Chopin couldn't check this token with GitHub Copilot now. Try again in a moment.",
 			});
 		};
 
-		// Neither a token nobody takes nor one GitHub couldn't be asked about replaces the sign-in.
+		// Neither a token Copilot refuses nor one it couldn't be asked about replaces the sign-in.
 		await refusals();
 		expect(await world.storage.aiCredentials.list("U_mona")).toEqual([]);
 		expect(await listed()).toMatchObject({ kind: "github-sign-in" });
-		expect(await sent()).toBe("Bearer tid=copilot;for=ghu_mona_signed_in");
+		expect(await sent()).toBe("Bearer ghu_mona_signed_in");
 
-		// A token GitHub exchanges is saved, and neither refusal replaces it either.
-		let exchanged = await connect("gho_mona_copilot_cli_c0de");
-		expect(exchanged.status).toBe(200);
-		expect(await exchanged.json()).toMatchObject({ suffix: "c0de", copilotAccess: "access" });
+		// A token Copilot takes is saved, and neither refusal replaces it either.
+		let taken = "github_pat_mona_copilot_requests_beef";
+		let saved = await connect(taken);
+		expect(saved.status).toBe(200);
+		expect(await saved.json()).toMatchObject({ suffix: "beef", copilotAccess: "access" });
 		await refusals();
-		expect(await listed()).toMatchObject({ kind: "api-key", suffix: "c0de" });
-		expect(await sent()).toBe("Bearer tid=copilot;for=gho_mona_copilot_cli_c0de");
+		expect(await listed()).toMatchObject({ kind: "api-key", suffix: "beef" });
+		expect(await sent()).toBe(`Bearer ${taken}`);
 
-		// So is one Copilot's model API takes itself, and one whose account GitHub says has no seat.
-		let raw = "github_pat_mona_copilot_requests_beef";
-		world.notExchanged.add(raw);
-		world.takenRaw.add(raw);
-		expect(await (await connect(raw)).json()).toMatchObject({
-			suffix: "beef",
-			copilotAccess: "access",
-		});
-		expect(await sent()).toBe(`Bearer ${raw}`);
-		world.entitled.set("gho_mona_no_seat_0000", 403);
-		expect(await (await connect("gho_mona_no_seat_0000")).json()).toMatchObject({
+		// So is one whose account Copilot says can't use Copilot.
+		world.entitled.set("github_pat_mona_no_seat_0000", 403);
+		expect(await (await connect("github_pat_mona_no_seat_0000")).json()).toMatchObject({
 			suffix: "0000",
 			copilotAccess: "none",
 		});
 	});
 
-	it("reaches Copilot through a sign-in GitHub won't exchange, sending its GitHub token to Copilot's model API alone, as Copilot's CLI does", async () => {
+	it("reaches Copilot with a sign-in's GitHub token itself, sent to Copilot's model API alone, as Copilot's CLI does", async () => {
 		let world = await setup();
-		// GitHub refuses a GitHub App's user token a Copilot token, a seat-holder's too.
-		world.notExchanged.add("ghu_mona_signed_in");
-		world.takenRaw.add("ghu_mona_signed_in");
 		expect(await access(world)).toBe("access");
 		expect(world.copilotModels.seen).toHaveLength(1);
 		expect(world.copilotModels.seen[0]).toMatchObject({ method: "GET", path: "/models" });
@@ -807,10 +811,9 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 			"copilot-integration-id": "copilot-developer-cli",
 		});
 
-		// A seat GitHub says is gone withholds Copilot again, whatever Copilot took before.
-		world.notExchanged.delete("ghu_mona_signed_in");
+		// A seat Copilot says is gone, once its answer lapsed, withholds Copilot again.
 		world.entitled.set("ghu_mona_signed_in", 403);
-		world.advance(5 * 60_000);
+		world.advance(30 * 60_000);
 		expect(await launch(world)).toMatchObject({
 			grants: [],
 			withheld: [{ provider: "github-copilot", reason: "no-copilot-access" }],
@@ -884,7 +887,7 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 		expect(await listed(second)).toBe("access");
 	});
 
-	it("says GitHub throttling a Copilot check is unknown and loses no seat, apart from a refusal and a seat", async () => {
+	it("lets the seat Copilot confirmed for an account stand for another of its tokens while Copilot throttles its check, apart from a refusal and a seat", async () => {
 		let world = await setup();
 		let second = (await world.sessions.issue("U_mona", grant("ghu_mona_second"))).cookie.split(
 			";",
@@ -906,8 +909,9 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 		for (let [status, headers] of throttled) {
 			world.entitled.set("ghu_mona_second", status);
 			world.refusalHeaders.set("ghu_mona_second", headers);
-			expect(await checked(second)).toBe("unknown");
+			expect(await checked(second)).toBe("access");
 			expect(await listed(world.mona)).toBe("access");
+			world.advance(60_000);
 		}
 
 		world.refusalHeaders.delete("ghu_mona_second");
@@ -919,10 +923,8 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 		expect(await checked(second)).toBe("access");
 	});
 
-	it("settles neither of two crossing answers about a token while GitHub can't be asked again, and settles that account alone once it answers", async () => {
+	it("settles neither of two crossing answers about a token while Copilot can't be asked again, and settles that account alone once it answers", async () => {
 		let world = await setup();
-		let exchanges = (token: string) =>
-			world.githubApi.seen.filter(seen => seen.headers.authorization === `token ${token}`).length;
 		world.entitled.set("ghu_hubot", 403);
 		let hubot = await world.api("/api/ai/credentials/github-copilot/check", world.hubot, {
 			method: "POST",
@@ -933,13 +935,13 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 		let held = world.holdReply("ghu_mona_signed_in");
 		let pending = world.credentials.available("U_mona");
 		await held.asked;
-		// The AI accounts page opens and GitHub finds no seat for the same token.
+		// The AI accounts page opens and Copilot finds no seat for the same token.
 		world.entitled.set("ghu_mona_signed_in", 403);
 		let checked = await world.api("/api/ai/credentials/github-copilot/check", world.mona, {
 			method: "POST",
 		});
 		expect(await checked.json()).toMatchObject({ copilotAccess: "none" });
-		// The seat then arrives, after the refusal; asked again, GitHub can't answer.
+		// The seat then arrives, after the refusal; asked again, Copilot can't answer.
 		world.entitled.set("ghu_mona_signed_in", 503);
 		held.release();
 		expect(await pending).toEqual({
@@ -955,26 +957,25 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 			((await (await world.api("/api/ai/credentials", world.hubot)).json()) as AiCredentialList)
 				.credentials[0]!.copilotAccess,
 		).toBe("none");
-		expect(exchanges("ghu_hubot")).toBe(1);
+		expect(world.checks("ghu_hubot")).toBe(1);
 
+		// Copilot is asked again once the question it couldn't answer has been held a minute.
 		world.entitled.delete("ghu_mona_signed_in");
+		let failed = world.checks("ghu_mona_signed_in");
+		expect(await access(world)).toBe("unknown");
+		expect(world.checks("ghu_mona_signed_in")).toBe(failed);
+		world.advance(60_000);
 		expect(await access(world)).toBe("access");
-		let asked = exchanges("ghu_mona_signed_in");
+		let asked = world.checks("ghu_mona_signed_in");
 		expect(await access(world)).toBe("access");
-		expect(exchanges("ghu_mona_signed_in")).toBe(asked);
+		expect(world.checks("ghu_mona_signed_in")).toBe(asked);
 	});
 
 	it("never answers a sign-in with what GitHub said of the same token connected instead, and shows it the seat a launch on its machine confirmed", async () => {
 		let world = await setup();
-		let { machine } = await world.machines.pair({
-			userId: "U_mona",
-			label: "studio",
-			repositories: [],
-			autoRun: false,
-			grant: grant("ghu_machine", 3_600),
-		});
+		let { machine } = await world.leased("studio");
 		// Mona connects her sign-in's own token while her account has no seat, then removes it.
-		for (let token of ["ghu_mona_signed_in", "ghu_machine"]) world.entitled.set(token, 403);
+		world.entitled.set("ghu_mona_signed_in", 403);
 		let pasted = await world.connect(world.mona, "github-copilot", {
 			kind: "api-key",
 			secret: "ghu_mona_signed_in",
@@ -985,11 +986,13 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 		});
 		expect(removed.status).toBe(204);
 
-		// Her seat arrives, and a launch on her machine gets Copilot through its own token.
-		for (let token of ["ghu_mona_signed_in", "ghu_machine"]) world.entitled.delete(token);
+		// Her seat arrives, and a launch on her document's pool machine gets Copilot through her
+		// sign-in.
+		world.entitled.delete("ghu_mona_signed_in");
 		let onMachine = await world.credentials.launch({
 			userId: "U_mona",
 			machineId: machine.id,
+			channelId: world.channel.id,
 			expiresAt: new Date(world.now().getTime() + 3_600_000),
 		});
 		expect(onMachine.grants.map(grant => grant.provider)).toEqual(["github-copilot"]);
@@ -1032,7 +1035,7 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 		expect((await models()).status).toBe(200);
 
 		world.entitled.set("ghu_mona_signed_in", 403);
-		world.advance(5 * 60_000);
+		world.advance(30 * 60_000);
 		expect((await launch()).grants).toEqual([]);
 		let refused = await models();
 		expect(refused.status).toBe(403);
@@ -1040,6 +1043,118 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 			"no-copilot-access",
 		);
 		expect(world.upstreams.copilot.seen).toHaveLength(1);
+	});
+
+	it("keeps Copilot's answer across a restart until it lapses, asking nothing meanwhile, and lets the access it confirmed stand while Copilot can't be asked", async () => {
+		let world = await setup();
+		let token = "ghu_mona_signed_in";
+		/** The same deployment started again on the same storage, holding nothing in memory. */
+		let restarted = () =>
+			new RunnerCredentials({
+				storage: world.storage,
+				machineMay: storedMachineMay(world.storage.machines),
+				key: new Uint8Array(32).fill(5),
+				origin: ORIGIN,
+				clock: world.now,
+				githubToken: async () => token,
+				copilotToken: copilotTokenCheck({
+					copilotApi: world.copilotModels.url,
+					clock: () => world.now().getTime(),
+				}),
+				lease: () => world.lease,
+			});
+		let launchOn = async (credentials: AiCredentials) =>
+			await credentials.launch({
+				userId: "U_mona",
+				expiresAt: new Date(world.now().getTime() + 3_600_000),
+			});
+		expect(providers(await launch(world))).toEqual(["github-copilot"]);
+		expect(world.checks(token)).toBe(1);
+
+		world.advance(20 * 60_000);
+		expect(providers(await launchOn(restarted()))).toEqual(["github-copilot"]);
+		expect(world.checks(token)).toBe(1);
+
+		// Once it lapsed, a restart asks Copilot again, and Copilot failing leaves the access standing.
+		world.advance(10 * 60_000);
+		world.entitled.set(token, 503);
+		expect(providers(await launchOn(restarted()))).toEqual(["github-copilot"]);
+		expect(world.checks(token)).toBe(2);
+		// A token Copilot refuses to authenticate has none to stand on.
+		world.entitled.set(token, 401);
+		expect(await launchOn(restarted())).toMatchObject({
+			grants: [],
+			withheld: [{ provider: "github-copilot", reason: "copilot-unavailable" }],
+		});
+		expect(world.checks(token)).toBe(3);
+		// Copilot saying the account can't use Copilot is kept too.
+		world.entitled.set(token, 403);
+		let answered = restarted();
+		await answered.check("U_mona", token);
+		world.entitled.delete(token);
+		expect(await launchOn(restarted())).toMatchObject({
+			grants: [],
+			withheld: [{ provider: "github-copilot", reason: "no-copilot-access" }],
+		});
+		expect(world.checks(token)).toBe(4);
+	});
+
+	it("waits as long as Copilot says before asking again about a token it couldn't answer for", async () => {
+		let world = await setup();
+		let token = "ghu_mona_signed_in";
+		world.entitled.set(token, 429);
+		world.refusalHeaders.set(token, { "retry-after": "120" });
+		expect(await launch(world)).toMatchObject({
+			grants: [],
+			withheld: [{ provider: "github-copilot", reason: "copilot-unavailable" }],
+		});
+		world.entitled.delete(token);
+		world.refusalHeaders.delete(token);
+		world.advance(119_000);
+		expect((await launch(world)).grants).toEqual([]);
+		expect(world.checks(token)).toBe(1);
+		world.advance(1_000);
+		expect(providers(await launch(world))).toEqual(["github-copilot"]);
+		expect(world.checks(token)).toBe(2);
+	});
+
+	it("asks Copilot again once it refuses a request sent with the token, at most once a minute, and drops Copilot once the seat is gone", async () => {
+		let world = await setup();
+		let launch = () =>
+			world.credentials.launch({
+				userId: "U_mona",
+				expiresAt: new Date(world.now().getTime() + 86_400_000),
+			});
+		let before = (await launch()).grants[0]!;
+		let models = () =>
+			world.call(before, "/models", {
+				headers: { authorization: `Bearer ${before.placeholder}` },
+			});
+		expect((await models()).status).toBe(200);
+		expect(world.checks("ghu_mona_signed_in")).toBe(1);
+
+		// The seat goes, and Copilot refuses the requests itself, which the proxy passes back.
+		world.entitled.set("ghu_mona_signed_in", 403);
+		world.answerCopilot(() =>
+			new Response("unauthorized: not authorized to use this Copilot feature\n", { status: 403 })
+		);
+		expect((await models()).status).toBe(403);
+		expect(world.checks("ghu_mona_signed_in")).toBe(1);
+		world.advance(60_000);
+		expect((await models()).status).toBe(403);
+		expect(world.checks("ghu_mona_signed_in")).toBe(1);
+		// The next request asks Copilot again, and is refused for want of a seat, sending nothing.
+		let refused = await models();
+		expect(refused.status).toBe(403);
+		expect(((await refused.json()) as { error: { code: string } }).error.code).toBe(
+			"no-copilot-access",
+		);
+		expect(world.checks("ghu_mona_signed_in")).toBe(2);
+		expect(world.upstreams.copilot.seen).toHaveLength(3);
+		expect((await launch()).withheld).toEqual([
+			{ provider: "github-copilot", reason: "no-copilot-access" },
+		]);
+		expect(world.checks("ghu_mona_signed_in")).toBe(2);
 	});
 });
 
@@ -1314,20 +1429,14 @@ describe("the AI credential proxy", () => {
 	it("ends a launch on a revoked machine or an archived document", async () => {
 		let world = await setup();
 		await world.connect(world.mona, "openai", { kind: "api-key", secret: OPENAI_KEY });
-		let { machine } = await world.machines.pair({
-			userId: "U_mona",
-			label: "studio",
-			repositories: [],
-			autoRun: false,
-			grant: grant("ghu_machine"),
-		});
+		let { machine } = await world.leased("studio");
 		let launch = (input: { machineId?: string; channelId?: string }) =>
 			world.credentials.launch({
 				userId: "U_mona",
 				...input,
 				expiresAt: new Date(world.now().getTime() + 3_600_000),
 			}).then(launched => launched.grants.find(isOpenai)!);
-		let onMachine = await launch({ machineId: machine.id });
+		let onMachine = await launch({ machineId: machine.id, channelId: world.channel.id });
 		let onDocument = await launch({ channelId: world.channel.id });
 		let status = async (grant: AiProviderGrant) =>
 			(await world.call(grant, "/models", {
@@ -1336,7 +1445,7 @@ describe("the AI credential proxy", () => {
 		expect(await status(onMachine)).toBe(200);
 		expect(await status(onDocument)).toBe(200);
 
-		await world.storage.machines.revoke(world.lease, machine.id, "U_mona", world.now());
+		await world.storage.machines.revokePool(world.lease, machine.id, world.now());
 		await world.storage.channels.archive({
 			id: world.channel.id,
 			now: world.now(),
@@ -1352,16 +1461,8 @@ describe("the AI credential proxy", () => {
 	it("ends a launch for the machine that holds its credential, in a process started since, and for no other machine", async () => {
 		let world = await setup();
 		await world.connect(world.mona, "openai", { kind: "api-key", secret: OPENAI_KEY });
-		let pair = (label: string) =>
-			world.machines.pair({
-				userId: "U_mona",
-				label,
-				repositories: [],
-				autoRun: false,
-				grant: grant(`ghu_${label}`),
-			}).then(paired => paired.machine);
-		let machine = await pair("studio");
-		let other = await pair("laptop");
+		let machine = (await world.leased("studio")).machine;
+		let other = (await world.machines.pairPool("laptop")).machine;
 		let launched = await world.credentials.launch({
 			userId: "U_mona",
 			machineId: machine.id,
@@ -1376,6 +1477,7 @@ describe("the AI credential proxy", () => {
 		expect(await status()).toBe(200);
 		let successor = new AiCredentials({
 			storage: world.storage,
+			machineMay: storedMachineMay(world.storage.machines),
 			key: new Uint8Array(32).fill(9),
 			origin: ORIGIN,
 			clock: world.now,
@@ -1391,24 +1493,18 @@ describe("the AI credential proxy", () => {
 		expect(await successor.endHeld(launched.launchToken, machine.id)).toBe(false);
 	});
 
-	it("sends GitHub Copilot the Copilot token GitHub gives the person's GitHub token, renewed by Chopin", async () => {
+	it("sends GitHub Copilot the person's GitHub token itself, renewed by Chopin, as Copilot's CLI sends it", async () => {
 		let world = await setup();
 		await world.connect(world.mona, "github-copilot", { kind: "github-sign-in" });
 		await world.connect(world.hubot, "github-copilot", {
 			kind: "api-key",
 			secret: "github_pat_hubot_0123456789",
 		});
-		let { machine } = await world.machines.pair({
-			userId: "U_mona",
-			label: "studio",
-			repositories: [],
-			autoRun: false,
-			grant: grant("ghu_machine", 3_600),
-		});
+		let { machine } = await world.leased("studio");
 		let launch = (userId: string, machineId?: string) =>
 			world.credentials.launch({
 				userId,
-				...(machineId ? { machineId } : {}),
+				...(machineId ? { machineId, channelId: world.channel.id } : {}),
 				expiresAt: new Date(world.now().getTime() + 86_400_000),
 			}).then(launched => launched.grants[0]!);
 		let browser = await launch("U_mona");
@@ -1426,14 +1522,17 @@ describe("the AI credential proxy", () => {
 
 		let seen = world.upstreams.copilot.seen;
 		expect(seen.map(request => request.path)).toEqual(Array(5).fill("/models"));
+		// On her own machine too, her own sign-in: no machine holds a GitHub token of its own.
 		expect(seen.map(request => request.headers.authorization)).toEqual([
-			"Bearer tid=copilot;for=ghu_mona_signed_in",
-			"Bearer tid=copilot;for=ghu_machine",
-			"Bearer tid=copilot;for=github_pat_hubot_0123456789",
-			"Bearer tid=copilot;for=ghu_renewed_1",
-			"Bearer tid=copilot;for=ghu_machine_renewed",
+			"Bearer ghu_mona_signed_in",
+			"Bearer ghu_mona_signed_in",
+			"Bearer github_pat_hubot_0123456789",
+			"Bearer ghu_renewed_1",
+			"Bearer ghu_renewed_1",
 		]);
-		expect(seen.every(request => request.headers["copilot-integration-id"] === "x")).toBe(true);
+		expect(
+			seen.every(request => request.headers["copilot-integration-id"] === "copilot-developer-cli"),
+		).toBe(true);
 	});
 
 	it("refuses GitHub Copilot through a sign-in Chopin no longer holds", async () => {
@@ -1785,6 +1884,7 @@ describe("keys Chopin knows won't work", () => {
 		let deployment = (fill: number) =>
 			new RunnerCredentials({
 				storage: world.storage,
+				machineMay: storedMachineMay(world.storage.machines),
 				key: new Uint8Array(32).fill(fill),
 				origin: ORIGIN,
 				clock: world.now,
@@ -1823,11 +1923,9 @@ describe("what a launch is given", () => {
 		).toBe(200);
 	});
 
-	it("hands a catalog launch the answer GitHub gave about the same account and token, while a session's launch asks afresh", async () => {
+	it("hands every launch the answer Copilot gave about the same account and token, and asks again only once it lapsed", async () => {
 		let world = await setup();
-		let asked = () =>
-			world.githubApi.seen.filter(seen => seen.headers.authorization === "token ghu_mona_signed_in")
-				.length;
+		let asked = () => world.checks("ghu_mona_signed_in");
 		let expiresAt = new Date(world.now().getTime() + 3_600_000);
 		expect(
 			providers(
@@ -1837,7 +1935,7 @@ describe("what a launch is given", () => {
 			.toEqual(["github-copilot"]);
 		expect(asked()).toBe(1);
 
-		// Listing models asks GitHub nothing more than the session's launch did, and its steps say so.
+		// Listing models asks Copilot nothing more than the session's launch did, and its steps say so.
 		let catalog = { userId: "U_mona", expiresAt, owner: `${CATALOG_OWNER}link-one` };
 		let steps = launchSteps();
 		expect(providers(await world.credentials.launch(catalog, steps))).toEqual(["github-copilot"]);
@@ -1849,7 +1947,7 @@ describe("what a launch is given", () => {
 			),
 		)
 			.toEqual(["github-copilot"]);
-		expect(asked()).toBe(2);
+		expect(asked()).toBe(1);
 
 		// An answer of the other kind about the account ends what was held: the next one asks again.
 		world.entitled.set("ghu_mona_signed_in", 403);
@@ -1857,28 +1955,25 @@ describe("what a launch is given", () => {
 			method: "POST",
 		});
 		expect(await checked.json()).toMatchObject({ copilotAccess: "none" });
-		expect(asked()).toBe(3);
+		expect(asked()).toBe(2);
 		world.entitled.delete("ghu_mona_signed_in");
 		expect(await world.credentials.launch(catalog)).toMatchObject({
 			grants: [],
 			withheld: [{ provider: "github-copilot", reason: "no-copilot-access" }],
 		});
-		expect(asked()).toBe(3);
-		// Held no longer than any answer: five minutes on, a catalog launch asks GitHub again.
-		world.advance(5 * 60_000);
+		expect(asked()).toBe(2);
+		// Held until it lapses: half an hour on, a launch asks Copilot again.
+		world.advance(30 * 60_000);
 		steps = launchSteps();
 		expect(providers(await world.credentials.launch(catalog, steps))).toEqual(["github-copilot"]);
-		expect(asked()).toBe(4);
+		expect(asked()).toBe(3);
 		expect(steps).toMatchObject({ copilotAsked: true, attempts: 1 });
 	});
 
-	it("tells what a person's models are listed from: the providers a launch would be given and Copilot's own list, with no question GitHub isn't asked anyway", async () => {
+	it("tells what a person's models are listed from: the providers a launch would be given and the list Copilot answered its one question with", async () => {
 		let world = await setup();
 		let asked = () => world.copilotModels.seen.length;
 		await world.credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
-		// Mona's sign-in is a token GitHub won't exchange and Copilot takes itself: its check's list.
-		world.notExchanged.add("ghu_mona_signed_in");
-		world.takenRaw.add("ghu_mona_signed_in");
 		let list = { list: { data: [{ id: "gpt-e2e" }] }, baseUrl: world.copilotModels.url };
 		expect(await world.credentials.modelSources("U_mona")).toEqual({
 			providers: ["github-copilot", "openai"],
@@ -1889,25 +1984,23 @@ describe("what a launch is given", () => {
 		expect(await world.credentials.modelSources("U_mona")).toMatchObject({ copilot: list });
 		expect(asked()).toBe(1);
 
-		// Hubot's is exchanged: the list is read from Copilot with the Copilot token.
 		expect(await world.credentials.modelSources("U_hubot")).toEqual({
 			providers: ["github-copilot"],
 			withheld: [],
 			copilot: list,
 		});
-		expect(world.copilotModels.seen.at(-1)?.headers.authorization).toBe(
-			"Bearer tid=copilot;for=ghu_hubot",
-		);
+		expect(world.copilotModels.seen.at(-1)?.headers.authorization).toBe("Bearer ghu_hubot");
+		expect(asked()).toBe(2);
 		// Without a seat there is nothing of Copilot's to list.
 		world.entitled.set("ghu_hubot", 403);
-		world.advance(5 * 60_000);
+		world.advance(30 * 60_000);
 		expect(await world.credentials.modelSources("U_hubot")).toEqual({
 			providers: [],
 			withheld: [{ provider: "github-copilot", reason: "no-copilot-access" }],
 		});
 	});
 
-	it("lists one person's models for ten composers opened at once with one question to GitHub and one read of Copilot's list", async () => {
+	it("lists one person's models for ten composers opened at once with one question to Copilot, which answers with its list", async () => {
 		let world = await setup();
 		world.listCopilot({
 			data: [{
@@ -1933,8 +2026,7 @@ describe("what a launch is given", () => {
 		expect(read.map(list => list?.models.map(model => model.id))).toEqual(
 			Array.from({ length: 10 }, () => ["github-copilot/chopin-burst"]),
 		);
-		expect(world.githubApi.seen.filter(seen => seen.headers.authorization === "token ghu_hubot"))
-			.toHaveLength(1);
+		expect(world.checks("ghu_hubot")).toBe(1);
 		expect(world.copilotModels.seen).toHaveLength(1);
 		expect(catalogs).toBe(1);
 		// Ten more opened later read what is held, asking nothing.
@@ -1942,11 +2034,9 @@ describe("what a launch is given", () => {
 		expect(world.copilotModels.seen).toHaveLength(1);
 	});
 
-	it("prepares the catalog launches of ten documents attached at once on one question to GitHub, none waiting on another", async () => {
+	it("prepares the catalog launches of ten documents attached at once on one question to Copilot, none waiting on another", async () => {
 		let world = await setup();
-		let asked = () =>
-			world.githubApi.seen.filter(seen => seen.headers.authorization === "token ghu_mona_signed_in")
-				.length;
+		let asked = () => world.checks("ghu_mona_signed_in");
 		let documents = [world.channel.id];
 		for (let index = 1; index < 10; index++) {
 			let created = await world.storage.channels.create({
@@ -1960,7 +2050,7 @@ describe("what a launch is given", () => {
 			});
 			documents.push(created.id);
 		}
-		// GitHub decides as it is asked, and answers only once released.
+		// Copilot decides as it is asked, and answers only once released.
 		let held = world.holdReply("ghu_mona_signed_in");
 		let launching = documents.map(channelId =>
 			world.credentials.launch({
@@ -1980,51 +2070,50 @@ describe("what a launch is given", () => {
 		expect(asked()).toBe(1);
 	});
 
-	it("holds what GitHub says of a machine's token, asked as its Planner starts, for the catalog launch it asks for once attached", async () => {
+	it("holds what Copilot says of its person's sign-in, asked as their Planner starts on its machine, for the catalog launch it asks for once attached", async () => {
 		let world = await setup();
-		let { machine } = await world.machines.pair({
-			userId: "U_mona",
-			label: "studio",
-			repositories: [],
-			autoRun: false,
-			grant: grant("ghu_machine", 3_600),
-		});
-		let asked = (token: string) =>
-			world.githubApi.seen.filter(seen => seen.headers.authorization === `token ${token}`).length;
+		let { machine } = await world.leased("studio");
+		let asked = (token: string) => world.checks(token);
 		expect(await world.credentials.available("U_mona", machine.id)).toEqual({
 			providers: ["github-copilot"],
 			withheld: [],
 		});
-		expect([asked("ghu_machine"), asked("ghu_mona_signed_in")]).toEqual([1, 0]);
+		expect(asked("ghu_mona_signed_in")).toBe(1);
 		let steps = launchSteps();
 		let launched = await world.credentials.launch({
 			userId: "U_mona",
 			machineId: machine.id,
+			channelId: world.channel.id,
 			expiresAt: new Date(world.now().getTime() + 3_600_000),
 			owner: `${CATALOG_OWNER}link-studio`,
 		}, steps);
 		expect(providers(launched)).toEqual(["github-copilot"]);
-		expect(asked("ghu_machine")).toBe(1);
+		expect(asked("ghu_mona_signed_in")).toBe(1);
 		expect(steps.copilotAsked).toBe(false);
 	});
 
-	it("asks GitHub afresh at each launch, and gives no Copilot placeholder when it can't say", async () => {
+	it("asks Copilot again at a launch only once its answer lapsed, and gives no Copilot placeholder when it can't say", async () => {
 		let world = await setup();
 		await world.connect(world.mona, "github-copilot", { kind: "github-sign-in" });
 		let listed = await (await world.api("/api/ai/credentials", world.mona)).json();
 		expect(listed).toMatchObject({ credentials: [{ copilotAccess: "access" }] });
 
 		world.entitled.set("ghu_mona_signed_in", 403);
+		expect(providers(await launch(world))).toEqual(["github-copilot"]);
+		expect(world.checks("ghu_mona_signed_in")).toBe(1);
+		world.advance(30 * 60_000);
 		expect(await launch(world)).toMatchObject({
 			grants: [],
 			withheld: [{ provider: "github-copilot", reason: "no-copilot-access" }],
 		});
 		world.entitled.set("ghu_mona_signed_in", 502);
+		world.advance(30 * 60_000);
 		expect(await launch(world)).toMatchObject({
 			grants: [],
 			withheld: [{ provider: "github-copilot", reason: "copilot-unavailable" }],
 		});
-		expect(await world.storage.aiPlaceholders.deleteExpired(new Date(8.64e15))).toBe(0);
+		expect(world.checks("ghu_mona_signed_in")).toBe(3);
+		expect(await world.storage.aiPlaceholders.deleteExpired(new Date(8.64e15))).toBe(1);
 	});
 
 	it("gives nothing for a key removed while the launch was being prepared", async () => {
@@ -2084,8 +2173,177 @@ describe("what a launch is given", () => {
 	});
 });
 
+describe("the connections a catalog launch lists", () => {
+	const COPILOT_TOKEN = "ghp_mona_copilot_token_0123456789";
+
+	/** A launch for mona owned as `owner` names: a link's catalog launch, or a session's. */
+	let launchFor = async (world: Awaited<ReturnType<typeof setup>>, owner: string) =>
+		byProvider(
+			(await world.credentials.launch({
+				userId: "U_mona",
+				expiresAt: new Date(world.now().getTime() + 3_600_000),
+				owner,
+			})).grants,
+		);
+	/** Lists `grant`'s models through the proxy, answering with the status and the refusal's code. */
+	let list = async (world: Awaited<ReturnType<typeof setup>>, grant: AiProviderGrant) => {
+		let answered = await world.call(grant, "/models", {
+			headers: { authorization: `Bearer ${grant.placeholder}` },
+		});
+		let body = await answered.json() as { error?: { code?: string } };
+		return [answered.status, body.error?.code];
+	};
+
+	it("serves a catalog launch whose placeholder was stored before account ids as it was served then, on the connection the person has now", async () => {
+		let world = await setup();
+		await world.credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+		// A placeholder stored before migration 056, which kept no account.
+		let sha256 = (value: string) => new Uint8Array(createHash("sha256").update(value).digest());
+		let placeholder = `chopin_ai_${"L".repeat(43)}`;
+		let launchToken = "chopin_launch_stored_before_account_ids";
+		await world.storage.aiPlaceholders.put([{
+			digest: sha256(placeholder),
+			launchId: crypto.randomUUID(),
+			launchDigest: sha256(launchToken),
+			userId: "U_mona",
+			provider: "openai",
+			owner: `${CATALOG_OWNER}link-before`,
+			expiresAt: new Date(world.now().getTime() + 3_600_000),
+		}]);
+		let before: AiProviderGrant = {
+			provider: "openai",
+			baseUrl: `${ORIGIN}/api/v1/ai/openai/v1`,
+			placeholder,
+			keyVariable: AI_KEY_VARIABLES.openai,
+		};
+		let send = async (path: string, init: RequestInit = {}) => {
+			let answered = await world.call(before, path, {
+				...init,
+				headers: { authorization: `Bearer ${placeholder}`, [AI_LAUNCH_HEADER]: launchToken },
+			});
+			let body = await answered.json() as { error?: { code?: string } };
+			return [answered.status, body.error?.code];
+		};
+		expect(await send("/models")).toEqual([200, undefined]);
+		await world.credentials.connect("U_mona", "openai", {
+			kind: "api-key",
+			secret: OTHER_OPENAI_KEY,
+		});
+		expect(await send("/models")).toEqual([200, undefined]);
+		expect(world.upstreams.openai.seen.at(-1)!.headers.authorization).toBe(
+			`Bearer ${OTHER_OPENAI_KEY}`,
+		);
+		// It lists models and runs none, as every catalog launch.
+		expect(await send("/chat/completions", { method: "POST", body: "{}" })).toEqual([
+			403,
+			"catalog-only",
+		]);
+	});
+
+	it("lists a key's models only while that key is connected, while a session's launch runs on the key connected now", async () => {
+		let world = await setup();
+		await world.credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+		let catalog = (await launchFor(world, `${CATALOG_OWNER}link-one`)).openai!;
+		let session = (await launchFor(world, "session:one")).openai!;
+		expect(await list(world, catalog)).toEqual([200, undefined]);
+
+		// Replaced: the catalog launch lists nothing of the new key, and the provider never sees it.
+		await world.credentials.connect("U_mona", "openai", {
+			kind: "api-key",
+			secret: OTHER_OPENAI_KEY,
+		});
+		let sent = world.upstreams.openai.seen.length;
+		expect(await list(world, catalog)).toEqual([410, "account-changed"]);
+		expect(world.upstreams.openai.seen).toHaveLength(sent);
+		expect(await list(world, session)).toEqual([200, undefined]);
+		expect(world.upstreams.openai.seen.at(-1)!.headers.authorization).toBe(
+			`Bearer ${OTHER_OPENAI_KEY}`,
+		);
+
+		// Removed and connected again, even the same key, is another connection.
+		let replaced = (await launchFor(world, `${CATALOG_OWNER}link-two`)).openai!;
+		expect(await list(world, replaced)).toEqual([200, undefined]);
+		await world.credentials.disconnect("U_mona", "openai");
+		expect(await list(world, replaced)).toEqual([403, "not-connected"]);
+		await world.credentials.connect("U_mona", "openai", {
+			kind: "api-key",
+			secret: OTHER_OPENAI_KEY,
+		});
+		sent = world.upstreams.openai.seen.length;
+		expect(await list(world, replaced)).toEqual([410, "account-changed"]);
+		expect(await list(world, catalog)).toEqual([410, "account-changed"]);
+		expect(world.upstreams.openai.seen).toHaveLength(sent);
+		expect(await list(world, session)).toEqual([200, undefined]);
+		let completion = await world.call(session, "/chat/completions", {
+			method: "POST",
+			headers: { authorization: `Bearer ${session.placeholder}` },
+			body: "{}",
+		});
+		expect(completion.status).toBe(200);
+		expect(world.upstreams.openai.seen.at(-1)!.headers.authorization).toBe(
+			`Bearer ${OTHER_OPENAI_KEY}`,
+		);
+	});
+
+	it("lists Copilot's models through the GitHub sign-in only while no token is connected over it, and a token's only while it is", async () => {
+		let world = await setup();
+		let signedIn = (await launchFor(world, `${CATALOG_OWNER}link-one`))["github-copilot"]!;
+		let session = (await launchFor(world, "session:one"))["github-copilot"]!;
+		expect(await list(world, signedIn)).toEqual([200, undefined]);
+
+		expect(
+			(await world.connect(world.mona, "github-copilot", {
+				kind: "api-key",
+				secret: COPILOT_TOKEN,
+			})).status,
+		).toBe(200);
+		let sent = world.upstreams.copilot.seen.length;
+		expect(await list(world, signedIn)).toEqual([410, "account-changed"]);
+		expect(world.upstreams.copilot.seen).toHaveLength(sent);
+		expect(await list(world, session)).toEqual([200, undefined]);
+		expect(world.upstreams.copilot.seen.at(-1)!.headers.authorization).toBe(
+			`Bearer ${COPILOT_TOKEN}`,
+		);
+		let token = (await launchFor(world, `${CATALOG_OWNER}link-two`))["github-copilot"]!;
+		expect(await list(world, token)).toEqual([200, undefined]);
+
+		// Back on the sign-in: its own catalog launch lists it again, the token's lists nothing.
+		await world.credentials.disconnect("U_mona", "github-copilot");
+		sent = world.upstreams.copilot.seen.length;
+		expect(await list(world, token)).toEqual([410, "account-changed"]);
+		expect(world.upstreams.copilot.seen).toHaveLength(sent);
+		expect(await list(world, signedIn)).toEqual([200, undefined]);
+		expect(world.upstreams.copilot.seen.at(-1)!.headers.authorization).toBe(
+			"Bearer ghu_mona_signed_in",
+		);
+	});
+
+	it("refuses a catalog launch's request whose key is replaced while its final handoff reads it", async () => {
+		let world = await setup();
+		await world.credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+		let catalog = (await launchFor(world, `${CATALOG_OWNER}link-one`)).openai!;
+		let store = world.storage.aiCredentials;
+		let get = store.get.bind(store);
+		let reads = 0;
+		store.get = async (userId, provider) => {
+			// Admitted on the first read; the key is replaced before the handoff reads it again.
+			if (provider === "openai" && ++reads === 2) {
+				await world.credentials.connect("U_mona", "openai", {
+					kind: "api-key",
+					secret: OTHER_OPENAI_KEY,
+				});
+			}
+			return get(userId, provider);
+		};
+		let sent = world.upstreams.openai.seen.length;
+		expect(await list(world, catalog)).toEqual([410, "account-changed"]);
+		expect(reads).toBeGreaterThanOrEqual(2);
+		expect(world.upstreams.openai.seen).toHaveLength(sent);
+	});
+});
+
 describe("which providers a launch is given while they change", () => {
-	/** A world whose GitHub answers Copilot token requests as `answer` says, held while `hold` is set. */
+	/** A world whose Copilot answers about a token as `access` says, held while `hold` is set. */
 	async function changing() {
 		let world = await setup();
 		let state = {
@@ -2095,6 +2353,7 @@ describe("which providers a launch is given while they change", () => {
 		};
 		let credentials = new RunnerCredentials({
 			storage: world.storage,
+			machineMay: storedMachineMay(world.storage.machines),
 			key: new Uint8Array(32).fill(5),
 			origin: ORIGIN,
 			clock: world.now,
@@ -2120,8 +2379,12 @@ describe("which providers a launch is given while they change", () => {
 				...on,
 				expiresAt: new Date(world.now().getTime() + 3_600_000),
 			});
-		/** Starts a launch and returns once it is asking GitHub about Copilot, held there. */
+		/**
+		 * Starts a launch once Copilot's answer held from before has lapsed, and returns once the launch
+		 * is asking Copilot again, held there.
+		 */
 		let held = async (on: Pick<AiLaunch, "machineId" | "channelId"> = {}) => {
+			world.advance(30 * 60_000);
 			state.hold = Promise.withResolvers();
 			state.asked = Promise.withResolvers();
 			let release = state.hold;
@@ -2254,13 +2517,7 @@ describe("which providers a launch is given while they change", () => {
 	it("gives nothing and keeps nothing for a launch whose machine was revoked after its final read of the machine and before its final read of the person's accounts", async () => {
 		let { world, credentials, launch, rows } = await changing();
 		await credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
-		let { machine } = await world.machines.pair({
-			userId: "U_mona",
-			label: "studio",
-			repositories: [],
-			autoRun: false,
-			grant: grant("ghu_machine"),
-		});
+		let { machine } = await world.leased("studio");
 		let accounts = world.storage.aiCredentials;
 		let machines = world.storage.machines;
 		let list = accounts.list.bind(accounts);
@@ -2284,7 +2541,7 @@ describe("which providers a launch is given while they change", () => {
 		};
 		let pending = launch({ machineId: machine.id });
 		await Promise.all([machineRead.promise, accountsHeld.promise]);
-		expect(await world.machines.revoke(machine.id, "U_mona")).toBe(true);
+		expect(await world.machines.revokePool(machine.id)).toBe(true);
 		release.resolve();
 		expect((await pending).grants).toEqual([]);
 		expect(await rows()).toBe(0);
@@ -2340,7 +2597,7 @@ describe("which providers a launch is given while they change", () => {
 
 describe("a Copilot answer another check gets while a launch is prepared", () => {
 	/**
-	 * A world whose GitHub answers each Copilot token request when the test resolves it, unless
+	 * A world whose Copilot answers each question about a token when the test resolves it, unless
 	 * `seat` says how to answer at once, and whose sign-in token is whichever `signIn` names.
 	 */
 	async function answering() {
@@ -2357,6 +2614,7 @@ describe("a Copilot answer another check gets while a launch is prepared", () =>
 				: undefined;
 		let credentials = new RunnerCredentials({
 			storage: world.storage,
+			machineMay: storedMachineMay(world.storage.machines),
 			key: new Uint8Array(32).fill(5),
 			origin: ORIGIN,
 			clock: world.now,
@@ -2371,7 +2629,7 @@ describe("a Copilot answer another check gets while a launch is prepared", () =>
 			upstreams: { openai: world.keyChecks.openai.url, anthropic: world.keyChecks.anthropic.url },
 			lease: () => world.lease,
 		});
-		/** Resolves once GitHub has been asked one question more than `count`, and returns it. */
+		/** Resolves once Copilot has been asked one question more than `count`, and returns it. */
 		let question = async (count: number) => {
 			while (state.asks.length <= count) {
 				state.asked = Promise.withResolvers();
@@ -2424,7 +2682,7 @@ describe("a Copilot answer another check gets while a launch is prepared", () =>
 	 * The orders in which a new launch's answer (access) and an existing launch's request (no seat,
 	 * for the same sign-in through another of its tokens) can be asked and answered. An answer that
 	 * reaches Chopin after one of the other kind it was asked before may have been decided first, so
-	 * Chopin asks GitHub again (`asksAgain`), which by then finds no seat.
+	 * Chopin asks Copilot again (`asksAgain`), which by then finds no seat.
 	 */
 	let orders: Record<
 		string,
@@ -2496,7 +2754,7 @@ describe("a Copilot answer another check gets while a launch is prepared", () =>
 		});
 	}
 
-	it("keeps Copilot for a launch when an existing launch's request finds GitHub can't answer, which says nothing of the seat", async () => {
+	it("keeps Copilot for a launch when an existing launch's request finds Copilot can't answer, which says nothing of the seat", async () => {
 		let { credentials, state, question, call, holdBeforeSaving, launch } = await answering();
 		await credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
 		let existing = (await launch()).grants.find(grant => grant.provider === "github-copilot")!;
@@ -2508,7 +2766,7 @@ describe("a Copilot answer another check gets while a launch is prepared", () =>
 		await held.reached;
 		state.signIn = "ghu_mona_3";
 		let failed = call(existing);
-		(await question(1)).reject(new Error("GitHub can't be reached"));
+		(await question(1)).reject(new Error("Copilot can't be reached"));
 		expect(await code(await failed)).toBe("copilot-unavailable");
 		held.release();
 		expect((await pending).grants.map(grant => grant.provider)).toEqual([
@@ -2519,7 +2777,7 @@ describe("a Copilot answer another check gets while a launch is prepared", () =>
 });
 
 describe("GitHub Copilot through the proxy", () => {
-	it("never sends the GitHub token, nor any request outside the model API, to Copilot's host", async () => {
+	it("sends the GitHub token to Copilot's model API alone, never a request outside it", async () => {
 		let world = await setup();
 		await world.connect(world.mona, "github-copilot", { kind: "github-sign-in" });
 		let copilot = (await world.credentials.launch({
@@ -2567,24 +2825,30 @@ describe("GitHub Copilot through the proxy", () => {
 		expect(sent).toEqual([]);
 
 		expect((await call("/chat/completions")).status).toBe(200);
+		expect((await call("/v1/decisions")).status).toBe(200);
 		expect((await call("/models", "GET")).status).toBe(200);
 		expect(sent).toEqual([
 			{
 				url: "https://api.githubcopilot.com/chat/completions",
-				authorization: "Bearer tid=copilot;for=ghu_mona_signed_in",
+				authorization: "Bearer ghu_mona_signed_in",
+			},
+			{
+				url: "https://api.githubcopilot.com/v1/decisions",
+				authorization: "Bearer ghu_mona_signed_in",
 			},
 			{
 				url: "https://api.githubcopilot.com/models",
-				authorization: "Bearer tid=copilot;for=ghu_mona_signed_in",
+				authorization: "Bearer ghu_mona_signed_in",
 			},
 		]);
 	});
 
-	it("sends to the account's own Copilot host when GitHub names one", async () => {
+	it("sends to the account's own Copilot host when what Copilot takes for the token names one", async () => {
 		let world = await setup();
 		let sent: string[] = [];
 		let credentials = new RunnerCredentials({
 			storage: world.storage,
+			machineMay: storedMachineMay(world.storage.machines),
 			key: new Uint8Array(32).fill(5),
 			origin: ORIGIN,
 			clock: world.now,
@@ -2618,31 +2882,45 @@ describe("GitHub Copilot through the proxy", () => {
 		expect(sent).toEqual(["https://api.business.githubcopilot.com/models"]);
 	});
 
-	it("asks GitHub for the next Copilot token before the one it holds expires", async () => {
+	it("asks Copilot again a minute before its answer lapses, and keeps the access it confirmed while Copilot fails", async () => {
 		let world = await setup();
-		world.copilotLifetime.seconds = 180;
 		await world.connect(world.mona, "github-copilot", { kind: "github-sign-in" });
 		let copilot = (await world.credentials.launch({
 			userId: "U_mona",
-			expiresAt: new Date(world.now().getTime() + 3_600_000),
+			expiresAt: new Date(world.now().getTime() + 4 * 3_600_000),
 		})).grants[0]!;
 		let models = () =>
 			world.call(copilot, "/models", {
 				headers: { authorization: `Bearer ${copilot.placeholder}` },
 			});
-		let exchanges = world.githubApi.seen.length;
+		let asked = world.checks("ghu_mona_signed_in");
+		expect(asked).toBe(1);
 		expect((await models()).status).toBe(200);
-		expect(world.githubApi.seen).toHaveLength(exchanges);
-		world.advance(125_000);
+		world.advance(29 * 60_000 - 1_000);
 		expect((await models()).status).toBe(200);
-		expect(world.githubApi.seen).toHaveLength(exchanges + 1);
+		expect(world.checks("ghu_mona_signed_in")).toBe(1);
+		world.advance(1_000);
+		expect((await models()).status).toBe(200);
+		expect(world.checks("ghu_mona_signed_in")).toBe(2);
 
+		// Copilot failing once the answer is due leaves the access it confirmed, asked again a minute on.
 		world.entitled.set("ghu_mona_signed_in", 500);
-		world.advance(125_000);
+		world.advance(29 * 60_000);
+		expect((await models()).status).toBe(200);
+		expect((await models()).status).toBe(200);
+		expect(world.checks("ghu_mona_signed_in")).toBe(3);
+		world.advance(60_000);
+		expect((await models()).status).toBe(200);
+		expect(world.checks("ghu_mona_signed_in")).toBe(4);
+
+		// A token Copilot refuses to authenticate has no access to stand on.
+		world.entitled.set("ghu_mona_signed_in", 401);
+		world.advance(60_000);
 		let failed = await models();
 		expect(failed.status).toBe(502);
 		expect(await code(failed)).toBe("copilot-unavailable");
-		expect(world.upstreams.copilot.seen).toHaveLength(2);
+		expect(world.checks("ghu_mona_signed_in")).toBe(5);
+		expect(world.upstreams.copilot.seen).toHaveLength(6);
 	});
 });
 
@@ -2651,13 +2929,7 @@ describe("which launch presents a placeholder", () => {
 		let world = await setup();
 		await world.connect(world.mona, "openai", { kind: "api-key", secret: OPENAI_KEY });
 		await world.connect(world.hubot, "openai", { kind: "api-key", secret: OTHER_OPENAI_KEY });
-		let { machine } = await world.machines.pair({
-			userId: "U_mona",
-			label: "studio",
-			repositories: [],
-			autoRun: false,
-			grant: grant("ghu_machine"),
-		});
+		let { machine } = await world.leased("studio");
 		let launch = (userId: string) =>
 			world.credentials.launch({
 				userId,
@@ -2721,6 +2993,7 @@ describe("Copilot tokens that expire", () => {
 		let sent: string[] = [];
 		let credentials = new RunnerCredentials({
 			storage: world.storage,
+			machineMay: storedMachineMay(world.storage.machines),
 			key: new Uint8Array(32).fill(5),
 			origin: ORIGIN,
 			clock: world.now,
@@ -2783,14 +3056,15 @@ describe("Copilot tokens that expire", () => {
 		expect(sent).toEqual(["Bearer tid=1"]);
 
 		let long = (await launch()).grants[0]!;
-		world.advance(6 * 60_000);
+		// Copilot's answer lapses, so the request has Copilot asked again, for a token good 1 ms.
+		world.advance(30 * 60_000);
 		lifetimes = [1];
 		let tokenDeadline = world.now().getTime() + 1;
 		readings = [tokenDeadline, tokenDeadline - 1];
 		let renewed = await call(long);
 		expect(renewed.status).toBe(200);
 		expect(sent).toEqual(["Bearer tid=1", `Bearer tid=${issued}`]);
-		expect(issued).toBe(4);
+		expect(issued).toBe(3);
 	});
 
 	it("hands the transport the launch's and the token's deadlines, and the transport entered at either refuses the launch or renews the token before it takes the request", async () => {
@@ -2836,6 +3110,8 @@ describe("Copilot tokens that expire", () => {
 		expect(handed).toEqual([{ launch: deadline, token: expiries[0]! }]);
 		expect(taken).toEqual([]);
 
+		// Copilot's answer lapses, so the next launch asks again.
+		world.advance(30 * 60_000);
 		let ends = world.now().getTime() + 3_600_000;
 		let long = (await launch()).grants[0]!;
 		entries = [expiries[1]!];
@@ -2848,7 +3124,7 @@ describe("Copilot tokens that expire", () => {
 		expect(taken).toEqual(["Bearer tid=3"]);
 	});
 
-	it("never hands the provider a Copilot token GitHub gave already expired", async () => {
+	it("never hands the provider what Copilot takes for a token once it lapsed, as Copilot answered", async () => {
 		let expired = false;
 		let issued = 0;
 		let { world, sent, launch, call } = await copilotWorld(async () => ({
@@ -2870,7 +3146,7 @@ describe("Copilot tokens that expire", () => {
 		expect(sent).toEqual(["Bearer tid=1"]);
 	});
 
-	it("never hands the provider a Copilot token that expired while GitHub was answering", async () => {
+	it("never hands the provider what Copilot takes for a token once it lapsed while Copilot was answering", async () => {
 		let slow: PromiseWithResolvers<CopilotToken | undefined> | undefined;
 		let asked = Promise.withResolvers<void>();
 		let { world, sent, launch, call } = await copilotWorld(async () => {
@@ -2879,7 +3155,7 @@ describe("Copilot tokens that expire", () => {
 			return slow.promise;
 		});
 		let copilot = (await launch()).grants[0]!;
-		world.advance(6 * 60_000);
+		world.advance(30 * 60_000);
 		slow = Promise.withResolvers();
 		let pending = call(copilot);
 		await asked.promise;
@@ -2918,7 +3194,7 @@ describe("Copilot tokens that expire", () => {
 		expect(sent).toEqual(["Bearer tid=2"]);
 	});
 
-	it("gives no grants to a launch whose deadline came while GitHub was asked about Copilot", async () => {
+	it("gives no grants to a launch whose deadline came while Copilot was asked about access", async () => {
 		let asking = 0;
 		let { world, credentials } = await copilotWorld(async () => {
 			world.advance(asking);
@@ -2939,67 +3215,71 @@ describe("Copilot tokens that expire", () => {
 		expect(await world.storage.aiPlaceholders.deleteExpired(new Date(8.64e15))).toBe(1);
 	});
 
-	for (let kind of ["exchanged", "raw"] as const) {
-		it(`renews Copilot access whose ${kind} token expired while a launch stored its placeholders before handing it out, and gives no Copilot when GitHub can't renew it`, async () => {
-			let world = await setup();
-			let token = "ghu_mona_signed_in";
-			// GitHub's Copilot token lasts a second; Copilot takes a GitHub token itself for 30 minutes.
-			let life = kind === "raw" ? 30 * 60_000 : 1_000;
-			world.copilotLifetime.seconds = 1;
-			let usable = (yes: boolean) => {
-				if (yes) world.entitled.delete(token);
-				else world.entitled.set(token, 503);
-				if (kind === "raw") world.notExchanged.add(token);
-				if (yes && kind === "raw") world.takenRaw.add(token);
-				else world.takenRaw.delete(token);
+	it("asks Copilot again when its answer lapsed while a launch stored its placeholders, keeps the access it confirmed while Copilot can't be asked, and gives no Copilot for a token it refuses", async () => {
+		let world = await setup();
+		let token = "ghu_mona_signed_in";
+		let life = 30 * 60_000;
+		let answer = (status?: number) => {
+			if (status) world.entitled.set(token, status);
+			else world.entitled.delete(token);
+		};
+		let storing = 0;
+		let stored: (() => void) | undefined;
+		let placeholders = world.storage.aiPlaceholders;
+		let put = placeholders.put.bind(placeholders);
+		placeholders.put = async rows => {
+			world.advance(storing);
+			storing = 0;
+			let then = stored;
+			stored = undefined;
+			then?.();
+			return put(rows);
+		};
+		/**
+		 * A launch once Copilot's answer held from before lapsed, whose first placeholders take `ms` to
+		 * store, after which `then` happens.
+		 */
+		let launchStoring = async (ms: number, then?: () => void) => {
+			world.advance(life);
+			storing = ms;
+			stored = then;
+			let asked = world.checks(token);
+			let launched = await world.credentials.launch({
+				userId: "U_mona",
+				expiresAt: new Date(world.now().getTime() + 3_600_000),
+			});
+			return {
+				grants: launched.grants.map(grant => grant.provider),
+				asked: world.checks(token) - asked,
+				kept: await placeholders.deleteExpired(new Date(8.64e15)),
 			};
-			usable(true);
-			let storing = 0;
-			let stored: (() => void) | undefined;
-			let placeholders = world.storage.aiPlaceholders;
-			let put = placeholders.put.bind(placeholders);
-			placeholders.put = async rows => {
-				world.advance(storing);
-				storing = 0;
-				let then = stored;
-				stored = undefined;
-				then?.();
-				return put(rows);
-			};
-			/** A launch whose first placeholders take `ms` to store, after which `then` happens. */
-			let launchStoring = async (ms: number, then?: () => void) => {
-				storing = ms;
-				stored = then;
-				let asked = world.githubApi.seen.length;
-				let launched = await world.credentials.launch({
-					userId: "U_mona",
-					expiresAt: new Date(world.now().getTime() + 3_600_000),
-				});
-				return {
-					grants: launched.grants.map(grant => grant.provider),
-					asked: world.githubApi.seen.length - asked,
-					kept: await placeholders.deleteExpired(new Date(8.64e15)),
-				};
-			};
+		};
 
-			expect(await launchStoring(life - 1)).toEqual({
+		expect(await launchStoring(life - 1)).toEqual({
+			grants: ["github-copilot"],
+			asked: 1,
+			kept: 1,
+		});
+		for (let ms of [life, life + 1]) {
+			expect(await launchStoring(ms)).toEqual({ grants: ["github-copilot"], asked: 2, kept: 1 });
+		}
+		for (let ms of [life, life + 1]) {
+			expect(await launchStoring(ms, () => answer(503))).toEqual({
 				grants: ["github-copilot"],
-				asked: 1,
+				asked: 2,
 				kept: 1,
 			});
-			for (let ms of [life, life + 1]) {
-				expect(await launchStoring(ms)).toEqual({ grants: ["github-copilot"], asked: 2, kept: 1 });
-			}
-			for (let ms of [life, life + 1]) {
-				expect(await launchStoring(ms, () => usable(false))).toEqual({
-					grants: [],
-					asked: 2,
-					kept: 0,
-				});
-				usable(true);
-			}
-		});
-	}
+			answer();
+		}
+		for (let ms of [life, life + 1]) {
+			expect(await launchStoring(ms, () => answer(401))).toEqual({
+				grants: [],
+				asked: 2,
+				kept: 0,
+			});
+			answer();
+		}
+	});
 
 	it("renews a Copilot token whose deadline came while its request was prepared, and never sends that one", async () => {
 		let issued = 0;
@@ -3095,7 +3375,7 @@ describe("Copilot tokens that expire", () => {
 		});
 		let cutoffs: Array<(launch: { launchId: string; machineId: string }) => Promise<unknown>> = [
 			launch => credentials.end(launch.launchId),
-			launch => world.storage.machines.revoke(world.lease, launch.machineId, "U_mona", world.now()),
+			launch => world.storage.machines.revokePool(world.lease, launch.machineId, world.now()),
 			() =>
 				world.storage.channels.archive({
 					id: world.channel.id,
@@ -3105,13 +3385,7 @@ describe("Copilot tokens that expire", () => {
 		];
 		for (let cutoff of cutoffs) {
 			renewal = undefined;
-			let { machine } = await world.machines.pair({
-				userId: "U_mona",
-				label: "studio",
-				repositories: [],
-				autoRun: false,
-				grant: grant("ghu_machine"),
-			});
+			let { machine } = await world.leased("studio");
 			let launched = await launch({ machineId: machine.id, channelId: world.channel.id });
 			let paused = pausedBody();
 			let pending = call(launched.grants[0]!, { body: paused.body, duplex: "half" } as RequestInit);
@@ -3164,6 +3438,44 @@ function pausedBody() {
 }
 
 describe("the proxy's final handoff", () => {
+	it("answers 503 and sends nothing when the credentials can't be read again at the handoff", async () => {
+		let world = await setup();
+		await world.connect(world.mona, "openai", { kind: "api-key", secret: OPENAI_KEY });
+		let openai = (await launch(world)).grants.find(isOpenai)!;
+		let sent = 0;
+		// Key Vault stops answering between the first read and the handoff's.
+		let credentials = new Proxy(world.credentials, {
+			get(target, property) {
+				if (property === "handoff") {
+					return async () => {
+						throw new CredentialKeyUnavailable("Key Vault didn't unwrap a stored credential's key");
+					};
+				}
+				let value = Reflect.get(target, property, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		let proxied = aiProxy({
+			credentials,
+			fetch: (async () => {
+				sent++;
+				return Response.json({ ok: true });
+			}) as unknown as typeof fetch,
+		});
+		let url = new URL(`${openai.baseUrl}/models`);
+		let answer = await proxied(
+			new Request(url, {
+				headers: { authorization: `Bearer ${openai.placeholder}`, ...runner(openai) },
+			}),
+			url,
+		);
+		expect(answer.status).toBe(503);
+		expect(((await answer.json()) as { error: { code: string } }).error.code).toBe(
+			"credential-unavailable",
+		);
+		expect(sent).toBe(0);
+	});
+
 	it("takes a key the provider echoes out of its headers and its body, even split across chunks", async () => {
 		let world = await setup();
 		await world.connect(world.mona, "openai", { kind: "api-key", secret: OPENAI_KEY });
@@ -3388,7 +3700,7 @@ describe("the proxy's final handoff", () => {
 		await world.connect(world.mona, "openai", { kind: "api-key", secret: OPENAI_KEY });
 		let cutoffs: Array<(launch: { launchId: string; machineId: string }) => Promise<unknown>> = [
 			launch => world.credentials.end(launch.launchId),
-			launch => world.storage.machines.revoke(world.lease, launch.machineId, "U_mona", world.now()),
+			launch => world.storage.machines.revokePool(world.lease, launch.machineId, world.now()),
 			() =>
 				world.storage.channels.archive({
 					id: world.channel.id,
@@ -3397,13 +3709,7 @@ describe("the proxy's final handoff", () => {
 				}),
 		];
 		for (let cutoff of cutoffs) {
-			let { machine } = await world.machines.pair({
-				userId: "U_mona",
-				label: "studio",
-				repositories: [],
-				autoRun: false,
-				grant: grant("ghu_machine"),
-			});
+			let { machine } = await world.leased("studio");
 			let launched = await world.credentials.launch({
 				userId: "U_mona",
 				machineId: machine.id,
@@ -3453,8 +3759,7 @@ describe("the proxy's final handoff", () => {
 		> = [
 			[launch => world.credentials.end(launch.launchId), 401, "launch-ended"],
 			[
-				launch =>
-					world.storage.machines.revoke(world.lease, launch.machineId, "U_mona", world.now()),
+				launch => world.storage.machines.revokePool(world.lease, launch.machineId, world.now()),
 				401,
 				"launch-ended",
 			],
@@ -3477,13 +3782,6 @@ describe("the proxy's final handoff", () => {
 		];
 		for (let [cutoff, status, refusal] of cutoffs) {
 			await connect(OPENAI_KEY);
-			let { machine } = await world.machines.pair({
-				userId: "U_mona",
-				label: "studio",
-				repositories: [],
-				autoRun: false,
-				grant: grant("ghu_machine"),
-			});
 			let channel = await world.storage.channels.create({
 				id: crypto.randomUUID(),
 				repositoryId: "R_score",
@@ -3493,6 +3791,7 @@ describe("the proxy's final handoff", () => {
 				createdBy: "U_mona",
 				now: world.now(),
 			});
+			let { machine } = await world.leased("studio", channel.id);
 			let launched = await world.credentials.launch({
 				userId: "U_mona",
 				machineId: machine.id,
@@ -3664,13 +3963,7 @@ describe("a request pending while its server hands the database over", () => {
 	async function servers(ttlMs: number) {
 		let world = await setup();
 		await world.connect(world.mona, "openai", { kind: "api-key", secret: OPENAI_KEY });
-		let { machine } = await world.machines.pair({
-			userId: "U_mona",
-			label: "studio",
-			repositories: [],
-			autoRun: false,
-			grant: grant("ghu_machine"),
-		});
+		let { machine } = await world.leased("studio");
 		let held = (await world.storage.leases.acquire("chopin:writer", "former", ttlMs))!;
 		let lease = new WriterLease(world.storage.leases, {
 			ttlMs,
@@ -3681,6 +3974,7 @@ describe("a request pending while its server hands the database over", () => {
 		lease.hold(held);
 		let former = new RunnerCredentials({
 			storage: seenByAnotherProcess(world.storage),
+			machineMay: storedMachineMay(world.storage.machines),
 			key: new Uint8Array(32).fill(5),
 			origin: ORIGIN,
 			clock: world.now,
@@ -3701,6 +3995,7 @@ describe("a request pending while its server hands the database over", () => {
 		let openai = (await former.launch({
 			userId: "U_mona",
 			machineId: machine.id,
+			channelId: world.channel.id,
 			expiresAt: new Date(world.now().getTime() + 3_600_000),
 		})).grants.find(isOpenai)!;
 		let responses = (body: BodyInit) => {
@@ -3743,7 +4038,7 @@ describe("a request pending while its server hands the database over", () => {
 		let succeed = async () => {
 			let successor = await world.storage.leases.acquire("chopin:writer", "successor", 30_000);
 			expect(successor).toBeDefined();
-			expect(await world.storage.machines.revoke(successor!, machine.id, "U_mona", world.now()))
+			expect(await world.storage.machines.revokePool(successor!, machine.id, world.now()))
 				.toBe(true);
 			await world.credentials.machineEnded(machine.id);
 		};
@@ -3792,13 +4087,7 @@ describe("cutoffs on either side of a hand-over", () => {
 	async function handedOver() {
 		let world = await setup();
 		await world.connect(world.mona, "openai", { kind: "api-key", secret: OPENAI_KEY });
-		let { machine } = await world.machines.pair({
-			userId: "U_mona",
-			label: "studio",
-			repositories: [],
-			autoRun: false,
-			grant: grant("ghu_machine"),
-		});
+		let { machine } = await world.leased("studio");
 		let server = async (owner: string, storage: StorageAdapter) => {
 			let held = (await world.storage.leases.acquire("chopin:writer", owner, 30_000))!;
 			let lease = new WriterLease(world.storage.leases, {
@@ -3810,6 +4099,7 @@ describe("cutoffs on either side of a hand-over", () => {
 			lease.hold(held);
 			let credentials = new RunnerCredentials({
 				storage,
+				machineMay: storedMachineMay(storage.machines),
 				key: new Uint8Array(32).fill(5),
 				origin: ORIGIN,
 				clock: world.now,
@@ -3819,8 +4109,6 @@ describe("cutoffs on either side of a hand-over", () => {
 				lease: () => held,
 			});
 			let machines = new Machines(storage, world.now, {
-				origin: ORIGIN,
-				clientId: "client-id",
 				key: new Uint8Array(32).fill(9),
 				lease: () => held,
 			});
@@ -3840,6 +4128,7 @@ describe("cutoffs on either side of a hand-over", () => {
 		let openai = (await former.credentials.launch({
 			userId: "U_mona",
 			machineId: machine.id,
+			channelId: world.channel.id,
 			expiresAt: new Date(world.now().getTime() + 3_600_000),
 		})).grants.find(isOpenai)!;
 		await former.lease.stop();
@@ -3895,7 +4184,7 @@ describe("cutoffs on either side of a hand-over", () => {
 	it("refuses a revocation the former server makes once its successor holds the writer lease, so the successor's pending send follows no acknowledged revocation", async () => {
 		let { world, machine, former, successor, model, heldAtMachineRead } = await handedOver();
 		let pending = await heldAtMachineRead(2, () => model(successor));
-		let revoked = await former.machines.revoke(machine.id, "U_mona").then(
+		let revoked = await former.machines.revokePool(machine.id).then(
 			done => ({ done }),
 			(err: unknown) => ({ err }),
 		);
@@ -3911,7 +4200,7 @@ describe("cutoffs on either side of a hand-over", () => {
 		let { world, machine, successor, model, heldAtMachineRead } = await handedOver();
 		expect((await model(successor)).status).toBe(200);
 		let pending = await heldAtMachineRead(2, () => model(successor));
-		expect(await successor.machines.revoke(machine.id, "U_mona")).toBe(true);
+		expect(await successor.machines.revokePool(machine.id)).toBe(true);
 		expect((await world.storage.machines.get(machine.id))!.revokedAt).toBeDefined();
 		pending.release();
 		let refused = await pending.answered;
@@ -3933,7 +4222,7 @@ describe("cutoffs on either side of a hand-over", () => {
 		expect(stale.status).toBe(503);
 
 		let pending = await heldAtMachineRead(1, () => catalog(successor));
-		expect(await successor.machines.revoke(machine.id, "U_mona")).toBe(true);
+		expect(await successor.machines.revokePool(machine.id)).toBe(true);
 		pending.release();
 		let ended = await pending.answered;
 		expect(ended.status).toBe(401);

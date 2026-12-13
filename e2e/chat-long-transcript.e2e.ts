@@ -6,13 +6,15 @@
  * - scrolling under a resting pointer, and sweeping it, lays out nothing the page's own scripts ask
  *   for and restyles the rows the pointer leaves and reaches, tens of elements, not hundreds;
  * - a key typed in the composer renders none of the transcript's messages again;
+ * - a word streamed into a reply, a reaction or a tool call renders the one message it changes;
  * - a step of a Chat resize lays the page out a few times, not once for each message;
  * - opening it mounts the newest messages first, so the document and the newest line are not held
  *   back by the whole history, and the older ones follow.
  */
 
 import { chatInput } from "./chat-input";
-import { expect, test } from "./room";
+import { authenticate, expect, ready, test } from "./room";
+import { createChannel, documentPath, ownProject, seedChannel } from "./database";
 
 import type { SeedState } from "../apps/server/src/testing/plan";
 import type { Chat } from "../packages/protocol/index";
@@ -45,8 +47,32 @@ function chatOf(page: Page): Locator {
 	return page.getByRole("complementary", { name: "Chat", exact: true });
 }
 
+const SOURCE = "# Long Chat\n\nThe rollout goes team by team.\n";
+
 function opened(seed: (source: string, state?: SeedState) => Promise<void>) {
-	return seed("# Long Chat\n\nThe rollout goes team by team.\n", { transcript: transcript() });
+	return seed(SOURCE, { transcript: transcript() });
+}
+
+/**
+ * Opens the long Chat as its document's only reader, in a project of the test's own: the sidebar
+ * beside it lists that one document. Beside the shared project's, every other test's documents, a
+ * busy server's late answer for that list restyled several hundred elements inside a trace.
+ */
+async function openedAlone(page: Page, baseURL: string): Promise<void> {
+	let { repository, writer } = ownProject();
+	let port = Number(new URL(baseURL).port);
+	let id = crypto.randomUUID();
+	await createChannel(port, id, repository);
+	await seedChannel(port, id, SOURCE, { transcript: transcript() });
+	await authenticate(page, writer("ana"), baseURL);
+	// In the sidebar from the first, rather than once the visit has added it.
+	let added = await page.request.post("/api/navigation/projects", {
+		data: { owner: repository.owner, repository: repository.name },
+		headers: { origin: baseURL },
+	});
+	expect(added.status()).toBe(201);
+	await page.goto(documentPath(repository, id));
+	await ready(page);
 }
 
 /** Two frames, so that anything the last event scheduled for the next frame has happened. */
@@ -80,14 +106,49 @@ async function sidebarReady(page: Page) {
 	await expect(page.locator(".project-sidebar-documents")).toBeVisible();
 }
 
-test("the pointer crossing a long Chat's messages restyles them, not the whole transcript", async ({ join, page, seed }) => {
-	await opened(seed);
+/**
+ * The browser keeps its copy of the document once the document has been quiet for two seconds, and
+ * keeping it draws the document's first screen, which reads the page's layout and styles a copy of
+ * the page. A trace of Chat's own work starts once the copy is kept, however slow the runner.
+ */
+function documentKept(page: Page) {
+	return expect.poll(() =>
+		page.evaluate(async () => {
+			let names = await indexedDB.databases();
+			if (!names.some(item => item.name === "chopin-documents")) return false;
+			return new Promise<boolean>(resolve => {
+				let request = indexedDB.open("chopin-documents");
+				request.addEventListener("error", () => resolve(false));
+				request.addEventListener("success", () => {
+					let db = request.result;
+					// Not kept yet while the page is still making its store.
+					if (!db.objectStoreNames.contains("states")) {
+						db.close();
+						resolve(false);
+						return;
+					}
+					let all = db.transaction("states").objectStore("states").count();
+					all.addEventListener("error", () => {
+						db.close();
+						resolve(false);
+					});
+					all.addEventListener("success", () => {
+						db.close();
+						resolve(all.result > 0);
+					});
+				});
+			});
+		}), { timeout: 15_000 }).toBe(true);
+}
+
+test("the pointer crossing a long Chat's messages restyles them, not the whole transcript", async ({ baseURL, page }) => {
 	await page.routeWebSocket("**/ws/sidebar", () => {});
-	await join("ana");
+	await openedAlone(page, baseURL!);
 	let chat = chatOf(page);
 	await expect(chat.locator(`[data-chat-message-id="message-${MESSAGES - 1}"]`)).toBeVisible();
 	await complete(chat);
 	await sidebarReady(page);
+	await documentKept(page);
 	await settle(page);
 	let elements = await chat.evaluate(element => element.querySelectorAll("*").length);
 	let box = (await chat.locator("[data-chat-scroll]").boundingBox())!;
@@ -115,17 +176,29 @@ test("the pointer crossing a long Chat's messages restyles them, not the whole t
 	expect(Math.max(...restyled)).toBeLessThan(elements / 4);
 });
 
-test("scrolling a long Chat under the pointer and sweeping it forces no layout and restyles only the rows the pointer crosses", async ({ join, page, seed }) => {
-	await opened(seed);
-	// Parallel workers share the repository and push sidebar:catalogue updates over /ws/sidebar; keep
-	// the initial HTTP sidebar list on screen without mid-trace cross-test pushes.
+test("scrolling a long Chat under the pointer and sweeping it forces no layout and restyles only the rows the pointer crosses", async ({ baseURL, page }) => {
+	// The sidebar's socket would bring the list again whenever any document changes.
 	await page.routeWebSocket("**/ws/sidebar", () => {});
-	await join("ana");
+	await openedAlone(page, baseURL!);
 	let chat = chatOf(page);
 	await expect(chat.locator(`[data-chat-message-id="message-${MESSAGES - 1}"]`)).toBeVisible();
 	await complete(chat);
 	await sidebarReady(page);
+	await documentKept(page);
 	let scroller = chat.locator(".chat-split-main [data-chat-scroll]");
+	// A row is drawn the first time the reader comes near it (`content-visibility: auto`), which styles
+	// and lays it out once. What is counted is a scroll over rows the reader has already been near.
+	await scroller.evaluate(async node => {
+		let frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+		let bottom = node.scrollTop;
+		for (let step = 0; step < 24; step++) {
+			node.scrollTop -= 90;
+			await frame();
+			await frame();
+		}
+		node.scrollTop = bottom;
+		await frame();
+	});
 	let box = (await scroller.boundingBox())!;
 	let x = box.x + box.width / 2;
 	await page.mouse.move(x, box.y + box.height / 2);
@@ -291,4 +364,138 @@ test("opening a long Chat mounts its newest messages first and the older ones af
 	);
 	expect(ids).toEqual(transcript().map(entry => entry.id));
 	await expect(chat.locator(`[data-chat-message-id="message-${MESSAGES - 1}"]`)).toBeInViewport();
+});
+
+/** A page whose socket is scripted: the test sends frames as the server would, beside its own. */
+async function scripted(page: Page) {
+	let send: ((frame: Record<string, unknown>) => void) | undefined;
+	await page.routeWebSocket("**/ws?**", route => {
+		let server = route.connectToServer();
+		send = frame => route.send(JSON.stringify(frame));
+		route.onMessage(message => server.send(message));
+		server.onMessage(message => route.send(message));
+	});
+	return (frame: Record<string, unknown>) => send?.(frame);
+}
+
+/**
+ * The message rows each commit rendered, found as the DevTools find them: a message is the
+ * component given `message` and `headed`, and its group the one given `group` and `entering`.
+ * Mounted subtrees count whole; for the rest only fibers that differ from their alternate, since a
+ * subtree that bailed out keeps the flags of the last time it rendered.
+ */
+async function countRows(page: Page) {
+	await page.addInitScript(() => {
+		type Fiber = {
+			alternate: Fiber | null;
+			child: Fiber | null;
+			sibling: Fiber | null;
+			flags: number;
+			memoizedProps: Record<string, unknown> | null;
+		};
+		let rows: string[] = [];
+		Object.defineProperty(window, "__rows", { get: () => rows.splice(0) });
+		let count = (fiber: Fiber) => {
+			let props = fiber.memoizedProps;
+			if (!(fiber.flags & 1) || !props || typeof props !== "object") return;
+			if ("message" in props && "headed" in props) {
+				rows.push(`message ${(props["message"] as { id: string }).id}`);
+			} else if ("group" in props && "entering" in props) {
+				let messages = (props["group"] as { messages: { id: string }[] }).messages;
+				rows.push(`group ${messages.map(message => message.id).join(" ")}`);
+			}
+		};
+		let mounted = (fiber: Fiber) => {
+			count(fiber);
+			for (let child = fiber.child; child; child = child.sibling) mounted(child);
+		};
+		let visit = (next: Fiber, previous: Fiber) => {
+			count(next);
+			if (next.child === previous.child) return;
+			for (let child = next.child; child; child = child.sibling) {
+				if (child.alternate) visit(child, child.alternate);
+				else mounted(child);
+			}
+		};
+		Object.defineProperty(window, "__REACT_DEVTOOLS_GLOBAL_HOOK__", {
+			value: {
+				supportsFiber: true,
+				renderers: new Map(),
+				inject: () => 1,
+				onCommitFiberRoot: (_id: number, root: { current: Fiber }) => {
+					if (root.current.alternate) visit(root.current, root.current.alternate);
+					else mounted(root.current);
+				},
+				onCommitFiberUnmount() {},
+				onPostCommitFiberRoot() {},
+				checkDCE() {},
+			},
+		});
+	});
+	// Every row rendered since it was last asked, once nothing has rendered for a moment.
+	return async () => {
+		let rows: string[] = [];
+		for (let still = 0; still < 6;) {
+			await page.waitForTimeout(80);
+			let more = await page.evaluate(() => (window as unknown as { __rows: string[] }).__rows);
+			still = more.length ? 0 : still + 1;
+			rows.push(...more);
+		}
+		return [...new Set(rows)].sort();
+	};
+}
+
+test("a word streamed into a long Chat, a reaction and a tool call each render only the message they change", async ({ join, page, seed }) => {
+	await opened(seed);
+	let rendered = await countRows(page);
+	let send = await scripted(page);
+	await join("ana");
+	let chat = chatOf(page);
+	await expect(chat.locator(`[data-chat-message-id="message-${MESSAGES - 1}"]`)).toBeVisible();
+	await complete(chat);
+	let live = chat.locator('[data-chat-message-id="live"]');
+	let entry = {
+		id: "live",
+		author: { kind: "agent" },
+		text: "Looking at",
+		ts: 1_700_000_000 + MESSAGES * 120,
+		streaming: true,
+	};
+	await expect.poll(async () => {
+		send({ kind: "chat:message", ts: 0, entry });
+		return await live.count();
+	}).toBe(1);
+	await rendered();
+
+	// The reply joins the Planner's last row, which is all that renders for each word: before,
+	// every word rendered all 160 messages again.
+	let row = `group message-${MESSAGES - 1} live`;
+	for (let step = 1; step <= 4; step++) {
+		send({ kind: "chat:delta", ts: 0, id: "live", text: ` word${step}` });
+		await expect(live).toContainText(`word${step}`);
+		expect(await rendered(), `rows rendered for word ${step}`).toEqual([row, "message live"]);
+	}
+
+	// A reaction on an old message, and a tool call on the reply, show on their rows alone.
+	send({
+		kind: "chat:reactions",
+		ts: 0,
+		id: "message-10",
+		reactions: [{ emoji: "🎉", handles: ["ben"] }],
+		reactionsSeq: 1,
+	});
+	await expect(chat.locator('[data-chat-message-id="message-10"] [data-chat-reaction="🎉"]'))
+		.toBeVisible();
+	expect(await rendered(), "rows rendered for a reaction").toEqual([
+		"group message-10",
+		"message message-10",
+	]);
+	send({
+		kind: "chat:tool",
+		ts: 0,
+		entry: "live",
+		activity: { id: "call", name: "read_plan", status: "done", order: 0, rev: 1 },
+	});
+	await expect(live.locator(".chat-work")).toBeVisible();
+	expect(await rendered(), "rows rendered for a tool call").toEqual([row, "message live"]);
 });

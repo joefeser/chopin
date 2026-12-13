@@ -3,8 +3,8 @@
  * server has not answered yet.
  *
  * It is in the transcript the moment it is sent. While only this browser has it (it is waiting for
- * its own connection) it says Sending; once the server has it, it is an ordinary message with no
- * mark. Nothing is held for the machine: a machine that is away, or a turn that cannot take it,
+ * its own connection) it says Sending; once the server has it, it is an ordinary message, marked
+ * only while it waits in line for a turn of its own (`queuedLabel`). A machine that is away
  * refuses the message, and the message then says so on itself.
  */
 
@@ -22,6 +22,122 @@ export const MARK_LABEL: Record<Mark, string> = { sending: "Sending" };
 
 export const FAILED_LABEL = "Couldn't send";
 
+/** What a message says whose machine did not confirm taking it (`Chat.Entry.unconfirmed`). */
+export const UNCONFIRMED_LABEL = "chopin may not have read this.";
+
+let startedFormat: Intl.DateTimeFormat | undefined;
+let sentFormat: Intl.DateTimeFormat | undefined;
+
+/** Past this wait, a message that started from the line says when it was sent. */
+export const LONG_WAIT_S = 24 * 60 * 60;
+
+/**
+ * Where a message stands in line, in pieces the mark sets apart by layout, never by a glyph between
+ * them: `state` (Queued, or Started and the time), then `detail` when there is one, then an edited
+ * tag. `spoken` is the same as one sentence, for a screen reader.
+ */
+export interface QueuedLabel {
+	state: string;
+	detail?: string;
+	edited: boolean;
+	spoken: string;
+}
+
+const ORDINAL_WORDS = [
+	"first",
+	"second",
+	"third",
+	"fourth",
+	"fifth",
+	"sixth",
+	"seventh",
+	"eighth",
+	"ninth",
+	"tenth",
+];
+const ORDINAL_SUFFIX: Partial<Record<Intl.LDMLPluralRule, string>> = {
+	one: "st",
+	two: "nd",
+	few: "rd",
+};
+let ordinalRules: Intl.PluralRules | undefined;
+
+/** A place in line as it is shown: 1st, 2nd, 3rd, 11th, 22nd. */
+export function ordinal(place: number): string {
+	ordinalRules ??= new Intl.PluralRules("en-US", { type: "ordinal" });
+	return `${place}${ORDINAL_SUFFIX[ordinalRules.select(place)] ?? "th"}`;
+}
+
+/** A place in line as it is said: first to tenth in words, then as it is shown. */
+function spokenOrdinal(place: number): string {
+	return ORDINAL_WORDS[place - 1] ?? ordinal(place);
+}
+
+/**
+ * What a message to the Planner says at its line's end about the line of messages waiting for it
+ * (`Chat.Queued`): Queued and its place while it waits (1st in line starts next), with an edited
+ * tag once its words were changed; then Started and the time its own turn began, and, when it waited
+ * longer than a day (`LONG_WAIT_S`), when it was sent (`sent`), since a typed message waits for as
+ * long as it takes and never expires. Nothing for a message that never waited.
+ */
+export function queuedLabel(
+	queued: Chat.Queued,
+	sent?: number,
+	time: (seconds: number) => string = seconds => {
+		startedFormat ??= new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" });
+		return startedFormat.format(new Date(seconds * 1000));
+	},
+	day: (seconds: number) => string = seconds => {
+		sentFormat ??= new Intl.DateTimeFormat([], {
+			month: "short",
+			day: "numeric",
+			hour: "numeric",
+			minute: "2-digit",
+		});
+		return sentFormat.format(new Date(seconds * 1000));
+	},
+): QueuedLabel | undefined {
+	if (queued.position !== undefined && queued.machine) {
+		return {
+			state: "Sent",
+			detail: "starting the machine",
+			edited: queued.edited !== undefined,
+			spoken: "Sent, waiting while this session's machine starts",
+		};
+	}
+	if (queued.position !== undefined && queued.held) {
+		return {
+			state: "Queued",
+			detail: "checking access",
+			edited: false,
+			spoken: "Queued, waiting while its sender's access is checked",
+		};
+	}
+	if (queued.position !== undefined) {
+		let edited = queued.edited !== undefined;
+		return {
+			state: "Queued",
+			detail: `${ordinal(queued.position)} in line`,
+			edited,
+			spoken: `Queued, ${spokenOrdinal(queued.position)} in line${edited ? ", edited" : ""}`,
+		};
+	}
+	if (queued.started !== undefined) {
+		let at = time(queued.started);
+		if (sent !== undefined && queued.started - sent > LONG_WAIT_S) {
+			let since = day(sent);
+			return {
+				state: `Started ${at}`,
+				detail: `waited since ${since}`,
+				edited: false,
+				spoken: `Waited in line since ${since}, started at ${at}`,
+			};
+		}
+		return { state: `Started ${at}`, edited: false, spoken: `Waited in line, started at ${at}` };
+	}
+	return undefined;
+}
+
 /**
  * Whether a refusal of a send is for a passing reason: the message is fine, and is sent again, in
  * its turn, with the same request id. Any other refusal is final, and is said on the message.
@@ -33,42 +149,40 @@ export function passing(code: Session.Failure["code"]): boolean {
 /** The refusals that say the Planner could not take the message. */
 export type ChopinRefusal = Extract<
 	Session.Failure["code"],
-	"planner-not-attached" | "planner-busy" | "planner-starting" | "no-ai-account"
+	"planner-not-attached" | "planner-busy" | "planner-starting" | "queue-full" | "no-ai-account"
 >;
 
 /**
  * Whether a refusal says the Planner could not take the message (`planner-not-attached`,
- * `planner-busy`, `planner-starting`, `no-ai-account`). When nothing newer was typed, the words
- * return from the outbox to the composer draft and chopin says why in its quiet row.
+ * `queue-full`, `no-ai-account`, and an earlier server's `planner-busy` and `planner-starting`).
+ * When nothing newer was typed, the words return from the outbox to the composer draft and chopin
+ * says why in its quiet row.
  */
 export function refusedByChopin(code: unknown): code is ChopinRefusal {
 	return code === "planner-not-attached"
 		|| code === "planner-busy"
 		|| code === "planner-starting"
+		|| code === "queue-full"
 		|| code === "no-ai-account";
 }
 
-const NO_MACHINE = "No machine is connected to reply.";
-/**
- * What the server says of a machine that is only away: that this message was not sent, which is
- * what happened, and to send it again when the machine is back, which is what to do. It names whose
- * machine it is, so it is shown as it is.
- */
-const MACHINE_AWAY = / is offline, so this message wasn't sent\. Send it again when it's back\.$/;
-const MACHINE_RECONNECTING =
-	/^Still connecting to .+, so this message wasn't sent\. Send it again in a moment\.$/;
+const NO_MACHINE = "No machine is free to reply yet.";
 const MAX_REASON = 120;
 
-/** What a refusal of the send itself says, in plain words and no longer than a line. */
-export function refusalText(code: string | undefined, message: string): string {
+/**
+ * What a refusal of the send itself says, in plain words and no longer than a line. A message
+ * refused for its session's machine, with its `reason` (`REFUSALS` in `@chopin/protocol/reasons`),
+ * says why, that this message was not sent, and the one thing to do, so it is shown as it is.
+ */
+export function refusalText(code: string | undefined, message: string, reason?: string): string {
 	if (code === "planner-not-attached") {
-		let trimmed = message.trim();
-		return MACHINE_AWAY.test(trimmed) || MACHINE_RECONNECTING.test(trimmed)
-			? trimmed
+		return reason && message.trim()
+			? message.trim()
 			: NO_MACHINE;
 	}
 	if (
-		(code === "planner-busy" || code === "planner-starting" || code === "no-ai-account")
+		(code === "planner-busy" || code === "planner-starting" || code === "queue-full"
+			|| code === "no-ai-account")
 		&& message.trim()
 	) {
 		return message.trim();
@@ -126,7 +240,12 @@ export type OutboxAction =
 	/** Entries with these ids arrived: the server has them. */
 	| { kind: "seen"; ids: readonly string[] }
 	/** A whole transcript arrived: what is in it is no longer only ours, and what is not is gone. */
-	| { kind: "history"; ids: readonly string[] };
+	| { kind: "history"; ids: readonly string[] }
+	/**
+	 * Chat holds only what was said from `before` on (`TranscriptState.low`): a message the server has
+	 * that was said earlier is in a page not read, where it shows when read, and no longer here.
+	 */
+	| { kind: "older"; before: number };
 
 /** Whether `ids` hold this message: under the request id, or the id the server answered with. */
 function held(ids: ReadonlySet<string>, item: Outgoing): boolean {
@@ -178,6 +297,10 @@ export function outboxReducer(
 		case "history": {
 			let ids = new Set(action.ids);
 			return outbox.filter(item => !held(ids, item) && !item.acknowledged);
+		}
+		case "older": {
+			let kept = outbox.filter(item => !item.acknowledged || item.ts >= action.before);
+			return kept.length === outbox.length ? outbox : kept;
 		}
 	}
 }

@@ -50,7 +50,7 @@ import { refusedWhileBusy } from "./assistant-ui/send-stop";
 import type { DraftInputHandle } from "./draft-input";
 import type { CSSProperties } from "react";
 import { keepFormatPreference, readFormatPreference } from "./format-preference";
-import { bannerSlot } from "./banner-slot";
+import { bannerSlot, slotTone } from "./banner-slot";
 import { ConnectionBannerView } from "./connection-banner";
 import type { ConnectionBanner, TranscriptFacts } from "./connection-banner";
 import type { PlannerPresence } from "./planner-status";
@@ -58,6 +58,9 @@ import { refusedSentence } from "../machine-fix";
 import type { MachineFix } from "../machine-fix";
 import { silencesFailedSends } from "./connection-phase";
 import { ErrorState } from "./error-state";
+import { SessionStatusView } from "../session-status-view";
+import { machineLight, useMachineLight } from "../machine-light";
+import { useNowUntil } from "../now-until";
 import { QuietNote } from "./quiet-note";
 import { navigateTo } from "./navigate";
 import { PlannerPresenceContext } from "./presence";
@@ -65,6 +68,7 @@ import { localRows } from "./chronology";
 import {
 	AI_ACCOUNTS_LINK,
 	failureBanner,
+	failureWait,
 	refusedRetryView,
 	retryRefusal,
 	sendFailureView,
@@ -144,7 +148,10 @@ import { ResizeHandle } from "../resizable-pane";
 import { WorkspaceThreadContext } from "../workspace";
 import { THREAD_MIN } from "./threads/split-layout";
 import { initialThreadsState, threadsReducer } from "./threads/thread-model";
+import { LiveFrames } from "./live-frames";
 import { Transcript } from "./transcript";
+import { queuedActions } from "./queued-actions";
+import { useHistoryPages } from "./history-pages";
 
 let LazyThreadPanel = lazy(() => import("./threads/thread-panel"));
 import {
@@ -155,7 +162,8 @@ import {
 	silentRestart,
 	transcriptReducer,
 } from "./transcript-state";
-import type { TranscriptDecisions } from "./transcript";
+import type { QueuedActions, TranscriptDecisions } from "./transcript";
+import type { TranscriptAction } from "./transcript-state";
 import type { CardLink } from "../conversation-plan/links";
 import type { ExcerptCorrectionAction } from "../conversation-plan/analysis-overview";
 import type { ChatDestination } from "../conversation-plan/source";
@@ -173,6 +181,8 @@ import type { Wire as Socket } from "../wire";
 import type { ComposerModel } from "./use-model-choice";
 import type { PlannerPlace } from "./model-picker-state";
 import type { Typists } from "./typists";
+import type { RunnerOs } from "./os-chip";
+import type { SessionStatus } from "../session-status";
 
 export type ChatProps = {
 	/** The child document open beside this Chat, sent with a Planner message as its focus. */
@@ -223,8 +233,12 @@ export type ChatProps = {
 	decisions?: TranscriptDecisions;
 	researchOffers?: ResearchOfferControls;
 	sourceDestination?: ChatDestination;
+	/** The message `sourceDestination` names is shown, scrolled to and marked. */
+	onSourceShown?: (token: number) => void;
 	/** The document's running build, which Chat shows in a card under its transcript. */
 	build?: BuildRun;
+	/** Where the document's session stands while its build waits for a machine. */
+	placement?: SessionStatus;
 	/** Opens Build, where the running build's tasks are. */
 	onShowBuild?: () => void;
 	/**
@@ -245,9 +259,20 @@ export type ChatProps = {
 	banner?: ConnectionBanner;
 	/**
 	 * The document's machine as chopin's presence shows it, with the fix-it steps a refused message's
-	 * How to fix unfolds, and the machine button's choice to open from them.
+	 * How to fix unfolds.
 	 */
-	machine?: { presence?: PlannerPresence; fix?: MachineFix; choose?: () => void };
+	machine?: { presence?: PlannerPresence; fix?: MachineFix };
+	/**
+	 * Where the document's session runs: the strip on the composer (`status`, when there is something
+	 * to say), with Retry for a session that couldn't start, which asks for it again without a
+	 * message, and `onRefused`, told of a message refused because no machine holds the Planner.
+	 */
+	session?: {
+		status?: SessionStatus;
+		retryDisabled?: boolean;
+		onRetry?: () => void;
+		onRefused: () => void;
+	};
 	/**
 	 * Where the document's Planner is, as the room last said, whether or not the machine is named
 	 * yet: `starting` while the machine starts it (and has not said it can't), `attached` once it is
@@ -255,8 +280,28 @@ export type ChatProps = {
 	 * is offline, `none` with no machine. The composer's model pill waits for its models, or says why it can't, meanwhile.
 	 */
 	plannerPlace?: PlannerPlace;
+	/**
+	 * Where the server runs a pool, the document's runner as the room last said (`session:runner`):
+	 * its OS, which the composer's OS chip shows and `onChooseOs` changes until it is `fixed`, from
+	 * the document's first message on, and `onNewDocument` starts a document on the other. `phase`
+	 * is how far the machine its next launch uses has come, as the room said since the socket last
+	 * connected, which the light on the composer's edge follows while the session strip says so.
+	 */
+	runner?: {
+		os: RunnerOs;
+		fixed: boolean;
+		phase?: Session.Runner["phase"];
+		/** The person asked for the machine from this page, so the light may show for it. */
+		asked?: boolean;
+		onChooseOs: (os: RunnerOs) => void;
+		onNewDocument: (os: RunnerOs) => void;
+	};
 	/** What the transcript tells the banner: a reply running, its size, and whether it is current. */
 	onTranscript?: (facts: TranscriptFacts) => void;
+	/** Told when the person sends chopin a message: their own ask for the document's machine. */
+	onAsk?: () => void;
+	/** Told when the ask ends here: a refused send or a failed reply takes the strip's place. */
+	onAskEnded?: () => void;
 };
 
 /** How long a message the server turned down for a passing trouble is left before it is sent again. */
@@ -312,6 +357,18 @@ function restoreDraft(room: string, handle: string): ComposerDraft {
 	}
 }
 
+/**
+ * Whether the composer offers a document's saved points: to a writer, while it isn't archived, once
+ * its Planner has started on Linux, the one OS whose Planners keep saved points.
+ */
+export function offersSavedPoints(
+	runner: { os: RunnerOs; fixed: boolean } | undefined,
+	readonly: boolean | undefined,
+	archived: boolean | undefined,
+) {
+	return !!runner?.fixed && runner.os === "linux" && !readonly && !archived;
+}
+
 export function Chat(
 	{
 		active = true,
@@ -333,13 +390,19 @@ export function Chat(
 		decisions,
 		researchOffers,
 		sourceDestination,
+		onSourceShown,
 		people = [],
 		notice,
 		emptyNotice,
 		banner,
 		machine,
+		session,
+		placement,
 		plannerPlace,
+		runner,
 		onTranscript,
+		onAsk,
+		onAskEnded,
 		build,
 		onShowBuild,
 		onResearch,
@@ -353,9 +416,15 @@ export function Chat(
 		wire,
 	}: ChatProps,
 ) {
-	let [transcript, dispatchTranscript] = useReducer(transcriptReducer, initialTranscript);
+	let [transcript, applyTranscript] = useReducer(transcriptReducer, initialTranscript);
 	let { entries, turn } = transcript;
-	let [threadsState, dispatchThreads] = useReducer(threadsReducer, initialThreadsState);
+	let [threadsState, applyThreads] = useReducer(threadsReducer, initialThreadsState);
+	// Streamed text and tool reports wait for the next animation frame; anything else applied to the
+	// transcript or the threads applies what waits first (`LiveFrames`).
+	let [frames] = useState(
+		() => new LiveFrames({ transcript: applyTranscript, threads: applyThreads }),
+	);
+	let { transcript: dispatchTranscript, threads: dispatchThreads } = frames;
 	let workspaceThread = useContext(WorkspaceThreadContext);
 	let entriesRef = useRef(entries);
 	entriesRef.current = entries;
@@ -367,6 +436,14 @@ export function Chat(
 		dispatchThreads({ kind: "reset" });
 	}, [room]);
 
+	/**
+	 * The failed replies' messages this browser's account sent, as the server tells it alone; none
+	 * from a server that tells none, which is read by the login (`failureBanner`).
+	 */
+	let [yours, setYours] = useState<ReadonlySet<string>>();
+	let addYours = useCallback((requests: readonly string[] | undefined) => {
+		if (requests?.length) setYours(before => new Set([...before ?? [], ...requests]));
+	}, []);
 	let closeThread = useCallback(
 		(options?: { restoreFocus?: boolean }) => {
 			let closingRoot = openRootRef.current;
@@ -408,12 +485,15 @@ export function Chat(
 					rootId,
 					create: !readonly && !archived,
 				}).then(
-					opened => dispatchThreads({ kind: "opened", frame: opened }),
+					opened => {
+						addYours(opened.yours);
+						dispatchThreads({ kind: "opened", frame: opened });
+					},
 					() => {},
 				);
 			}
 		},
-		[wire, readonly, archived],
+		[wire, readonly, archived, addYours],
 	);
 
 	useEffect(() => {
@@ -506,10 +586,14 @@ export function Chat(
 	let [awaiting, setAwaiting] = useState(false);
 	let awaitingFiles = useRef(false);
 	let sending = submitting || held || awaiting;
-	let [sendError, setSendError] = useState<SendFailure & { code?: string }>();
+	let [sendError, setSendError] = useState<SendFailure & { code?: string; reason?: string }>();
 	// chopin's ephemeral row: a message to it it could not take, said to this person alone.
 	let [note, setNote] = useState<{ text: string; code: string; ts: number }>();
-	let noteRefusal = (failure: SendFailure & { code?: string }) => {
+	let noteRefusal = (failure: SendFailure & { code?: string; reason?: string }) => {
+		// A message refused is no ask: a start someone else asks for stays dark here.
+		onAskEnded?.();
+		// No machine will start the session, whatever the room has said of it yet.
+		if (failure.reason === "no-machine") session?.onRefused();
 		if (!refusedByChopin(failure.code)) return;
 		setNote({ text: failure.text, code: failure.code, ts: Math.floor(Date.now() / 1000) });
 	};
@@ -549,15 +633,23 @@ export function Chat(
 	// the same Wire. Only that transcript makes this composer current.
 	if (!connected) synchronized.current = undefined;
 	let transcriptReady = connected && synchronized.current === wire;
+	// A message the server took, said before every one Chat holds, shows in its page once read.
+	let low = transcript.low?.ts;
+	useEffect(() => {
+		if (low !== undefined && outbox.some(item => item.acknowledged && item.ts < low)) {
+			dispatchOutbox({ kind: "older", before: low });
+		}
+	}, [low, outbox]);
 	let reportTranscript = useRef(onTranscript);
 	reportTranscript.current = onTranscript;
 	useEffect(() => {
+		// Messages that arrived, not those held: a page of older ones read meanwhile is no news.
 		reportTranscript.current?.({
 			turn: turn?.id,
-			messages: entries.length,
+			messages: transcript.arrived ?? 0,
 			current: transcriptReady,
 		});
-	}, [turn?.id, entries.length, transcriptReady]);
+	}, [turn?.id, transcript.arrived, transcriptReady]);
 	// The document says when the connection is lost; Chat only holds back what it cannot send.
 	let connectionNotice = useConnectionNotice(!connected, wire?.restarting);
 	let quietRestart = useRef(false);
@@ -569,7 +661,10 @@ export function Chat(
 	);
 	// The failure notice a Retry was pressed for, and the server's words when it refused one.
 	let [retried, setRetried] = useState<{ entry: string; refusal?: RetryRefusal }>();
-	let failed = failureBanner(entries, turn, handle);
+	// A reply whose model's provider asked to wait shows again as that wait ends, with Retry free.
+	let now = useNowUntil(failureWait(entries));
+	// A reply its machine's dropped connection cut off is told, with Retry, once the Planner is back.
+	let failed = failureBanner(entries, turn, handle, now, plannerPlace, yours);
 	let sendBanner = shownSend ? sendFailureView(shownSend, shownSend.code) : undefined;
 	// Retry runs the same message's turn again: nothing new is sent, and the failed attempt leaves
 	// the transcript for everyone (`chat:removed`) as the turn starts.
@@ -589,6 +684,7 @@ export function Chat(
 		}
 		: undefined;
 	let retrying = !!failed && retried?.entry === failed.entry && retried.refusal === undefined;
+	let strip = session?.status;
 	let failedView = failed
 		&& refusedRetryView(failed, retried?.entry === failed.entry ? retried.refusal : undefined);
 	// Only a banner that says why a send could not go gives a refused message's line its quiet;
@@ -688,8 +784,18 @@ export function Chat(
 		[transcript, transcriptReady, quiet],
 	);
 	let completedWork = useMemo(
-		() => shownWork(transcript.completedWork, settledWork),
-		[transcript.completedWork, settledWork],
+		() => shownWork(transcript, settledWork),
+		[transcript.completedWork, transcript.entries, settledWork],
+	);
+	// Chat's older entries, a page at a time: back to a message a decision cites, and as the reader
+	// nears the top of what is held.
+	let sourceTarget = sourceDestination?.source.messageId;
+	let pages = useHistoryPages(
+		wire,
+		transcript,
+		dispatchTranscript,
+		transcriptReady,
+		sourceTarget,
 	);
 	// `#` and `@` both open at the caret; the one typed nearer to it is the one being written.
 	let hashed = referencesEnabled && composerReady && !submitting
@@ -802,13 +908,12 @@ export function Chat(
 
 	useEffect(() => {
 		if (!wire) return;
-		// History seeds `seen`; only later message frames are arrivals.
+		// History seeds `seen`; only later message frames are arrivals. One the history's sequence
+		// covers was said before it, in an older page than it held.
 		let loaded = false;
 		let seen = new Set<string>();
-		let response = (agent: boolean, value: string) => {
-			if (!agent || !value.trim()) return;
-			dispatchTranscript({ kind: "responded" });
-		};
+		let said: number | undefined;
+		let responded: TranscriptAction = { kind: "responded" };
 
 		// Streaming arrives as deltas against an entry already in the list, so
 		// the reducer here has to be additive rather than replacing.
@@ -817,13 +922,16 @@ export function Chat(
 				loaded = true;
 				synchronized.current = wire;
 				seen = new Set(frame.entries.map(entry => entry.id));
+				said = frame.seq;
 				dispatchTranscript({
 					kind: "history",
 					entries: frame.entries,
 					turn: frame.turn,
 					...(frame.seq === undefined ? {} : { seq: frame.seq }),
+					...(frame.more ? { more: true } : {}),
 				});
 				dispatchOutbox({ kind: "history", ids: frame.entries.map(entry => entry.id) });
+				setYours(frame.yours ? new Set(frame.yours) : undefined);
 				dispatchIntents({ kind: "history", entries: frame.entries, handle });
 				setBusy(frame.busy);
 				reportedBusy.current = frame.busy;
@@ -840,7 +948,9 @@ export function Chat(
 				});
 			}),
 			wire.on<Wire.Message>("chat:message", frame => {
-				if (loaded && !seen.has(frame.entry.id)) {
+				let earlier = said !== undefined && frame.entry.seq !== undefined
+					&& frame.entry.seq <= said;
+				if (loaded && !seen.has(frame.entry.id) && !earlier) {
 					activity.current?.({
 						type: "message",
 						busy: reportedBusy.current,
@@ -850,17 +960,23 @@ export function Chat(
 				seen.add(frame.entry.id);
 				dispatchTranscript({ kind: "message", entry: frame.entry });
 				dispatchOutbox({ kind: "seen", ids: [frame.entry.id] });
-				response(frame.entry.author.kind === "agent", frame.entry.text);
+				if (frame.entry.author.kind === "agent" && frame.entry.text.trim()) {
+					dispatchTranscript(responded);
+				}
 			}),
+			wire.on<Wire.Yours>("chat:yours", frame => addYours(frame.requests)),
 			wire.on<Wire.Removed>("chat:removed", frame => {
 				dispatchTranscript({ kind: "removed", ids: frame.ids });
 			}),
 			wire.on<Wire.Reactions>("chat:reactions", frame => {
-				dispatchTranscript({
-					kind: "reactions",
+				let seq = frame.reactionsSeq === undefined ? {} : { reactionsSeq: frame.reactionsSeq };
+				dispatchTranscript({ kind: "reactions", id: frame.id, reactions: frame.reactions, ...seq });
+				// A thread open on a message older than the pages read shows them on its root too.
+				dispatchThreads({
+					kind: "root-reactions",
 					id: frame.id,
 					reactions: frame.reactions,
-					...(frame.reactionsSeq === undefined ? {} : { reactionsSeq: frame.reactionsSeq }),
+					...seq,
 				});
 				dispatchIntents({
 					kind: "settle",
@@ -873,18 +989,8 @@ export function Chat(
 						: {}),
 				});
 			}),
-			wire.on<Wire.Delta>("chat:delta", frame => {
-				dispatchTranscript({
-					kind: "delta",
-					id: frame.id,
-					text: frame.text,
-					...(frame.at === undefined ? {} : { at: frame.at }),
-				});
-				response(true, frame.text);
-			}),
-			wire.on<Wire.Tool>("chat:tool", frame => {
-				dispatchTranscript({ kind: "tool", entryId: frame.entry, activity: frame.activity });
-			}),
+			wire.on<Wire.Delta>("chat:delta", frame => frames.delta(frame)),
+			wire.on<Wire.Tool>("chat:tool", frame => frames.tool(frame)),
 			wire.on<Wire.State>("chat:state", frame => {
 				let working = frame.busy && !frame.turn?.quiet;
 				if (
@@ -917,7 +1023,10 @@ export function Chat(
 						rootId: openRootRef.current,
 						create: false,
 					}).then(
-						opened => dispatchThreads({ kind: "opened", frame: opened }),
+						opened => {
+							addYours(opened.yours);
+							dispatchThreads({ kind: "opened", frame: opened });
+						},
 						() => {},
 					);
 				}
@@ -936,7 +1045,7 @@ export function Chat(
 						working: reportedWorking.current,
 					});
 				}
-				dispatchThreads({ kind: "in-thread", frame });
+				frames.inThread(frame);
 			}),
 			wire.on<Wire.CompactionState>("chat:compaction", frame => {
 				dispatchThreads({ kind: "top-compaction", frame });
@@ -945,6 +1054,8 @@ export function Chat(
 
 		return () => {
 			for (let unsubscribe of off) unsubscribe();
+			// What this socket sent is applied before the next socket's frames, and never after.
+			frames.flush();
 		};
 	}, [wire, room]);
 
@@ -1093,6 +1204,7 @@ export function Chat(
 				// says Sending until the server has it. A machine that is away, or a turn that cannot
 				// take it, refuses it and puts the draft back so nothing typed is lost.
 				setSendError(undefined);
+				onAsk?.();
 				dispatchOutbox({
 					kind: "add",
 					item: {
@@ -1133,6 +1245,7 @@ export function Chat(
 		keepDraft(room, handle, submitted);
 		setSubmitting(true);
 		setSendError(undefined);
+		if (agent && (addressesPlanner(payload) || alone)) onAsk?.();
 
 		if (!agent && addressesPlanner(payload)) {
 			setUnanswered(current => ({
@@ -1167,6 +1280,7 @@ export function Chat(
 				let failure = {
 					...sendFailure(error),
 					...(error instanceof WireRefusal && error.code ? { code: error.code } : {}),
+					...(error instanceof WireRefusal && error.reason ? { reason: error.reason } : {}),
 				};
 				setSendError(failure);
 				noteRefusal(failure);
@@ -1233,11 +1347,20 @@ export function Chat(
 					setHistoryKey(current => current + 1);
 					pendingCaret.current = restored.text.length;
 					if (next.attachments?.length) filesRef.current.restore(next.attachments);
-					let failure = { ...sendFailure(error), ...(error.code ? { code: error.code } : {}) };
+					let failure = {
+						...sendFailure(error),
+						...(error.code ? { code: error.code } : {}),
+						...(error.reason ? { reason: error.reason } : {}),
+					};
 					setSendError(failure);
 					noteRefusal(failure);
 				} else {
-					dispatchOutbox({ kind: "refuse", id, reason: refusalText(error.code, error.message) });
+					onAskEnded?.();
+					dispatchOutbox({
+						kind: "refuse",
+						id,
+						reason: refusalText(error.code, error.message, error.reason),
+					});
 				}
 			},
 		).finally(() => {
@@ -1249,6 +1372,21 @@ export function Chat(
 	// A message the server refused is dropped from here: the server never kept it.
 	let deleteMessage = useCallback((id: string) => dispatchOutbox({ kind: "drop", id }), []);
 	let retryMessage = useCallback((id: string) => dispatchOutbox({ kind: "again", id }), []);
+	// One's own message waiting in line for the Planner: its words change in place, or it leaves the
+	// line, and the room hears of it from the server (the entry again, or `chat:removed`).
+	let queueActions = useMemo<QueuedActions | undefined>(() =>
+		wire
+			? queuedActions(wire, text =>
+				// A new message with the same words, through the outbox as any other.
+				dispatchOutbox({
+					kind: "add",
+					item: {
+						payload: { requestId: crypto.randomUUID(), text, to: "planner", references: [] },
+						handle,
+						ts: Math.floor(Date.now() / 1000),
+					},
+				}))
+			: undefined, [wire, handle]);
 	let savedIds = useMemo(() => new Set(entries.map(entry => entry.id)), [entries]);
 	let latestEntries = useRef(entries);
 	latestEntries.current = entries;
@@ -1280,7 +1418,7 @@ export function Chat(
 							emoji,
 							on,
 							seq,
-							text: refusalText(error.code, error.message),
+							text: refusalText(error.code, error.message, error.reason),
 						});
 					}
 				},
@@ -1305,10 +1443,11 @@ export function Chat(
 
 	// Stop pressed during a blip is sent once it is over, or never.
 	let heldControl = useRef<"chat:abort">(undefined);
-	let control = (kind: "chat:abort") => {
-		if (wire?.connected) wire.send(kind);
-		else heldControl.current = kind;
-	};
+	let control = (kind: "chat:abort") =>
+		frames.stop(() => {
+			if (wire?.connected) wire.send(kind);
+			else heldControl.current = kind;
+		});
 	useEffect(() => {
 		if (connectionNotice !== "none") heldControl.current = undefined;
 		else if (connected && heldControl.current && wire?.connected) {
@@ -1459,6 +1598,24 @@ export function Chat(
 		!!sendBanner && !refusedByChopin(shownSend?.code),
 		!!failed,
 		!readonly && !archived,
+		!!agent && !!strip,
+	);
+	// The light on the composer's edge: only while the strip it stands beside is drawn, so the words
+	// say what the light shows, and out the moment the strip warns, fails or goes. A refused send or
+	// a failed reply in the strip's place is a failure: the light goes out without the ready ring.
+	// A refused send or a failed reply ends the ask, so a start someone else asks for stays dark here.
+	let askFailed = !!runner?.asked && (slot.lead === "send" || slot.lead === "failure");
+	useEffect(() => {
+		if (askFailed) onAskEnded?.();
+	}, [askFailed, onAskEnded]);
+	let light = useMachineLight(
+		machineLight({
+			phase: runner?.phase,
+			tone: slotTone(slot, strip),
+			arrived: plannerPlace === "attached",
+			connected,
+			asked: !!runner?.asked,
+		}),
 	);
 	let leadNode = slot.lead === "send" && sendBanner
 		? (
@@ -1479,9 +1636,19 @@ export function Chat(
 				kind={failedView.kind}
 				link={failedView.link}
 				onRetry={retryTurn}
-				retryDisabled={!composerReady}
+				retryDisabled={!composerReady || failedView.retryAt !== undefined}
 				retrying={retrying}
 				title={failedView.title}
+			/>
+		)
+		: slot.lead === "session" && strip
+		? (
+			<SessionStatusView
+				density="strip"
+				id={bannerId}
+				onRetry={session?.onRetry}
+				retryDisabled={!composerReady || session?.retryDisabled}
+				status={strip}
 			/>
 		)
 		: undefined;
@@ -1535,9 +1702,13 @@ export function Chat(
 							value,
 						})}
 					onClose={closeThread}
+					onStop={() =>
+						frames.stop(() => wire?.send("chat:abort", { thread: openThreadView.rootId }))}
 					people={people}
+					plannerPlace={plannerPlace}
 					readonly={readonly}
 					root={entries.find(entry => entry.id === openThreadView.rootId)}
+					yours={yours}
 					referencesEnabled={referencesEnabled}
 					repository={repository}
 					room={room}
@@ -1606,7 +1777,6 @@ export function Chat(
 	// The room builds the steps anew with each of its renders; the row is kept the same element while
 	// they say the same, so the memoized transcript is not rendered again for it.
 	let noteFixWords = noteFix ? JSON.stringify(noteFix) : "";
-	let steadyChoose = useSteadyCallback(machine?.choose);
 	let noteRow = useMemo(
 		() =>
 			note && {
@@ -1616,7 +1786,6 @@ export function Chat(
 					<QuietNote
 						fix={noteFix}
 						link={noteLink}
-						onChoose={steadyChoose}
 						onNavigate={navigateTo}
 						text={noteFix ? refusedSentence(noteFix) : note.text}
 						ts={note.ts}
@@ -1624,7 +1793,7 @@ export function Chat(
 				),
 			},
 		// oxlint-disable-next-line react-hooks/exhaustive-deps -- noteFix is compared by its words
-		[note, noteFixWords, steadyChoose],
+		[note, noteFixWords],
 	);
 	let transcriptView = (
 		<Transcript
@@ -1650,12 +1819,17 @@ export function Chat(
 				: undefined}
 			researchOffers={steadyResearchOffers}
 			sourceDestination={sourceDestination}
+			onSourceShown={onSourceShown}
 			threads={transcriptThreads}
 			entries={shownEntries}
+			older={!!transcript.older}
+			settled={pages.settled}
+			onOlder={pages.older}
 			onDelete={deleteMessage}
 			onReact={reactTo}
 			reactionIntents={intents}
 			onRetry={retryMessage}
+			queue={queueActions}
 			quietFailures={quietFailures}
 			completedWork={completedWork}
 			suspendedWork={suspendedWork}
@@ -1727,7 +1901,7 @@ export function Chat(
 
 			{build && (
 				<div className="chat-runs flex shrink-0 flex-col px-2.5 pb-2" data-chat-runs="">
-					<BuildCard build={build} onShowBuild={onShowBuild} />
+					<BuildCard build={build} onShowBuild={onShowBuild} placement={placement} />
 				</div>
 			)}
 
@@ -1738,6 +1912,21 @@ export function Chat(
 				agent={!!agent}
 				alone={alone}
 				model={pillModel}
+				// A choice is sent over HTTP and heard back on the socket, so the chip waits only while the
+				// page says the connection is gone, never through a deploy's hand-over.
+				os={runner && !readonly && !archived
+					? {
+						os: runner.os,
+						fixed: runner.fixed,
+						disabled: connectionNotice !== "none",
+						onChoose: runner.onChooseOs,
+						onNewDocument: runner.onNewDocument,
+					}
+					: undefined}
+				light={light}
+				savedPoints={offersSavedPoints(runner, readonly, archived)
+					? { document: room, disabled: connectionNotice !== "none" }
+					: undefined}
 				chopin={agent ? { disabled: !draftable || sending, onAsk: askChopin } : undefined}
 				banner={leadNode
 					? { id: bannerId, node: leadNode, invalid: slot.lead === "send" }

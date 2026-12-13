@@ -2,17 +2,19 @@
  * The Planner's `create_document`: a new top-level document, in the same repository and base
  * branch as the one whose turn asked, with its own Chat, Decisions and Planner session.
  *
- * The person whose message drives the turn is the creator. Their own browser login is asked
- * again for write access to the repository, as `chat:send` is; the Planner's credential never
- * authorizes a new document by itself. A retried call with the same key returns the document the
- * first call made, from the base that call recorded, and creates and starts nothing; it only posts
- * the Chat line if the first call could not save it. A document is stored, with the creating
- * document's model choice, before its Chat line, the sidebar or its own Planner hear of it.
+ * The person the turn is a request of is the creator: whoever's message drives it, or whose saved
+ * Decision answer it acts on. Their own browser login is asked again for write access to the
+ * repository, as `chat:send` is; the Planner's credential never authorizes a new document by
+ * itself. A retried call with the same key returns the document the first call made, from the
+ * base that call recorded, and creates and starts nothing; it only posts the Chat line if the first
+ * call could not save it. A document is stored, with the creating document's model choice, before
+ * its Chat line, the sidebar or its own Planner hear of it.
  */
 import { deterministicChannelId } from "../channels/id";
 import { BRIEF, prepare } from "../mcp/create";
 import { MAX_TITLE_LENGTH } from "../channels/title";
 
+import type { RunnerOs } from "@chopin/protocol/pool-size";
 import type { AuthenticatedSession } from "../auth/session";
 import type { HostedRepository } from "./repository";
 import type { InvokePlannerError } from "../mcp";
@@ -25,13 +27,42 @@ import type { Issue } from "@chopin/dialect";
 export const MAX_INSTRUCTION_BYTES = 64 * 1_024;
 const KEY = /^[A-Za-z0-9_-]{8,64}$/;
 
+/** What `create_document` and `orchestrate` say in a turn no person asked for. */
+export const MEMBER_REQUEST_REQUIRED = {
+	create: "Only a turn a person asked for in Chat or by answering a Decision can create documents.",
+	orchestrate: "Only a turn a person asked for in Chat or by answering a Decision can work with "
+		+ "created documents.",
+};
+
 export type NewDocumentArguments = {
 	idempotencyKey: string;
 	title: string;
 	brief: Brief;
 	document: string;
 	instruction?: string;
+	/** The OS its Planner runs on, fixed from its creation. Absent: Linux. */
+	os?: RunnerOs;
 };
+
+/** What every tool that makes a Planner, or sets what one needs, says of its OS. */
+export const OS_PER_PLANNER = "Each Planner runs on one OS, chosen when its document is created "
+	+ "(`os`: linux, the default, or windows), and it never changes after.";
+
+/** The OS a new document's Planner runs on, as each tool that creates one takes it. */
+export const OS_SCHEMA = {
+	type: "string",
+	enum: ["linux", "windows"],
+	default: "linux",
+	description: "The OS this document's Planner runs on: linux (the default) or windows. It is "
+		+ "fixed from creation; another OS needs another document.",
+};
+
+/** A tool's `os` argument, checked: absent is Linux. Throws a sentence the model can act on. */
+export function osArgument(value: unknown): RunnerOs {
+	if (value === undefined || value === "linux") return "linux";
+	if (value === "windows") return "windows";
+	throw new Error('os must be "linux" or "windows"');
+}
 
 export const NEW_DOCUMENT_SCHEMA = {
 	type: "object",
@@ -56,6 +87,7 @@ export const NEW_DOCUMENT_SCHEMA = {
 			description: "Optional. What the new document's own Planner should do first. It is posted "
 				+ "in the new document's Chat as the requesting person's message and starts its turn.",
 		},
+		os: OS_SCHEMA,
 	},
 	required: ["idempotencyKey", "title", "brief", "document"],
 	additionalProperties: false,
@@ -67,7 +99,7 @@ export function newDocumentArguments(raw: unknown): NewDocumentArguments {
 		throw new Error("create_document arguments must be an object");
 	}
 	let args = raw as Record<string, unknown>;
-	let allowed = new Set(["idempotencyKey", "title", "brief", "document", "instruction"]);
+	let allowed = new Set(["idempotencyKey", "title", "brief", "document", "instruction", "os"]);
 	let unknown = Object.keys(args).find(key => !allowed.has(key));
 	if (unknown) throw new Error(`create_document does not take \`${unknown}\``);
 	if (typeof args.idempotencyKey !== "string" || !KEY.test(args.idempotencyKey)) {
@@ -84,12 +116,14 @@ export function newDocumentArguments(raw: unknown): NewDocumentArguments {
 		&& (typeof args.instruction !== "string" || !args.instruction.trim()
 			|| Buffer.byteLength(args.instruction, "utf8") > MAX_INSTRUCTION_BYTES)
 	) throw new Error("instruction must be non-empty text of at most 64 KiB");
+	let os = osArgument(args.os);
 	return {
 		idempotencyKey: args.idempotencyKey,
 		title: args.title,
 		brief: args.brief as Brief,
 		document: args.document,
 		...(typeof args.instruction === "string" ? { instruction: args.instruction } : {}),
+		...(os === "windows" ? { os } : {}),
 	};
 }
 
@@ -241,6 +275,7 @@ export async function createNewDocument(
 			repository,
 			modelChoice: () => deps.modelChoice(sourceId, creator.userId),
 			createdFrom: sourceId,
+			os: args.os ?? "linux",
 			...(request.signal ? { signal: request.signal } : {}),
 		},
 		prepared.input,
@@ -299,6 +334,8 @@ export async function createNewDocument(
 			user: { id: login.user.id, login: login.user.login, avatarUrl: login.user.avatarUrl },
 			session: login,
 			instruction: args.instruction,
+			// Sent by this document, not typed in the new one: an instruction from here may stop its turn.
+			orchestrated: { source: source.id, from: source.title },
 		});
 	} catch (err) {
 		console.error("[chat] a new document's first instruction failed:", err);

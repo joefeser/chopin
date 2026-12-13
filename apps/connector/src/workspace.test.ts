@@ -14,12 +14,12 @@ import { join } from "node:path";
 import { existsSync, writeFileSync as writeFileSyncNow } from "node:fs";
 import {
 	connectors,
-	endWorkspace,
 	git,
+	holds,
 	lockWorkspace,
 	prepareWorkspace,
 	processStart,
-	pruneRuns,
+	startFailures,
 	stateDirectory,
 	workspace,
 } from "./workspace";
@@ -31,7 +31,7 @@ test.skipIf(process.platform === "win32")(
 		// As on a machine whose ~/.local is a link to another disk.
 		let scratch = await realpath(await mkdtemp(join(tmpdir(), "chopin-linked-state-")));
 		let saved = Object.fromEntries(
-			["CHOPIN_HOME", "CHOPIN_CONNECTOR_STATE_DIR", "XDG_STATE_HOME"].map(name => [
+			["CHOPIN_HOME", "XDG_STATE_HOME"].map(name => [
 				name,
 				process.env[name],
 			]),
@@ -43,10 +43,9 @@ test.skipIf(process.platform === "win32")(
 			let real = join(scratch, "disk", ".local", "state", "chopin", "connector");
 			// The default, under XDG_STATE_HOME, before the connector made it.
 			delete process.env.CHOPIN_HOME;
-			delete process.env.CHOPIN_CONNECTOR_STATE_DIR;
 			process.env.XDG_STATE_HOME = join(scratch, "home", ".local", "state");
 			expect(stateDirectory()).toBe(real);
-			// --base-dir, once it is there.
+			// CHOPIN_HOME, once it is there.
 			process.env.CHOPIN_HOME = join(scratch, "home", ".local", "state", "chopin", "connector");
 			await mkdir(process.env.CHOPIN_HOME, { recursive: true });
 			expect(stateDirectory()).toBe(real);
@@ -86,7 +85,7 @@ test("isolates exact source and allows an authorized retry without executing an 
 			source: { repositoryId: "r", repository: info.repository, commit: info.commit },
 		};
 		let prepared = await prepareWorkspace(root, state, input);
-		// No worktree is made on the host: the run's microVM clones the checkout's git directory.
+		// No worktree is made on the host: the run's sandbox clones the checkout's git directory.
 		expect(prepared.source).toBe(await realpath(join(root, ".git")));
 		expect(prepared.commit).toBe(info.commit);
 		expect(existsSync(prepared.path)).toBe(false);
@@ -243,6 +242,24 @@ test("on macOS and Windows a process's start time is read through the runner", a
 	expect(await processStart("win32", run)(4242)).toEqual({ id: filetime, at });
 	expect(calls.at(-1)).toContain("powershell.exe -NoProfile -NonInteractive -Command ");
 	expect(calls.at(-1)).toContain("Get-Process -Id 4242");
+	expect(calls.at(-1)).toContain("ChopinProcStart");
+	expect(calls.at(-1)).not.toContain('"');
+	// Falls back to SYSTEMROOT when SystemRoot is unset.
+	let prevSystemRoot = process.env.SystemRoot;
+	let prevUpperRoot = process.env.SYSTEMROOT;
+	try {
+		delete process.env.SystemRoot;
+		process.env.SYSTEMROOT = "D:\\WinUpper";
+		await processStart("win32", run)(4242);
+		expect(calls.at(-1)).toStartWith(
+			"D:\\WinUpper\\System32\\WindowsPowerShell\\v1.0\\powershell.exe ",
+		);
+	} finally {
+		if (prevSystemRoot === undefined) delete process.env.SystemRoot;
+		else process.env.SystemRoot = prevSystemRoot;
+		if (prevUpperRoot === undefined) delete process.env.SYSTEMROOT;
+		else process.env.SYSTEMROOT = prevUpperRoot;
+	}
 	// No answer, as for a process that is gone, is no start time.
 	answer = "";
 	expect(await processStart("darwin", run)(4242)).toBeUndefined();
@@ -270,8 +287,10 @@ test("lists the connectors running for a state directory, and those whose proces
 	let state = await mkdtemp(join(tmpdir(), "chopin-state-"));
 	try {
 		expect(await connectors(join(state, "missing"))).toEqual([]);
-		let planners = ["https://chopin.example/d/one"];
-		let release = await lockWorkspace("/fixture/served", state, { service: true, planners });
+		let release = await lockWorkspace("/fixture/served", state, {
+			service: true,
+			plannerCommand: true,
+		});
 		let child = Bun.spawn(["true"]);
 		await child.exited;
 		await writeFile(
@@ -282,17 +301,17 @@ test("lists the connectors running for a state directory, and those whose proces
 		await writeFile(join(state, "machine.json.lock"), JSON.stringify({ pid: process.pid }));
 		await writeFile(join(state, `${"b".repeat(64)}.lock`), "");
 		let listed = await connectors(state);
-		expect(listed.sort((a, b) => (a.root ?? "").localeCompare(b.root ?? ""))).toEqual([
-			{ pid: child.pid, root: "/fixture/crashed", running: false, service: false },
+		expect(listed.sort((a, b) => Number(a.running) - Number(b.running))).toEqual([
+			{ pid: child.pid, running: false, service: false },
 			{
 				pid: process.pid,
-				root: "/fixture/served",
 				running: true,
 				service: true,
-				planners,
+				plannerCommand: true,
 				version: VERSION,
 				protocol: CONNECTOR_PROTOCOL,
 				started: expect.any(Number),
+				pool: true,
 			},
 		]);
 		await release();
@@ -301,73 +320,39 @@ test("lists the connectors running for a state directory, and those whose proces
 	}
 });
 
-test("retention keeps the most recent finished runs, never one running or queued, nor a Planner's folder, and removes an earlier release's worktrees", async () => {
-	let root = await mkdtemp(join(tmpdir(), "chopin-keep-root-"));
-	let state = await mkdtemp(join(tmpdir(), "chopin-keep-state-"));
+test("a run's agent that starts clears failures from before it began, never one of a run that went beside it", async () => {
+	let directory = await mkdtemp(join(tmpdir(), "chopin-failures-"));
+	let release = await lockWorkspace(directory, directory);
 	try {
-		git(root, "init");
-		git(root, "config", "user.name", "Fixture");
-		git(root, "config", "user.email", "fixture@example.test");
-		git(root, "remote", "add", "origin", "https://github.com/octo-org/score.git");
-		await writeFile(join(root, "file.txt"), "base");
-		git(root, "add", ".");
-		git(root, "commit", "-m", "base");
-		let commit = git(root, "rev-parse", "HEAD");
-		let source = { repositoryId: "R_1", repository: "octo-org/score", commit };
-		let prepare = (id: string) => prepareWorkspace(root, state, { id, source });
-		let runs = join(state, "runs");
-
-		// A run of an earlier release, which worked in a worktree on the host, and a connector that
-		// crashed mid-run left unfinished.
-		let crashed = await prepare("crashed");
-		git(root, "worktree", "add", "--detach", crashed.path, commit);
-		let gone = Bun.spawn(["true"]);
-		await gone.exited;
-		let journal = JSON.parse(await readFile(crashed.journalPath, "utf8"));
-		await writeFile(crashed.journalPath, JSON.stringify({ ...journal, pid: gone.pid }));
-		// Its GitHub token, in its folder of tokens, which a run that ended would have deleted.
-		await mkdir(join(runs, "crashed.tokens"));
-		await writeFile(join(runs, "crashed.tokens", "github"), "ghu_left\n", { mode: 0o600 });
-		// This connector's run in progress, then one it accepted but has yet to start.
-		await prepare("running");
-		await writeFile(
-			join(runs, "queued.json"),
-			JSON.stringify({
-				id: "queued",
-				state: "accepted",
-				pid: process.pid,
-				processStart: (await processStart()(process.pid))!.id,
-			}),
-		);
-		for (let id of ["a", "b", "c", "d"]) {
-			await endWorkspace(await prepare(id));
-			await mkdir(join(runs, `${id}.tokens`));
-			await Bun.sleep(5);
-		}
-		let planner = join(state, "planners", "octo-org", "score", "D_1");
-		await mkdir(planner, { recursive: true });
-		await writeFile(`${planner}.disk`, "the Planner's disk");
-
-		// 0 keeps every run.
-		expect(await pruneRuns(state, 0)).toEqual([]);
-		expect((await pruneRuns(state, 2)).sort()).toEqual(["a", "b", "crashed"]);
-		expect((await readdir(runs)).sort()).toEqual([
-			"c.json",
-			"c.tokens",
-			"d.json",
-			"d.tokens",
-			"queued.json",
-			"running.json",
-		]);
-		// The earlier release's worktree is gone, and git no longer lists it.
-		let listed = git(root, "worktree", "list", "--porcelain").split("\n")
-			.filter(line => line.startsWith("worktree "));
-		expect(listed).toHaveLength(1);
-		expect(existsSync(`${planner}.disk`)).toBe(true);
-		// The oldest kept goes next; the run in progress never does.
-		expect(await pruneRuns(state, 1)).toEqual(["c"]);
+		let failures = startFailures(directory, directory);
+		let shown = async () =>
+			((await connectors(directory))[0]?.failures ?? []).map(failure =>
+				failure.run ?? failure.document
+			);
+		await failures.failed({ kind: "agent", run: "r1", how: "exit 1", at: 100 });
+		await failures.failed({ kind: "agent", run: "r2", how: "exit 1", at: 300 });
+		await failures.failed({ kind: "planner", document: "D_1", how: "exit 2", at: 50 });
+		expect(await shown()).toEqual(["r1", "r2", "D_1"]);
+		// A run that began at 200 started: r1 failed before it, r2 beside it, and Planners aren't runs.
+		await failures.ran(200);
+		expect(await shown()).toEqual(["r2", "D_1"]);
+		await failures.started("D_1");
+		await failures.ran(400);
+		expect(await shown()).toEqual([]);
 	} finally {
-		await rm(root, { recursive: true, force: true });
-		await rm(state, { recursive: true, force: true });
+		await release();
+		await rm(directory, { recursive: true, force: true });
 	}
 });
+
+test.if(process.platform === "win32")(
+	"on Windows, processStart reads SYSTEM processes so PID reuse never wedges a stale lock",
+	async () => {
+		let probe = processStart("win32");
+		let systemStart = await probe(4);
+		expect(systemStart).toBeDefined();
+		expect(systemStart!.id).toMatch(/^\d+$/);
+		expect(await holds({ pid: 4, processStart: "1", started: 1 }, probe)).toBe(false);
+		expect(await holds({ pid: 4, processStart: systemStart!.id, started: 1 }, probe)).toBe(true);
+	},
+);

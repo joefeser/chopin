@@ -1,4 +1,4 @@
-import { createContext, useContext, useId, useState } from "react";
+import { createContext, useContext, useId, useLayoutEffect, useRef, useState } from "react";
 import { ChevronIcon, ScribbleIcon } from "@chopin/icons";
 import { MotionDisclosure } from "@chopin/editor";
 
@@ -52,16 +52,33 @@ export function TraceIcon({ children }: { children: ReactNode }) {
 	);
 }
 
-/** A pen line that writes itself and wipes away while work runs. */
+/** Counts `host`'s stroke from the page's own start, so every scribble keeps the page's time. */
+function keepPageTime(host: Element) {
+	for (let animation of host.getAnimations({ subtree: true })) animation.startTime = 0;
+}
+
+/**
+ * A pen line that writes itself and wipes away while work runs. Every one keeps the page's time,
+ * so one drawn again (as a turn's work moves to the message that holds its calls) carries on its
+ * stroke where it was rather than starting it over. One drawn in a pane that is hidden has no
+ * stroke yet; it takes the page's time as its stroke starts, once the pane is shown.
+ */
 export function TraceScribble() {
+	let host = useRef<HTMLSpanElement>(null);
+	useLayoutEffect(() => keepPageTime(host.current!), []);
 	return (
-		<span className="trace-scribble" data-slot="trace-scribble">
+		<span
+			className="trace-scribble"
+			data-slot="trace-scribble"
+			onAnimationStart={event => keepPageTime(event.currentTarget)}
+			ref={host}
+		>
 			<ScribbleIcon size={16} />
 		</span>
 	);
 }
 
-/** `enter` plays a short rise when the title's `key` changes. */
+/** `enter` plays a short rise as the title is drawn, so when its `key` changes; only its first value counts. */
 export function TraceTitle(
 	{ children, enter = false, wrap = false }: {
 		children: ReactNode;
@@ -69,10 +86,11 @@ export function TraceTitle(
 		wrap?: boolean;
 	},
 ) {
+	let [entering] = useState(enter);
 	return (
 		<span
 			className="trace-title"
-			data-enter={enter || undefined}
+			data-enter={entering || undefined}
 			data-slot="trace-title"
 			data-wrap={wrap || undefined}
 		>

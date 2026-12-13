@@ -15,7 +15,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { createHeadlessEditor } from "@lexical/headless";
 import { createYjsBinding, syncLexicalUpdateToYjs } from "@lexical/yjs";
-import { $getRoot, $isElementNode, $isParagraphNode, $isTextNode } from "lexical";
+import { $getNodeByKey, $getRoot, $isElementNode, $isParagraphNode, $isTextNode } from "lexical";
 import * as Y from "yjs";
 
 import { importPlan, registry } from "@chopin/dialect";
@@ -26,6 +26,7 @@ import { ThreadStore } from "./threads";
 import type { Binding, Provider } from "@lexical/yjs";
 import type { LexicalEditor, LexicalNode } from "lexical";
 import type { Comment, Plan } from "@chopin/protocol";
+import type { Points } from "./passage";
 
 const REGISTRY = registry();
 
@@ -137,6 +138,69 @@ function anchor(editor: LexicalEditor, binding: Binding, index: number): Plan.An
 		position: encode(Y.encodeRelativePosition(Y.createRelativePositionFromTypeIndex(type, 0, -1))),
 		digest: `sha256:${index}`,
 	};
+}
+
+/** The parts of a collab text node a position needs, named structurally as the server names them. */
+type CollabText = { _parent?: { getSharedType(): unknown }; getOffset(): number };
+
+/** A subject on `quote` in block `index`, its positions minted the way the server mints them. */
+function phrase(
+	editor: LexicalEditor,
+	binding: Binding,
+	index: number,
+	quote: string,
+): Plan.Passage {
+	let block = blocks(editor)[index]!;
+	let mark = (at: number) => {
+		let found: { key: string; offset: number } | undefined;
+		editor.getEditorState().read(() => {
+			if (!$isElementNode(block)) return;
+			let text = block.getAllTextNodes()[0]!;
+			found = { key: text.getKey(), offset: at };
+		});
+		let collab = binding.collabNodeMap.get(found!.key) as CollabText | undefined;
+		let type = collab?._parent?.getSharedType();
+		if (!collab || !(type instanceof Y.XmlText)) throw new Error("no collaborative text");
+		return encode(
+			Y.encodeRelativePosition(
+				Y.createRelativePositionFromTypeIndex(type, collab.getOffset() + 1 + found!.offset),
+			),
+		);
+	};
+	let text = "";
+	editor.getEditorState().read(() => {
+		text = block.getTextContent();
+	});
+	let from = text.indexOf(quote);
+	return {
+		blocks: [anchor(editor, binding, index)],
+		start: mark(from),
+		end: mark(from + quote.length),
+		quote,
+		offset: from,
+		length: quote.length,
+	};
+}
+
+/** The text between two points in one block, as a reader sees it highlighted. */
+function covered(editor: LexicalEditor, points: Points): string {
+	let text = "";
+	editor.getEditorState().read(() => {
+		let anchor = $getNodeByKey(points.anchorKey);
+		let block = anchor?.getTopLevelElement();
+		if (!$isElementNode(block)) return;
+		let reading = false;
+		for (let leaf of block.getAllTextNodes()) {
+			let value = leaf.getTextContent();
+			if (leaf.getKey() === points.anchorKey) reading = true;
+			if (!reading) continue;
+			let from = leaf.getKey() === points.anchorKey ? points.anchorOffset : 0;
+			let to = leaf.getKey() === points.focusKey ? points.focusOffset : value.length;
+			text += value.slice(from, to);
+			if (leaf.getKey() === points.focusKey) break;
+		}
+	});
+	return text;
 }
 
 /** A subject that cannot be resolved, which is what the agent leaves behind. */
@@ -329,9 +393,6 @@ describe("an accepted thread after the agent has acted", () => {
 		let view = subject.snapshot().threads[0]!;
 		expect(view.places).toHaveLength(0);
 		expect(view.drifted).toBe(true);
-		// Accepted threads have their inline Decision, not an orphan affordance
-		// in the comment chrome.
-		expect(view.orphaned).toBe(false);
 		// Still readable: the conversation is the durable part of a comment.
 		expect(view.thread.notes).toHaveLength(1);
 	});
@@ -377,10 +438,9 @@ describe("an open thread whose phrase has drifted", () => {
 		expect(view.places).toEqual([]);
 		expect(view.targetKey).toBe(key);
 		expect(view.drifted).toBe(true);
-		expect(view.orphaned).toBe(false);
 	});
 
-	it("calls a thread orphaned only when every subject block is gone", () => {
+	it("leaves with its text once every subject block is gone", () => {
 		let { binding, editor } = room();
 		let subject = open(editor, binding);
 		let key = blocks(editor)[1]!.getKey();
@@ -390,10 +450,83 @@ describe("an open thread whose phrase has drifted", () => {
 		}, { discrete: true });
 		subject.refresh();
 
-		let view = subject.snapshot().threads[0]!;
 		expect(blocks(editor).map(block => block.getKey())).not.toContain(key);
-		expect(view.targetKey).toBeUndefined();
-		expect(view.orphaned).toBe(true);
+		expect(subject.snapshot().threads).toEqual([]);
+		expect(commented().rest).toHaveLength(0);
+	});
+
+	it("leaves with its text once every word it marks is deleted, though its block stays", () => {
+		let { binding, editor } = room();
+		let subject = store(editor, binding);
+		let value = thread({ status: "open", quote: undefined });
+		subject.sync([value]);
+		subject.anchors([{
+			thread: value.id,
+			subject: phrase(editor, binding, 1, QUOTE),
+			result: { anchors: [], pending: false },
+		}]);
+		expect(subject.snapshot().threads).toHaveLength(1);
+
+		editor.update(() => {
+			let block = $getRoot().getChildren()[1];
+			if (!$isElementNode(block)) throw new Error("subject block is not an element");
+			let text = block.getAllTextNodes()[0]!;
+			text.setTextContent(text.getTextContent().replace(QUOTE, ""));
+		}, { discrete: true });
+		subject.refresh();
+
+		expect(subject.snapshot().threads).toEqual([]);
+	});
+
+	for (let kind of ["bold", "italic", "code", "strikethrough"] as const) {
+		it(`stays on all its words when they are made ${kind}`, () => {
+			let { binding, editor } = room();
+			let subject = store(editor, binding);
+			let value = thread({ status: "open", quote: undefined });
+			subject.sync([value]);
+			subject.anchors([{
+				thread: value.id,
+				subject: phrase(editor, binding, 1, QUOTE),
+				result: { anchors: [], pending: false },
+			}]);
+
+			editor.update(() => {
+				let block = $getRoot().getChildren()[1];
+				if (!$isElementNode(block)) throw new Error("subject block is not an element");
+				let text = block.getAllTextNodes()[0]!;
+				let at = text.getTextContent().indexOf(QUOTE);
+				text.select(at, at + QUOTE.length).formatText(kind);
+			}, { discrete: true });
+			subject.refresh();
+
+			let view = subject.snapshot().threads[0]!;
+			expect(view.drifted).toBe(false);
+			expect(covered(editor, view.places[0]!)).toBe(QUOTE);
+		});
+	}
+
+	it("stays on what is left when only some of its words are deleted", () => {
+		let { binding, editor } = room();
+		let subject = store(editor, binding);
+		let value = thread({ status: "open", quote: undefined });
+		subject.sync([value]);
+		subject.anchors([{
+			thread: value.id,
+			subject: phrase(editor, binding, 1, QUOTE),
+			result: { anchors: [], pending: false },
+		}]);
+
+		editor.update(() => {
+			let block = $getRoot().getChildren()[1];
+			if (!$isElementNode(block)) throw new Error("subject block is not an element");
+			let text = block.getAllTextNodes()[0]!;
+			text.setTextContent(text.getTextContent().replace("tiles for ", ""));
+		}, { discrete: true });
+		subject.refresh();
+
+		let view = subject.snapshot().threads[0]!;
+		expect(view.places).toHaveLength(1);
+		expect(view.drifted).toBe(false);
 	});
 
 	it("keeps exact open comment passages washed at rest", () => {

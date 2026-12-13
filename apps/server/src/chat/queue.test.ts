@@ -7,6 +7,7 @@
  */
 
 import { afterEach, describe, expect, it } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { ulid } from "@chopin/dialect";
 
 import { ChatReferenceError } from "./references";
@@ -632,6 +633,22 @@ describe("instructing the agent without a message", () => {
 		);
 	});
 
+	it("saves saying it has too much to do, as it says it", async () => {
+		let { chat, context } = room({ busy: true });
+		let saved: string[] = [];
+		context.persist = async () => {
+			saved = chat.entries.map(entry => entry.text);
+		};
+		for (let i = 0; chat.waiting.length < 20; i++) {
+			await Chat.instruct(context, "ana", `turn ${i}`, `notice ${i}`);
+		}
+		await Chat.instruct(context, "ana", "one more", "notice past the limit");
+
+		expect(saved.at(-1)).toBe(
+			"chopin has too much to do already. Try again when it has caught up.",
+		);
+	});
+
 	/**
 	 * `AGENT=off` runs the room without one. The decision that got here is
 	 * already recorded; only the turn is impossible. Saying so beats a session
@@ -895,13 +912,13 @@ describe("a process that is stopping", () => {
 		let { chat } = room({ busy: true });
 		chat.turnController = new AbortController();
 
-		Chat.interrupt(chat, "A restart interrupted this reply.");
+		Chat.interrupt(chat, chopinWords("A restart interrupted this reply."));
 
 		expect(chat.turnController.signal.aborted).toBe(true);
-		expect(chat.interruption).toBe("A restart interrupted this reply.");
+		expect<unknown>(chat.interruption).toBe("A restart interrupted this reply.");
 		let idle = room().chat;
 		idle.turnController = new AbortController();
-		Chat.interrupt(idle, "unused");
+		Chat.interrupt(idle, chopinWords("unused"));
 		expect(idle.turnController.signal.aborted).toBe(false);
 		expect(idle.interruption).toBeUndefined();
 	});

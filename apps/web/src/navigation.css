@@ -394,6 +394,74 @@
 		calc(var(--spacing) * 4);
 }
 
+/*
+ * The sidebar's Projects | Decisions switch (decisions/decision-list.tsx): two segments on a quiet
+ * track, the chosen one the raised page surface, equal while they fit; in a narrow sidebar
+ * Decisions keeps its word and its count. Here, so the loading sidebar draws it too.
+ */
+.sidebar-mode-switch {
+	display: flex;
+	gap: calc(var(--spacing) / 2);
+	margin: 0 var(--project-sidebar-inset, calc(var(--spacing) * 2)) calc(var(--spacing) * 2);
+	padding: calc(var(--spacing) / 2);
+	border-radius: var(--radius-md);
+	background: var(--color-gray-200);
+}
+
+.sidebar-mode-tab {
+	display: flex;
+	min-width: 0;
+	flex: 1 1 0;
+	min-height: calc(var(--spacing) * 7);
+	align-items: center;
+	justify-content: center;
+	gap: calc(var(--spacing) * 1.5);
+	border-radius: var(--radius-sm);
+	padding-inline: calc(var(--spacing) * 1.5);
+	font-size: var(--text-xs);
+	font-weight: 500;
+	white-space: nowrap;
+	color: var(--color-text-tertiary);
+}
+
+.sidebar-mode-tab[data-sidebar-mode="decisions"] {
+	min-width: max-content;
+}
+
+.sidebar-mode-tab > span:not(.sidebar-mode-count) {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.sidebar-mode-tab:hover {
+	color: var(--color-text-primary);
+}
+
+.sidebar-mode-tab[aria-selected="true"] {
+	background: var(--color-page);
+	box-shadow: var(--shadow-resting);
+	color: var(--color-text-primary);
+}
+
+.sidebar-mode-count {
+	display: flex;
+	flex: none;
+}
+
+/* In the phone sheet the switch heads it, a thumb's height, lined up with the sheet's search. */
+.sidebar-mode-switch[data-placement="sheet"] {
+	flex: 1;
+	margin: 0 calc(var(--spacing) * 2);
+	border-radius: var(--radius-lg);
+}
+
+.sidebar-mode-switch[data-placement="sheet"] .sidebar-mode-tab {
+	min-height: calc(var(--control-target-coarse) - var(--spacing));
+	border-radius: var(--radius-md);
+	font-size: var(--text-sm);
+}
+
 .project-sidebar-primary-actions,
 .project-sidebar-footer-actions {
 	display: flex;
@@ -707,35 +775,27 @@
 	overflow: visible;
 }
 
-/* Machines in the sidebar and the phone documents sheet: paired count, and a dot while connected. */
-.machines-entry-icon,
+/* Runners and AI accounts in the sidebar and the phone documents sheet. */
+.runners-entry-icon,
 .ai-accounts-entry-icon {
 	flex: none;
 	color: var(--color-text-tertiary);
 }
 
-/* On /machines or /ai-accounts the entry is the current page, marked as a current document is. */
+/* On /runners or /ai-accounts the entry is the current page, marked as a current document is. */
 .project-sidebar-primary-action[aria-current="page"] {
 	background: var(--project-sidebar-selected);
 	color: var(--color-text-primary);
 
-	& :is(.machines-entry-icon, .ai-accounts-entry-icon) {
+	& :is(.runners-entry-icon, .ai-accounts-entry-icon) {
 		color: var(--color-text-secondary);
 	}
 }
 
-.machines-entry-count {
-	display: flex;
-	flex: 0 0 auto;
-	align-items: center;
-	gap: calc(var(--spacing) * 1.5);
-	margin-left: auto;
-}
-
 /*
- * A machine's state as a small solid dot, the same in the sidebar, the Machines table, its phone
- * list and a machine's own view: success when connected, tertiary ink when not, warning when it
- * needs pairing again. Static, as Tailscale's is; the words beside it stay quiet.
+ * A machine's state as a small solid dot, as a build's machine shows it: success when connected,
+ * tertiary ink when not, warning when it needs pairing again. Static, as Tailscale's is; the words
+ * beside it stay quiet.
  */
 .status-dot {
 	display: inline-block;
@@ -1148,6 +1208,14 @@
 	gap: calc(var(--spacing) * 0.5);
 }
 
+/* A sequence's keys are pressed one after the other, as the word between them says. */
+.shortcut-keys-then {
+	align-self: center;
+	padding-inline: var(--spacing);
+	font-size: var(--text-2xs);
+	color: var(--color-text-tertiary);
+}
+
 .shortcut-keys kbd {
 	display: inline-grid;
 	min-width: calc(var(--spacing) * 5);
@@ -1432,7 +1500,7 @@
 }
 
 /* A chosen row of a choice is tinted, never checked. */
-.app-menu-item[aria-checked="true"] {
+.app-menu-item[aria-selected="true"] {
 	background: var(--color-selected);
 	color: var(--color-text-primary);
 }
@@ -1472,8 +1540,9 @@
 /*
  * The account menu's Theme row: a row's icon and label, then Light, Dark and System as one small
  * segmented control at its end, in a row of the menu's own height. The chosen segment is the petrol
- * wash inside a petrol edge, as the emoji picker's chosen skin tone, so a segment only pointed at
- * (the hover surface) never reads as chosen.
+ * wash inside a petrol edge, as the emoji picker's chosen skin tone, and stays so under the pointer
+ * and the keyboard; only an unchosen segment takes the hover surface, so a segment only pointed at
+ * never reads as chosen and the one just clicked shows the choice at once.
  */
 .account-theme {
 	--color-icon: currentColor;
@@ -1514,7 +1583,7 @@
 }
 
 @media (hover: hover) {
-	.account-theme-segment:hover {
+	.account-theme-segment:not([aria-checked="true"]):hover {
 		background: var(--color-hover);
 		color: var(--color-text-primary);
 	}

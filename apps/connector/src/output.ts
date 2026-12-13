@@ -2,7 +2,7 @@
  * The connector's human-facing terminal lines. Messages go to stdout so terminals don't paint them
  * as errors; failures go to stderr. ANSI styling only reaches a TTY and honours `NO_COLOR`.
  */
-import { blockedText, type BuildEnding } from "./ending";
+import { shownText } from "./terminal-text";
 
 type Stream = { write(text: string): unknown; isTTY?: boolean };
 
@@ -29,19 +29,17 @@ export function colorful(stream: Stream, env: Record<string, string | undefined>
 	return !!stream.isTTY && !env.NO_COLOR;
 }
 
-export type JobKind = "build" | "rebuild" | "investigation" | "spike";
+export type JobKind = "build" | "rebuild" | "investigation";
 
 const VERBS: Record<JobKind, string> = {
 	build: "Building",
 	rebuild: "Building changes for",
 	investigation: "Investigating",
-	spike: "Prototyping",
 };
 
 /** A brief can be paragraphs long; the terminal names it by its first line. */
 function headline(text: string) {
-	let line = text.trim().split("\n")[0]!.trim();
-	return line.length > 80 ? `${line.slice(0, 79)}…` : line;
+	return shownText(text.trim().split("\n")[0]!, { limit: 80 });
 }
 
 /** A short duration for the terminal: `40 s`, or `2 min 5 s` from a minute up. */
@@ -52,51 +50,83 @@ function span(ms: number) {
 	return `${Math.floor(seconds / 60)} min${rest ? ` ${rest} s` : ""}`;
 }
 
+/** A run's name before its lines: its first line, cut to 32 characters. */
+function runName(text: string) {
+	return shownText(text.trim().split("\n")[0]!, { limit: 32 });
+}
+
+/** `stream`, with `mark()` before each line that has text, while it gives one. */
+function marked(stream: Stream, mark: () => string): Stream {
+	return {
+		...(stream.isTTY === undefined ? {} : { isTTY: stream.isTTY }),
+		write: text => {
+			let before = mark();
+			return stream.write(before ? text.replace(/^(?=.)/gm, before) : text);
+		},
+	};
+}
+
+export type Output = ReturnType<typeof lines> & {
+	/**
+	 * The lines of one run named `name`, each starting with that name while `alongside` says other
+	 * runs go beside it, so the terminal says whose each is.
+	 */
+	forRun(name: string, alongside: () => boolean): Output;
+};
+
 export function createOutput(
 	out: Stream = process.stdout,
 	err: Stream = process.stderr,
 	env: Record<string, string | undefined> = process.env,
-) {
+): Output {
+	return {
+		...lines(out, err, env),
+		forRun(name, alongside) {
+			let mark = (stream: Stream) => {
+				let dim = style(colorful(stream, env)).dim;
+				return () => alongside() ? `${dim(`${runName(name)} │`)} ` : "";
+			};
+			return createOutput(marked(out, mark(out)), marked(err, mark(err)), env);
+		},
+	};
+}
+
+function lines(out: Stream, err: Stream, env: Record<string, string | undefined>) {
 	let s = style(colorful(out, env));
 	let e = style(colorful(err, env));
-	let say = (...lines: string[]) => void out.write(lines.join("\n") + "\n");
+	let say = (...lines: string[]) => {
+		out.write(lines.join("\n") + "\n");
+	};
 	return {
 		style: s,
-		pairing(repository: string, url: string, code: string) {
-			say(
-				"",
-				s.bold(`Chopin connector for ${repository}`),
-				"",
-				"1. Open this link and sign in:",
-				`   ${s.underline(s.cyan(url))}`,
-				"",
-				"2. Check the page shows:",
-				`   ${s.bold(code)}`,
-				"",
-			);
-		},
-		/** Connected, with the repositories of the checkouts it registered. */
-		connected(checkouts: string[]) {
+		/** Connected, as a pool machine. */
+		connected() {
 			say(
 				`${s.green("✓ Connected.")}`,
 				s.dim(
-					"  Work you start in documents of any repository you can push to runs here. Ctrl-C "
-						+ "disconnects.",
-				),
-				s.dim(
-					checkouts.length
-						? `  It uses your checkouts of ${checkouts.join(", ")} and clones any other.`
-						: "  It clones each repository the first time work needs it.",
+					"  Chopin places the launches of the people it admits here, each cloning its own "
+						+ "repository. Ctrl-C disconnects.",
 				),
 				"",
 			);
 		},
 		/** `dropped` when a working connection failed, rather than the first attempt to connect. */
 		unreachable(cause: string, dropped: boolean) {
-			say(`${s.dim("…")} ${dropped ? "Lost the connection to" : "Can't reach"} Chopin (${cause}).`);
+			say(
+				`${s.dim("…")} ${dropped ? "Lost the connection to" : "Can't reach"} Chopin (${
+					shownText(cause)
+				}).`,
+			);
 		},
 		reconnecting(ms: number) {
 			say(s.dim(ms ? `  Reconnecting in ${Math.ceil(ms / 1000)}s.` : "  Reconnecting now."));
+		},
+		/** Chopin refused the connection for now, at a connection limit, saying why in `reason`. */
+		refusedForNow(reason: string, ms: number) {
+			say(
+				`${s.dim("…")} Chopin refused the connection for now (${shownText(reason)}).`,
+				s.dim(`  Connecting again in ${Math.ceil(ms / 1000)}s.`),
+			);
 		},
 		stillReconnecting() {
 			say(s.dim("  Still reconnecting, at most 5 minutes apart. Ctrl-C stops."));
@@ -107,6 +137,10 @@ export function createOutput(
 		job(kind: JobKind, title: string, path: string) {
 			say(`› ${VERBS[kind]} ${headline(title)}`, s.dim(`  ${path}`));
 		},
+		/** What model and thinking level a build's agent runs, and why. */
+		model(text: string) {
+			say(s.dim(`  ${text}`));
+		},
 		/**
 		 * A call failed during a run and dropped the connection, so the next call registers this
 		 * machine again and Chopin sees a new connection carry on the run.
@@ -114,7 +148,9 @@ export function createOutput(
 		runConnectionLost(cause: string) {
 			say(
 				s.dim(
-					`  … Lost the connection to Chopin during a run (${cause}). Registering this machine `
+					`  … Lost the connection to Chopin during a run (${
+						shownText(cause)
+					}). Registering this machine `
 						+ "again; the agent keeps working.",
 				),
 			);
@@ -137,7 +173,9 @@ export function createOutput(
 		stillTrying(attempt: number, ms: number, kind: string) {
 			say(
 				s.dim(
-					`  … Still trying to reach Chopin (attempt ${attempt}, ${span(ms)}, ${kind}), the run `
+					`  … Still trying to reach Chopin (attempt ${attempt}, ${span(ms)}, ${
+						shownText(kind)
+					}), the run `
 						+ "keeps going.",
 				),
 			);
@@ -149,54 +187,17 @@ export function createOutput(
 		finished() {
 			say(`  ${s.green("✓")} Finished`, "");
 		},
-		/**
-		 * A build's agent ended its turn, and Chopin said how the build ended: blocked on a task and
-		 * why, finished with the pull requests it opened, or with tasks left. A server that says
-		 * nothing gets plain Finished.
-		 */
-		ended(ending?: BuildEnding) {
-			if (ending?.kind === "blocked") {
-				return say(`  ${s.dim(`✗ Blocked: ${blockedText(ending)}.`)}`, "");
-			}
-			if (ending?.kind === "unfinished") {
-				return say(
-					`  ${s.dim("✗ Ended with tasks left; Build plan in Chopin builds them again.")}`,
-					"",
-				);
-			}
-			if (ending?.kind === "returned") {
-				return say(
-					`  ${s.dim(`✗ Returned for changes: ${ending.reason.replace(/[.\s]+$/, "")}.`)}`,
-					"",
-				);
-			}
-			if (ending?.kind === "finished") {
-				let tasks = `${ending.tasks} ${ending.tasks === 1 ? "task" : "tasks"}`;
-				let opened = ending.pullRequests.length ? `, ${ending.pullRequests.join(", ")}` : "";
-				return say(`  ${s.green("✓")} Finished: ${tasks}${opened}`, "");
-			}
-			say(`  ${s.green("✓")} Finished`, "");
-		},
 		/** Ctrl-C here, or `why`: a person's Stop in Chopin, which names them. */
 		stopped(why = "Stopped from the connector terminal.") {
-			say(`  ${s.dim(`✗ ${why}`)}`, "");
+			say(`  ${s.dim(`✗ ${shownText(why)}`)}`, "");
 		},
-		/** `agent` is the agent's last stderr lines, shown when debugging didn't already show them. */
-		failed(message: string, agent: string[] = []) {
-			let tail = env.CHOPIN_DEBUG === "1" ? [] : agent.map(line => e.dim(`  agent │ ${line}`));
-			err.write([`  ${e.red(`✗ Failed: ${message}`)}`, ...tail, "", ""].join("\n"));
+		/** How a run failed, in its error's words. */
+		failed(message: string) {
+			err.write([`  ${e.red(`✗ Failed: ${shownText(message)}`)}`, "", ""].join("\n"));
 		},
 		error(message: string) {
 			err.write(`${e.red(message)}\n`);
 		},
-		/** The agent's own stderr is noise unless debugging; it never looks like a Chopin error. */
-		agent(text: string) {
-			if (env.CHOPIN_DEBUG !== "1") return;
-			let lines = text.replace(/\n$/, "").split("\n");
-			err.write(lines.map(line => e.dim(`  agent │ ${line}`)).join("\n") + "\n");
-		},
 		say,
 	};
 }
-
-export type Output = ReturnType<typeof createOutput>;

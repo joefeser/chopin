@@ -1,11 +1,13 @@
 /** Connects durable conversation processing to the current authenticated Chat runtime. */
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import * as Chat from "../chat/service";
 import * as Plan from "../plan/service";
 import * as Questions from "../questions/service";
 import { broadcast } from "../wire";
 import { cardEffects, mirrorCard, wakeCardMirror } from "./cards";
-import { createJobContexts } from "./job-context";
+import { AUTHENTICATED, createJobContexts } from "./job-context";
 import { PROMPT_FOR } from "./job-prompts";
+import * as Jobs from "./jobs";
 import { createPlannerJobs, interruptPlannerJobs } from "./planner-jobs";
 import { createProcessor, type Dependencies, type Processor } from "./service";
 import { interpretMessage } from "./interpret";
@@ -26,6 +28,11 @@ type RuntimeDeps = {
 	decide?: Decide;
 	server: () => Server<SocketData>;
 	unavailable: (id: string) => boolean;
+	/**
+	 * Under `HARNESS=remote`, whether no machine has the document's Planner attached now. A job doesn't
+	 * start while it hasn't: it waits for the machine.
+	 */
+	plannerAway?: (id: string) => boolean;
 	interpret?: Dependencies["interpret"];
 	researchInterpret?: Dependencies["researchInterpret"];
 	researchJobs?: () => JobService | undefined;
@@ -44,6 +51,13 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 	let stopping = new WeakMap<Plan.Plan, Promise<void>>();
 	let followups = new WeakMap<Plan.Plan, Promise<void>>();
 	let followupWake = new WeakSet<Plan.Plan>();
+	/** How many times a machine attached the document's Planner (`machineAttached`). */
+	let attaches = new WeakMap<Plan.Plan, number>();
+	/**
+	 * The documents whose jobs wait for a machine: a job's attempt found the machine away, and none has
+	 * attached since that attempt began.
+	 */
+	let machineAway = new WeakSet<Plan.Plan>();
 	let report = deps.onError ?? ((error: unknown) => console.error("[conversation-plan]", error));
 	let decide: Decide = (request, options) =>
 		deps.decide?.(request, options)
@@ -97,6 +111,13 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 		mirrors.set(opened, wakeCardMirror(opened, processor).catch(report));
 	}
 
+	/** A machine attached the document's Planner: jobs that waited for one may run. */
+	function machineAttached(opened: Plan.Plan): void {
+		attaches.set(opened, (attaches.get(opened) ?? 0) + 1);
+		machineAway.delete(opened);
+		wake(opened);
+	}
+
 	function drainFollowups(opened: Plan.Plan): void {
 		let coordinator = jobs.get(opened);
 		if (!coordinator || deps.unavailable(opened.id)) return;
@@ -132,12 +153,15 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 			&& !deps.unavailable(room.id);
 		let announcer: Chat.Announcer = { chat: opened.chat, plan: opened, server, room: room.id };
 		let processor: Processor | undefined;
+		let waitsForMachine = () => machineAway.has(opened);
 		let coordinator = archived || deps.unavailable(room.id) ? undefined : createPlannerJobs({
 			plan: opened,
 			exclusive: action => Plan.exclusive(opened, action),
 			persist: () => Plan.persistExclusive(opened),
 			runner: async (job, prompt, signal) => {
-				if (!active()) return { status: "skipped", reason: "The document is unavailable." };
+				if (!active()) {
+					return { status: "skipped", reason: chopinWords("The document is unavailable.") };
+				}
 				if (job.kind === "decision-followup") {
 					let record = opened.records.get(job.target);
 					if (record && record.followUp?.appliedGeneration === decisionGeneration(record)) {
@@ -147,16 +171,33 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 				if (!deps.config.agent) {
 					return {
 						status: job.threadId ? "failed" : "skipped",
-						reason: "The Planner is off (AGENT=off).",
+						reason: chopinWords("The Planner is off (AGENT=off)."),
 					};
 				}
 				let claim = contexts.claim(opened, job);
-				return claim
-					? Chat.job(claim.context, job, prompt, claim.claimantSessionId, signal)
-					: {
+				if (!claim) {
+					return {
 						status: job.threadId ? "failed" : "skipped",
-						reason: "No signed-in member is available to supply the Planner credential.",
+						reason: chopinWords(
+							"No signed-in member is available to supply the Planner credential.",
+						),
 					};
+				}
+				let attachedBefore = attaches.get(opened) ?? 0;
+				let outcome = await Chat.job(
+					claim.context,
+					job,
+					prompt,
+					claim.claimantSessionId,
+					signal,
+					contexts.payer(opened, job),
+				);
+				// Its machine was away: the document's jobs wait for a machine to attach, which no wake of
+				// their own stands in for. One that attached while this attempt was under way already has.
+				if (Chat.waitsForMachine(outcome) && (attaches.get(opened) ?? 0) === attachedBefore) {
+					machineAway.add(opened);
+				}
+				return outcome;
 			},
 			prompt: job => PROMPT_FOR[job.kind]?.(opened, job),
 			eligible: job =>
@@ -170,9 +211,14 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 						|| record.followUp?.appliedGeneration === decisionGeneration(record)
 					) return true;
 					if (!active() || !deps.config.agent || Plan.implementationActive(opened)) return false;
+					if (deps.plannerAway?.(opened.id) || waitsForMachine()) return false;
 					let claim = contexts.claim(opened, job);
 					return !!claim && await Chat.jobReady(claim.context, undefined, job);
 				}
+				// A job runs on the document's Planner: while no machine has it, or none has attached since
+				// a job's attempt found its machine away, the job waits. A machine attaching wakes it
+				// (`machineAttached`), never a wake of the job's own.
+				if (deps.plannerAway?.(opened.id) || waitsForMachine()) return false;
 				if (job.kind !== "heading") return true;
 				if (!active() || !deps.config.agent || Plan.implementationActive(opened)) return false;
 				let claim = contexts.claim(opened, job);
@@ -282,10 +328,13 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 		let opened = context.plan;
 		let processor = processors.get(opened);
 		if (jobs.has(opened)) {
-			contexts.remember(opened, "authenticated-context", context);
-			context.memberMessagePersisted = (entry, claimantSessionId) => {
+			contexts.remember(opened, AUTHENTICATED, context);
+			context.memberMessagePersisted = (entry, claimantSessionId, sender) => {
 				if (!deps.config.agent || entry.author.kind !== "member") return;
-				admissions.set(opened, { id: entry.id, context: { ...context, claimantSessionId } });
+				admissions.set(opened, {
+					id: entry.id,
+					context: { ...context, claimantSessionId, person: sender },
+				});
 				admit(opened);
 			};
 			context.initiativeSettled = () => wake(opened);
@@ -315,12 +364,26 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 		});
 	}
 
+	/**
+	 * Stops the document's conversation work as `stop` does, for a process handing the document over:
+	 * the Planner job it was running is settled as the next process would restore it
+	 * (`Jobs.interruptRunning`), for the document's closing commit to write.
+	 */
+	async function handOver(opened: Plan.Plan): Promise<void> {
+		await stop(opened);
+		await Plan.exclusive(opened, async () => {
+			opened.conversationPlanJobs = Jobs.interruptRunning(opened.conversationPlanJobs);
+		});
+	}
+
 	return {
 		attach,
 		bind,
 		wake,
+		machineAttached,
 		refreshBriefs,
 		stop,
+		handOver,
 		interrupt,
 		contexts,
 		processor: (opened: Plan.Plan) => processors.get(opened),

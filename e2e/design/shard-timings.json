@@ -1,0 +1,128 @@
+{
+	"assistant-ui-geometry.e2e.ts": {
+		"ms": 132175,
+		"tests": 20,
+		"cases": {
+			"Chopin's global button behaviour does not reach a copy: its press, transition and focus ring are its own": 3831,
+			"a coarse pointer grows only the hit area: the visible box, border, radius and type do not move": 5836,
+			"a copied element is as many pixels as its Tailwind classes say, not as Chopin's scale would make it": 20021,
+			"assistant-ui's own radii, in pixels, where Chopin's scale differs": 6199,
+			"handoff and subagent list keep assistant-ui's exact proportions": 4382,
+			"message-actions and dropdown-menu keep their registry geometry; Chopin's toolbar and reaction pills take Slack's": 5990,
+			"the + is a 28px ghost button in the row; the staged files and the voice are inside the box above the text; the microphone is in the row": 5152,
+			"the docked box is 16px from the pane's sides and foot with one line of draft 8px by 12px in, and a hovered row is shaded across the whole pane": 4217,
+			"the message box is an 8px box with a 1px border, 28px controls with 18px icons and a 28px rounded-square send, under both pointers": 4477,
+			"tile buttons, single-image actions and lightbox prev/next carry no resting rings, borders or shadows": 5984
+		}
+	},
+	"assistant-ui-theme.e2e.ts": {
+		"ms": 166701,
+		"tests": 12,
+		"cases": {
+			"every colour a copied element draws is a Chopin token, and its type is Chopin's, in dark": 31612,
+			"every colour a copied element draws is a Chopin token, and its type is Chopin's, in light": 32979,
+			"the message box draws only Chopin's colours in dark: page, edge, inset, ink and primary from its tokens": 4451,
+			"the message box draws only Chopin's colours in light: page, edge, inset, ink and primary from its tokens": 4282,
+			"the message toolbar and reaction pills take Slack's shapes in Chopin's colours, in dark": 5896,
+			"the message toolbar and reaction pills take Slack's shapes in Chopin's colours, in light": 4132
+		}
+	},
+	"build-blockers.e2e.ts": {
+		"ms": 43245,
+		"tests": 6
+	},
+	"build-status.e2e.ts": {
+		"ms": 10119,
+		"tests": 2
+	},
+	"chat-media.e2e.ts": {
+		"ms": 77283,
+		"tests": 14,
+		"cases": {
+			"a file is Slack's card: 12px corners, a 1px edge, 12px padding, a 40px icon, 8px apart": 4496,
+			"a staged image is a 64px square and a staged file a short card, each with its remove on the corner": 4621,
+			"an image is Slack's frame, at most 480 wide, with its toolbar 10px into its corner": 4755,
+			"an image that cannot be shown is Slack's quiet box of 360 by 240, saying why": 3841,
+			"every colour of Chat's media is one of Chopin's tokens, in dark": 7656,
+			"every colour of Chat's media is one of Chopin's tokens, in light": 7146,
+			"several images are Slack's grid: 4px apart, 8px corners, at most 480 wide": 6129
+		}
+	},
+	"connecting-indicator.e2e.ts": {
+		"ms": 50804,
+		"tests": 10
+	},
+	"contrast.e2e.ts": {
+		"ms": 53142,
+		"tests": 4
+	},
+	"cursors.e2e.ts": {
+		"ms": 51677,
+		"tests": 8
+	},
+	"decisions-collapse.e2e.ts": {
+		"ms": 100725,
+		"tests": 20,
+		"cases": {
+			"Collapse all lists each card as its question and answer, and each opens on its own": 9576,
+			"a collapsed answered card opens and collapses again by keyboard, keeping the focus": 3749,
+			"a collapsed discarded card opens and collapses again by keyboard, keeping the focus": 4101,
+			"a collapsed expired card opens and collapses again by keyboard, keeping the focus": 3857,
+			"a collapsed open card opens and collapses again by keyboard, keeping the focus": 3964,
+			"a decision a link asks for opens in a collapsed view, the rest stay collapsed": 4915,
+			"a link to a cancelled decision in an empty pane says so above its empty state": 3479,
+			"a settled card with no head, or before its answer, keeps its Collapse decision in its corner": 5713,
+			"every card collapses on its own, and once every open one is, they are listed": 3934,
+			"the person's Collapse all is kept across a reload, and collapsed cards are listed": 7078
+		}
+	},
+	"decisions-inbox.e2e.ts": {
+		"ms": 90711,
+		"tests": 20,
+		"cases": {
+			"a listed card that can't be read gives way, offering the next one": 5818,
+			"a past decision shows to read: the answer chosen, who answered, nothing to answer or step to": 5544,
+			"a past row whose decision was opened again since goes to its open address": 2838,
+			"a search lists past decisions under the open ones, which the arrow keys reach": 5613,
+			"an address that is not open says so, and an empty inbox says what will appear": 2700,
+			"past decisions are listed under the open ones with nothing typed, the one on screen current": 5238,
+			"the inbox steps with K and J, and a save moves on to the next open card": 4342,
+			"the list moves along its rows with the arrow keys, and shows more": 3289,
+			"the list's filter is a field of its own, and ⌘K is left to document search": 3276,
+			"the sidebar switch is two tabs over the panel they show": 6700
+		}
+	},
+	"diagram-contrast.e2e.ts": {
+		"ms": 72533,
+		"tests": 6,
+		"cases": {
+			"every kind of diagram reads after the theme changes with the page open": 20741,
+			"every kind of diagram reads in dark": 7420,
+			"every kind of diagram reads in light": 8106
+		}
+	},
+	"emoji.e2e.ts": {
+		"ms": 72612,
+		"tests": 12,
+		"cases": {
+			"Chat's icons are one family: Chopin's 18-unit line icons, one stroke, centred, at Slack's sizes": 5914,
+			"an emoji in words is larger on the same line, and a message of only emoji is large": 3759,
+			"every emoji is text in the platform's colour emoji font, and letters stay Inter's": 5422,
+			"the keyboard reaches every emoji, the tabs and the skin tone, which is remembered": 8750,
+			"the picker has Slack's proportions: 360 by 420, nine tabs, nine columns, 22px emoji and a preview": 6360,
+			"the picker's headings stay at the top as it scrolls, and the marked tab follows": 6102
+		}
+	},
+	"interactions.e2e.ts": {
+		"ms": 45415,
+		"tests": 8
+	},
+	"responsive.e2e.ts": {
+		"ms": 24401,
+		"tests": 6
+	},
+	"touch-targets.e2e.ts": {
+		"ms": 8391,
+		"tests": 2
+	}
+}

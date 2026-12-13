@@ -100,6 +100,11 @@ function definition(value: Questionnaire) {
 
 export type QuestionnaireCardProps = {
 	value: Questionnaire;
+	/**
+	 * Answered from outside its document (the Decisions inbox), whose route takes answers alone:
+	 * no discard, no added options or criteria, no marks.
+	 */
+	answerOnly?: boolean;
 	/** Durable lifecycle state can arrive separately from the document node. */
 	meta?: Question.CardMeta;
 	presentation?: "inline" | "deck" | "list";
@@ -129,6 +134,8 @@ export type QuestionnaireCardProps = {
 	writing?: number;
 	/** Research, spikes and asks; absent where the viewer cannot explore. */
 	explore?: ExploreResources;
+	/** A control at the end of the card's head, as the Decisions view's collapse. */
+	headControl?: ReactNode;
 };
 
 export type CardPresentation = "hidden" | "resolved" | "open";
@@ -195,10 +202,12 @@ function WritingUp({ count, id }: { count: number; id: string }) {
 
 export function QuestionnaireCard(
 	{
+		answerOnly = false,
 		canEdit = true,
 		connected = false,
 		evidence,
 		explore,
+		headControl,
 		motionImmediately,
 		onCardSource,
 		page,
@@ -217,7 +226,7 @@ export function QuestionnaireCard(
 		writing,
 	}: QuestionnaireCardProps,
 ) {
-	if (value.status === "expired") return <Expired value={value} />;
+	if (value.status === "expired") return <Expired headControl={headControl} value={value} />;
 	let resolved = answers(value);
 	let current = meta?.status ?? cardStatus(value);
 	// A conversation decision's write-up has its own durable job status below.
@@ -248,6 +257,7 @@ export function QuestionnaireCard(
 				canEdit={canEdit}
 				connected={connected}
 				explore={explore}
+				headControl={headControl}
 				wire={wire}
 				discarded={current === "discarded"}
 				meta={meta}
@@ -258,7 +268,9 @@ export function QuestionnaireCard(
 		)
 		: (
 			<Undecided
+				answerOnly={answerOnly}
 				explore={explore}
+				headControl={headControl}
 				page={page}
 				onCardSource={onCardSource}
 				self={self}
@@ -372,11 +384,27 @@ function QuestionStepSwap(
 }
 
 function Undecided(
-	{ canEdit, connected, explore, meta, motion, onCardSource, page, self, value, wire, ...pointing }:
+	{
+		answerOnly,
+		canEdit,
+		connected,
+		explore,
+		headControl,
+		meta,
+		motion,
+		onCardSource,
+		page,
+		self,
+		value,
+		wire,
+		...pointing
+	}:
 		& {
+			answerOnly: boolean;
 			canEdit: boolean;
 			connected: boolean;
 			explore?: ExploreResources;
+			headControl?: ReactNode;
 			meta?: Question.CardMeta;
 			motion?: QuestionStepMotion;
 			onCardSource?: (questionnaireId: string) => void;
@@ -439,6 +467,7 @@ function Undecided(
 								<MessageForwardIcon aria-hidden="true" size={16} />
 							</button>
 						)}
+						{headControl}
 					</>
 				}
 				footerActions={(explorable
@@ -478,10 +507,10 @@ function Undecided(
 				suggested={meta?.suggested}
 				refining={meta?.refining}
 				previous={previous}
-				onAddOption={editable ? state.addOption : undefined}
-				onAddCriterion={editable ? state.addCriterion : undefined}
-				onMark={editable ? state.mark : undefined}
-				onDiscard={editable ? state.discard : undefined}
+				onAddOption={editable && !answerOnly ? state.addOption : undefined}
+				onAddCriterion={editable && !answerOnly ? state.addCriterion : undefined}
+				onMark={editable && !answerOnly ? state.mark : undefined}
+				onDiscard={editable && !answerOnly ? state.discard : undefined}
 				onChange={editable ? state.change : undefined}
 				onQuestionFocus={editable ? state.focusQuestion : undefined}
 				onSubmit={editable
@@ -631,11 +660,23 @@ export function labels(value: Questionnaire): string[] {
 }
 
 function Decided(
-	{ canEdit, connected, discarded, explore, meta, resolved, value, wire, ...pointing }: {
+	{
+		canEdit,
+		connected,
+		discarded,
+		explore,
+		headControl,
+		meta,
+		resolved,
+		value,
+		wire,
+		...pointing
+	}: {
 		canEdit: boolean;
 		connected: boolean;
 		discarded: boolean;
 		explore?: ExploreResources;
+		headControl?: ReactNode;
 		meta?: Question.CardMeta;
 		resolved: Answer[] | undefined;
 		value: Questionnaire;
@@ -701,17 +742,24 @@ function Decided(
 		>
 			<QuestionView
 				answers={resolved}
-				headerActions={!discarded && openPage && (
-					<button
-						aria-label="Expand decision"
-						className="btn btn-icon btn-ghost"
-						onClick={openPage}
-						title="Expand decision"
-						type="button"
-					>
-						<ExpandIcon aria-hidden="true" size={16} />
-					</button>
-				)}
+				headerActions={(!discarded && openPage) || headControl
+					? (
+						<>
+							{!discarded && openPage && (
+								<button
+									aria-label="Expand decision"
+									className="btn btn-icon btn-ghost"
+									onClick={openPage}
+									title="Expand decision"
+									type="button"
+								>
+									<ExpandIcon aria-hidden="true" size={16} />
+								</button>
+							)}
+							{headControl}
+						</>
+					)
+					: undefined}
 				aside={discarded ? undefined : provenance}
 				definition={definition(value)}
 				disabled={!editable}
@@ -756,7 +804,7 @@ export function carriedByMarkers(
 }
 
 /** Host input nobody answered in time: settled like an answer, with nothing to submit. */
-function Expired({ value }: { value: Questionnaire }) {
+function Expired({ headControl, value }: { headControl?: ReactNode; value: Questionnaire }) {
 	return (
 		<SidecarCard
 			data-plan-sidecar-questionnaire={value.id}
@@ -764,7 +812,13 @@ function Expired({ value }: { value: Questionnaire }) {
 			padded={false}
 			settled
 		>
-			<QuestionView definition={definition(value)} disabled drafts={{}} status="expired" />
+			<QuestionView
+				definition={definition(value)}
+				disabled
+				drafts={{}}
+				headerActions={headControl}
+				status="expired"
+			/>
 		</SidecarCard>
 	);
 }

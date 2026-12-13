@@ -75,6 +75,12 @@ export const AGENT_FEATURES = {
 	 */
 	steerTurn: "steer-turn",
 	/**
+	 * With `steer-turn`: a `steer` the client refuses because the turn it names is no longer
+	 * running is answered `unsent: true`. Nothing of it reached the turn, so the server may start
+	 * the message as a turn of its own instead of saying it may not have been read.
+	 */
+	steerUnsent: "steer-unsent",
+	/**
 	 * A turn a person's Chat message began names that message in `message`. When a turn failed and
 	 * its sender pressed Retry, the turn that runs it again carries the same `message` and
 	 * `retry: true`, and its prompt is the message as first given: the client drops from what it
@@ -94,8 +100,10 @@ export const AGENT_FEATURES = {
 	sessionChoice: "session-choice",
 	/**
 	 * `start` and `fork` carry `ai`: what the session's runner is handed for the models it calls,
-	 * in place of any key or sign-in of its own, and an `ai` message replaces it whenever it changes
-	 * (the person connected or removed a provider, or the launch was renewed before its deadline). A
+	 * in place of any key or sign-in of its own, for the person who caused the session's turn, and
+	 * an `ai` message replaces it whenever it changes (the person connected or removed a provider,
+	 * the launch was renewed before its deadline, or the next turn was caused by another person,
+	 * whose grants arrive before that `turn` and whose predecessor's have already ended). A
 	 * runner sends each provider's requests to its `baseUrl` with its `placeholder` as the key, and
 	 * adds the launch's own credential in `AI_LAUNCH_HEADER` itself, never handing it to the agent's
 	 * tools. Without the feature neither message has the field and no `ai` message is sent: the
@@ -115,16 +123,91 @@ export const AGENT_FEATURES = {
 	 * With `ai-catalog`: each `ai-catalog` names its launch in `catalogLaunch`, an opaque id that is
 	 * no credential, new with every `ai-catalog`, renewals and one with no providers included. A
 	 * `capabilities` report names, in `catalogLaunch`, the `ai-catalog` whose grants its models were
-	 * listed through, read with them, never a list saved or read under another. The server takes a
-	 * report as what the client offers only while the launch it names was handed for the person's
-	 * AI accounts as they are now: a report naming none, or one handed before the person connected,
-	 * replaced or removed an account, is no report, so a client lists its models again through each
-	 * new `catalogLaunch` and reports them naming it, even when they are the same. Without the
-	 * feature, a report counts for the latest catalog launch handed when it arrives, and for none
-	 * before the first is handed or between a change of the person's accounts and the launch
-	 * handed for them.
+	 * listed through, read with them, never a list saved or read under another (except as
+	 * `account-ids` allows). The server takes a report as what the client offers only while the
+	 * launch it names was handed for the person's AI accounts as they are now: a report naming none,
+	 * or one handed before the person connected, replaced or removed an account, is no report, so a
+	 * client lists its models again through each new `catalogLaunch` and reports them naming it, even
+	 * when they are the same. Without the feature, a report counts for the latest catalog launch
+	 * handed when it arrives, and for none before the first is handed or between a change of the
+	 * person's accounts and the launch handed for them.
 	 */
 	catalogLaunches: "catalog-launches",
+	/**
+	 * With `ai-credentials`: each provider of a grant, in `start`, `fork`, `ai` and `ai-catalog`,
+	 * carries `account`, an opaque id of the person's connection of that provider. It is no
+	 * credential, and none can be recovered from it. For one person, two providers
+	 * with the same `provider` and `account` are the same connection: the id stays the same across
+	 * launches, renewals, links, machines, and restarts and redeploys of the same Chopin, and is new
+	 * once the person connects, replaces or removes that provider. GitHub Copilot through the
+	 * person's GitHub sign-in is the one exception: it is one account, so it keeps its id however
+	 * often they connect a token in its place and go back to it. An `ai-catalog` grant lists the
+	 * models of the connections it names alone; a session's grant reaches the person's accounts as
+	 * they are when each request is sent. With `catalog-launches` too, a client may report a model
+	 * list it read under an earlier catalog launch, naming the new `catalogLaunch`, only when every
+	 * provider of the new grant carries `account` and the list was read for exactly the same
+	 * `provider` and `account` pairs; it still lists the models through the new launch and reports
+	 * what it reads. Without the feature no grant carries `account`.
+	 */
+	accountIds: "account-ids",
+	/**
+	 * With `resumable-sessions` (the server names it only beside that feature): a turn can outlive
+	 * the process that started it. Every `tools`, `part`, `host-tool-call` and `turn-end` of a turn
+	 * carries `seq`, 1 for its first and one more for each after it. A server that is restarting may
+	 * send `turn-handover` for a running turn instead of aborting it: it has applied the turn's frames
+	 * up to `after` and decided every host call among them, and it applies and answers nothing more of
+	 * that turn. The client keeps the turn running across the close, with its pending host calls open
+	 * and every frame after `after` kept, and names it in its next `resume`. The process that takes
+	 * over lists the turns it adopted in `resumed` with its own cursor, `after`; the client resends
+	 * every frame after it, in order, and goes on. A turn the client named that `resumed` does not list
+	 * was not adopted: the client ends it and sends nothing more for it. One not taken back within
+	 * `withinMs` of the close the client aborts; if a later `resumed` lists it anyway, the client sends
+	 * only `turn-end` with `status: "aborted"` and `seq` one after `after`. A frame whose `seq` the
+	 * server has already applied is dropped, and one that skips a number fails the turn. Without the
+	 * feature no frame carries `seq`, and a restart ends a running turn as before.
+	 */
+	turnHandover: "turn-handover",
+	/**
+	 * With `turn-handover` (the server names it only beside that feature): a running turn can outlive
+	 * a server process that stops without warning, as one killed does. A `turn` that carries
+	 * `reattachWithinMs` is armed: the client keeps every frame of it, as if the server had handed
+	 * it over at the last cursor it acknowledged, and sends each one as it comes. The server
+	 * acknowledges with `turn-applied` once storage holds the turn's frames up to `after` and every
+	 * host call among them is decided; the client then keeps only the frames after it. If the link
+	 * closes without a handover, the client keeps the armed turn running as a handed-over one: its
+	 * pending host calls open, its frames after that cursor kept and the next ones held back, and it
+	 * names the turn in its next `resume`. A turn no `resumed` lists within `reattachWithinMs` of the
+	 * close is aborted. A `turn-handover` for an armed turn applies as it does for any other. A turn
+	 * whose kept frames pass the client's cap (32 MiB) is no longer armed and ends with its link. A
+	 * turn a link without the feature takes back is no longer armed. `reattachWithinMs` is at most
+	 * `MAX_TURN_REATTACH_MS`, and a `turn-applied` counts only for an armed turn and an `after` no
+	 * later than the last frame the client sent. Without the feature no `turn`
+	 * carries `reattachWithinMs`, and a link that closes without a handover ends its turns as before.
+	 */
+	turnReattach: "turn-reattach",
+	/**
+	 * With `ai-credentials`: a session's grants are the person's who caused its turn, and change from
+	 * one turn to the next. Per session, the client applies each `start`, `fork` and `ai` that
+	 * arrived before a `turn` before it runs that turn: the grant taken, `models.json` written and
+	 * the model-list refresh it set off settled. A session's grants route that session's requests
+	 * alone; the link's catalog grants (`ai-catalog`) alone say which accounts the client remembers
+	 * and what it reports in `capabilities`. A `turn` that names no `model` runs the default of its
+	 * own session's grants, and its `stream-start` names the model that ran as `provider/id`. Inside
+	 * a session's work, each request to Chopin's `/mcp` carries that session's launch in
+	 * `AI_LAUNCH_HEADER`. Without the feature, a session's grants are only ever the link's own
+	 * person's: a turn anyone else caused is refused in their name.
+	 */
+	turnLaunches: "turn-launches",
+	/**
+	 * After each turn's `turn-end`, background jobs' too, the client says once whether what the
+	 * turn left is saved where another machine can resume it (`flushed`): the turn's worktree
+	 * snapshot is committed to the repository's session store and the session's Atomic session is
+	 * closed, so it may come after the session's `destroy`. Only an idle Planner (no turn running, no
+	 * question open) whose client offers this, and whose latest turn was `flushed: true`, may be
+	 * moved to another machine to free its room; without the feature, or after `flushed: false`,
+	 * it stays where it is.
+	 */
+	portableIdle: "portable-idle",
 } as const;
 
 /**
@@ -147,6 +230,9 @@ export const MAX_LINK_MESSAGE_BYTES = 2 * 1024 * 1024;
  * turn's own message, which the cap above bounds, with room left for the prompt and the tools.
  */
 export const MAX_LINK_ATTACHMENT_BYTES = 1024 * 1024;
+
+/** With `turn-reattach`: the longest a `turn` may ask a client to keep it running after a close, 10 minutes. */
+export const MAX_TURN_REATTACH_MS = 10 * 60_000;
 
 /** WebSocket close codes a Chopin server uses to end a link. */
 export const LINK_CLOSE = {
@@ -174,6 +260,8 @@ const MAX_NOTE = MAX_LINK_NOTE_LENGTH;
 const MAX_TOOLS = 256;
 /** The most sessions one link keeps across a drop. */
 const MAX_HELD_SESSIONS = 64;
+/** The largest `seq` a turn's frame may carry. */
+const MAX_SEQ = Number.MAX_SAFE_INTEGER;
 const MAX_QUESTIONS = 16;
 const MAX_OPTIONS = 32;
 const MAX_TURN_ATTACHMENTS = 20;
@@ -185,6 +273,8 @@ const name = z.string().min(1).max(MAX_NAME);
 const note = z.string().max(MAX_NOTE);
 const text = z.string().max(MAX_LINK_MESSAGE_BYTES);
 const count = z.number().int().nonnegative();
+/** With `turn-handover`: a turn frame's number, 1 for its first and one more for each after it. */
+const seq = z.number().int().min(1).max(MAX_SEQ);
 const json = z.json();
 
 const finishReason = z.strictObject({
@@ -459,18 +549,31 @@ const heldSessions = z.array(z.strictObject({
 	requests: z.array(id).max(MAX_OPEN_REQUESTS),
 })).max(MAX_HELD_SESSIONS);
 
+/**
+ * With `turn-handover`: in `resume`, the turns a client still runs from a `turn-handover`, each in a
+ * session it also names; in `resumed`, with `after`, the turns the server adopted and the last
+ * frame of each it has applied.
+ */
+const heldTurns = z.array(z.strictObject({ session: id, turn: id })).max(MAX_HELD_SESSIONS);
+const adoptedTurns = z.array(z.strictObject({
+	session: id,
+	turn: id,
+	after: z.number().int().min(0).max(MAX_SEQ),
+})).max(MAX_HELD_SESSIONS);
+
 /** An environment variable's name, as a runner sets a provider's key variable. */
 const variable = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/);
 
 /**
- * With `ai-credentials`: what a session's runner is handed for one launch, for the person the
- * Planner runs for. `launch` is the launch's own credential and `expiresAt` its deadline in
+ * With `ai-credentials`: what a session's runner is handed for one launch, for the person who
+ * caused the turn it runs (a link's catalog launch: the person the link acts for). `launch` is the launch's own credential and `expiresAt` its deadline in
  * milliseconds since the epoch; both are present exactly when `providers` is not empty. Each of
  * `providers` is one model provider: its `baseUrl` on Chopin's credential proxy, the `placeholder`
- * that stands in for the person's key there, and the environment variable (`keyVariable`) agents
- * read that provider's key from. `withheld` names each provider the person connected that the
- * launch was not given, with why. An empty `providers` means the runner has no grant now: none
- * was given, or the ones it had ended.
+ * that stands in for the person's key there, the environment variable (`keyVariable`) agents read
+ * that provider's key from, and, with `account-ids`, which of the person's connections it stands
+ * for (`account`). `withheld` names each provider the person connected that the launch was not
+ * given, with why. An empty `providers` means the runner has no grant now: none was given, or the
+ * ones it had ended.
  */
 export const aiGrantsSchema = z.strictObject({
 	launch: z.string().min(1).max(256).optional(),
@@ -480,8 +583,17 @@ export const aiGrantsSchema = z.strictObject({
 		baseUrl: z.string().min(1).max(2_048),
 		placeholder: z.string().min(1).max(256),
 		keyVariable: variable,
+		/** With `account-ids`: which of the person's connections of `provider` this is. */
+		account: z.string().regex(/^[A-Za-z0-9_-]{1,43}$/).optional(),
 	})).max(16),
 	withheld: z.array(z.strictObject({ provider: identifier, reason: identifier })).max(16),
+	/**
+	 * With `turn-launches`, on a session's grants: an opaque id of the person they are for, the same
+	 * for them in every grant and no credential. Absent on a grant that is nobody's. A session whose
+	 * grants name another person, or none, from one `ai` to the next has changed hands: work its
+	 * earlier person's turn began, still running, sends nothing more on it.
+	 */
+	payer: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
 });
 
 /** Every message a client sends. */
@@ -493,14 +605,32 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
 		checkout: checkout.optional(),
 	}),
 	z.strictObject({ type: z.literal("started"), session: id }),
-	z.strictObject({ type: z.literal("start-failed"), session: id, message: note }),
+	z.strictObject({
+		type: z.literal("start-failed"),
+		session: id,
+		message: note,
+		/**
+		 * `session-held`: the session is still open on another machine (its open-session marker
+		 * hasn't cleared), so the client didn't start it from memory instead. Not the machine's fault.
+		 */
+		code: z.enum(["session-held"]).optional(),
+	}),
 	z.strictObject({
 		type: z.literal("tools"),
 		session: id,
 		turn: id,
 		names: z.array(name).max(MAX_TOOLS),
+		/** With `turn-handover`. */
+		seq: seq.optional(),
 	}),
-	z.strictObject({ type: z.literal("part"), session: id, turn: id, part: streamPartSchema }),
+	z.strictObject({
+		type: z.literal("part"),
+		session: id,
+		turn: id,
+		part: streamPartSchema,
+		/** With `turn-handover`. */
+		seq: seq.optional(),
+	}),
 	z.strictObject({
 		type: z.literal("host-tool-call"),
 		session: id,
@@ -508,6 +638,8 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
 		toolCallId: id,
 		toolName: name,
 		input: text,
+		/** With `turn-handover`. */
+		seq: seq.optional(),
 	}),
 	z.strictObject({
 		type: z.literal("turn-end"),
@@ -515,6 +647,8 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
 		turn: id,
 		status: z.enum(["finished", "failed", "aborted"]),
 		message: note.optional(),
+		/** With `turn-handover`. */
+		seq: seq.optional(),
 	}),
 	z.strictObject({
 		type: z.literal("input-request"),
@@ -539,6 +673,11 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
 		request: id,
 		ok: z.boolean(),
 		message: note.optional(),
+		/**
+		 * With `steer-unsent`, on a refused `steer`: the turn it named was no longer running, and
+		 * nothing of it reached the turn.
+		 */
+		unsent: z.literal(true).optional(),
 	}),
 	z.strictObject({ type: z.literal("detach") }),
 	/**
@@ -554,14 +693,56 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
 	}),
 	/**
 	 * With `resumable-sessions`, the first message after `attached`: the sessions this client
-	 * still holds from a link that dropped, and the questions each still waits on.
+	 * still holds from a link that dropped, and the questions each still waits on. With
+	 * `turn-handover`, `turns` names the turns it still runs from a `turn-handover`.
 	 */
-	z.strictObject({ type: z.literal("resume"), sessions: heldSessions }),
+	z.strictObject({
+		type: z.literal("resume"),
+		sessions: heldSessions,
+		/** With `turn-handover`. */
+		turns: heldTurns.optional(),
+	}),
 	/**
 	 * With `ai-catalog`: asks, once per link, for the link's catalog grants (after `resumed` on a
 	 * link that resumes). Asking again changes nothing.
 	 */
 	z.strictObject({ type: z.literal("ai-catalog") }),
+	/**
+	 * With `portable-idle`, after each turn's `turn-end`, possibly after the session's `destroy`;
+	 * a later one for the same turn replaces an earlier one: `flushed: true` once the turn's
+	 * worktree snapshot (`snapshot`, Atomic's id of the session's latest capture; null before any)
+	 * is committed to the repository's session store and the session is closed; `flushed: false`
+	 * when the latest capture left something out (`omitted`, at most 32: Atomic's reason, a
+	 * repository-relative path, its size or how many commits). A later turn of the session makes it
+	 * stale.
+	 */
+	z.strictObject({
+		type: z.literal("flushed"),
+		session: id,
+		turn: id,
+		flushed: z.boolean(),
+		generation: z.number().int().positive().optional(),
+		attestation: z.unknown().optional(),
+		/**
+		 * With a memory checkpoint's attestation: whether the guest said it reseeds its random generator on a
+		 * restore, the version of the document's memory key the image was written with, and the place in the
+		 * snapshot storage it was written to (`memory/<snapshotId>/`), both as the wake answer's `writeKey` issued
+		 * them, and the ID of the key the engine wrote it with, as its save reported it.
+		 */
+		memory: z.strictObject({
+			reseeds: z.boolean(),
+			keyVersion: z.number().int().positive(),
+			snapshotId: z.string().regex(/^mem-[0-9a-f]{32}$/),
+			keyId: z.string().regex(/^[0-9a-f]{16}$/),
+		}).optional(),
+		snapshot: z.string().min(1).max(256).nullable().optional(),
+		omitted: z.array(z.strictObject({
+			reason: z.string().min(1).max(64),
+			path: z.string().max(1024).optional(),
+			bytes: z.number().int().nonnegative().optional(),
+			commits: z.number().int().nonnegative().optional(),
+		})).max(32).optional(),
+	}),
 ]);
 
 const toolSpec = z.strictObject({
@@ -622,6 +803,11 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
 			url: z.string().max(2_048).optional(),
 		}),
 		features: z.array(identifier).max(16).optional(),
+		/**
+		 * With `turn-launches`: the opaque id the link's own person's grants name them by (`payer`), so
+		 * the client tells its own person's sessions from everyone else's without comparing accounts.
+		 */
+		payer: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
 	}),
 	z.strictObject({
 		type: z.literal("refused"),
@@ -694,10 +880,41 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
 		 * running it.
 		 */
 		retry: z.literal(true).optional(),
+		/**
+		 * With `turn-reattach`: keep this turn running for this many milliseconds if the link closes
+		 * without a `turn-handover`, for the next server process to take back.
+		 */
+		reattachWithinMs: z.number().int().min(1).max(MAX_TURN_REATTACH_MS).optional(),
 		tools: z.array(toolSpec).max(MAX_TOOLS),
 		responseFormat: responseFormat.optional(),
 	}),
 	z.strictObject({ type: z.literal("abort"), session: id, turn: id }),
+	/**
+	 * With `turn-handover`: this process is restarting and hands the running turn on. It applied the
+	 * turn's frames up to `after` and decided every host call among them, and applies and answers
+	 * nothing more of it. Keep the turn running, its pending host calls open and its frames after
+	 * `after` kept, and name it in the next `resume`; abort it if no `resumed` lists it within
+	 * `withinMs` of the link closing.
+	 */
+	z.strictObject({
+		type: z.literal("turn-handover"),
+		session: id,
+		turn: id,
+		after: z.number().int().min(0).max(MAX_SEQ),
+		withinMs: z.number().int().min(1),
+	}),
+	/**
+	 * With `turn-reattach`: storage holds the armed turn's frames up to `after`, and every host call
+	 * among them is decided, so a server process that takes the turn over has them. Keep only the
+	 * frames after `after`. Ignore it for a turn that is not armed, and when `after` is past the
+	 * last frame you sent.
+	 */
+	z.strictObject({
+		type: z.literal("turn-applied"),
+		session: id,
+		turn: id,
+		after: z.number().int().min(1).max(MAX_SEQ),
+	}),
 	/**
 	 * With `ai-credentials`: the session's grants changed, and `ai` replaces what `start`, `fork` or
 	 * an earlier `ai` gave. The earlier launch's credential and placeholders stop working; an empty
@@ -739,9 +956,16 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
 	/**
 	 * The answer to `resume`: the sessions the server kept and gave back, each with the questions
 	 * it still holds, open or answered meanwhile. Anything the client held that is not listed has
-	 * ended.
+	 * ended. With `turn-handover`, `turns` lists the turns the server adopted, each with the last
+	 * frame it has applied (`after`): resend every frame after it, in order. A turn the client named
+	 * that is not listed was not adopted.
 	 */
-	z.strictObject({ type: z.literal("resumed"), sessions: heldSessions }),
+	z.strictObject({
+		type: z.literal("resumed"),
+		sessions: heldSessions,
+		/** With `turn-handover`. */
+		turns: adoptedTurns.optional(),
+	}),
 ]);
 
 export type CapabilityCatalog = z.infer<typeof capabilityCatalogSchema>;

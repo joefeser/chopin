@@ -5,6 +5,8 @@ import type {
 	GitHubReferenceLabel,
 } from "@chopin/protocol/github-reference";
 
+import { TwoClockMoment } from "../two-clocks";
+
 export type GitHubUser = {
 	id: string;
 	login: string;
@@ -20,6 +22,14 @@ export type GitHubOrganizationMembership = {
 	state: "active" | "pending";
 	role: "admin" | "member" | "billing_manager";
 };
+
+export type GitHubTeamMembership = {
+	state: "active" | "pending";
+	role: "member" | "maintainer";
+};
+
+/** A team by GitHub's ids for it and its organization, which no rename or new team takes over. */
+export type GitHubTeamIds = { organizationId: number; teamId: number };
 
 export type Repository = {
 	id: string;
@@ -131,11 +141,36 @@ export interface GitHub {
 		clientSecret?: string;
 		refreshToken: string;
 	}): Promise<GitHubTokenGrant>;
+	/**
+	 * Revokes a user's token at GitHub with the App's own credentials, so nobody can use it again:
+	 * `revoked`, or `unknown` where GitHub no longer knows it, as after an earlier revocation or as
+	 * the token ran out.
+	 */
+	revokeToken?(
+		input: { clientId: string; clientSecret: string; accessToken: string },
+	): Promise<"revoked" | "unknown" | void>;
+	/**
+	 * Whether GitHub still knows a user's token, asked with the App's own credentials ("Check a
+	 * token"): false once it doesn't, as after the token was revoked, spent or expired. Throws where
+	 * GitHub didn't say.
+	 */
+	checkToken?(
+		input: { clientId: string; clientSecret: string; accessToken: string },
+	): Promise<boolean>;
 	user(token: string): Promise<GitHubUser>;
 	organizationMembership(
 		token: string,
 		organization: string,
 	): Promise<GitHubOrganizationMembership | undefined>;
+	/**
+	 * `login`'s membership of `team`, members of its child teams included as GitHub counts them; none
+	 * where they aren't in it, or no team has those ids.
+	 */
+	teamMembership(
+		token: string,
+		team: GitHubTeamIds,
+		login: string,
+	): Promise<GitHubTeamMembership | undefined>;
 	installations(token: string, page: number): Promise<InstallationPage>;
 	installations(
 		token: string,
@@ -178,21 +213,34 @@ export interface GitHub {
 
 export class GitHubError extends Error {
 	readonly status: number;
+	/** GitHub refused for its rate limit (a Retry-After, or no requests left), not for who asked. */
+	readonly rateLimited: boolean;
 
-	constructor(message: string, status = 502) {
-		super(message);
+	constructor(
+		message: string,
+		status = 502,
+		options: { rateLimited?: boolean; cause?: unknown } = {},
+	) {
+		super(message, options.cause === undefined ? undefined : { cause: options.cause });
 		this.name = "GitHubError";
 		this.status = status;
+		this.rateLimited = options.rateLimited ?? false;
 	}
 }
 
 export class GitHubTokenError extends GitHubError {
 	readonly terminal: boolean;
+	/**
+	 * GitHub answered with an OAuth error of its own, such as a code it doesn't take: it gave nothing.
+	 * Otherwise, as for a server error or an answer Chopin can't use, it may have.
+	 */
+	readonly refused: boolean;
 
-	constructor(message: string, status = 502, terminal = false) {
+	constructor(message: string, status = 502, terminal = false, refused = terminal) {
 		super(message, status);
 		this.name = "GitHubTokenError";
 		this.terminal = terminal;
+		this.refused = refused;
 	}
 }
 
@@ -205,11 +253,18 @@ type Endpoints = {
 type Options = {
 	fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 	endpoints?: Partial<Endpoints>;
+	/** The wall clock, in milliseconds; `Date.now` unless a test gives another. */
 	clock?: () => number;
+	/**
+	 * This process's monotonic clock, in milliseconds, which with `clock` bounds how long a token's
+	 * installations and repositories are relied on (`ACCESS_CACHE_MS`); `performance.now()` unless a
+	 * test gives another.
+	 */
+	monotonic?: () => number;
 };
 
 type CachedAccess = {
-	expiresAt: number;
+	asked: TwoClockMoment;
 	installations: Promise<GitHubInstallation[]>;
 	repositories: Map<string, RepositoryListing>;
 };
@@ -229,7 +284,12 @@ const DEFAULTS: Endpoints = {
 };
 
 const REQUEST_TIMEOUT_MS = 15_000;
-const ACCESS_CACHE_MS = 30_000;
+/**
+ * How long a token's installations and repositories are relied on, by both the wall clock and this
+ * process's monotonic clock (`TwoClockMoment`): setting the wall clock back doesn't keep a revoked
+ * access longer, nor does a suspend.
+ */
+export const ACCESS_CACHE_MS = 30_000;
 const MAX_LIST_PAGES = 100;
 
 function tokenKey(token: string): string {
@@ -260,6 +320,16 @@ function organizationMembership(value: unknown): GitHubOrganizationMembership {
 		|| (item.state !== "active" && item.state !== "pending")
 		|| (item.role !== "admin" && item.role !== "member" && item.role !== "billing_manager")
 	) throw new GitHubError("GitHub returned an invalid organization membership");
+	return { state: item.state, role: item.role };
+}
+
+function teamMembership(value: unknown): GitHubTeamMembership {
+	let item = record(value);
+	if (
+		!item
+		|| (item.state !== "active" && item.state !== "pending")
+		|| (item.role !== "member" && item.role !== "maintainer")
+	) throw new GitHubError("GitHub returned an invalid team membership");
 	return { state: item.state, role: item.role };
 }
 
@@ -508,12 +578,14 @@ export class GitHubClient implements GitHub, GitHubReferenceSource {
 	readonly #fetch: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 	readonly #endpoints: Endpoints;
 	readonly #clock: () => number;
+	readonly #monotonic: () => number;
 	readonly #access = new Map<string, CachedAccess>();
 
 	constructor(options: Options = {}) {
 		this.#fetch = options.fetch ?? fetch;
 		this.#endpoints = { ...DEFAULTS, ...options.endpoints };
 		this.#clock = options.clock ?? Date.now;
+		this.#monotonic = options.monotonic ?? (() => performance.now());
 	}
 
 	authorize(input: {
@@ -560,6 +632,80 @@ export class GitHubClient implements GitHub, GitHubReferenceSource {
 		}, true);
 	}
 
+	/**
+	 * Revokes a user's token: `revoked` where GitHub revoked it, `unknown` where GitHub no longer
+	 * knows it, which a token that ran out also is. Throws where GitHub did neither.
+	 */
+	async revokeToken(input: {
+		clientId: string;
+		clientSecret: string;
+		accessToken: string;
+	}): Promise<"revoked" | "unknown"> {
+		let status = await this.#applicationToken(
+			"DELETE",
+			input,
+			"GitHub token revocation is unavailable",
+		);
+		if (status >= 200 && status < 300) return "revoked";
+		// 404: GitHub no longer knows the token, as once it was revoked or has expired.
+		if (status === 404) return "unknown";
+		// 422 is GitHub refusing to answer ("Validation failed, or the endpoint has been spammed"), not
+		// proof the token is gone: it is only where GitHub's check then doesn't know it.
+		if (status === 422 && !await this.checkToken(input)) return "unknown";
+		throw new GitHubError("GitHub didn't revoke the token", status >= 500 ? 502 : status);
+	}
+
+	async checkToken(input: {
+		clientId: string;
+		clientSecret: string;
+		accessToken: string;
+	}): Promise<boolean> {
+		let status = await this.#applicationToken(
+			"POST",
+			input,
+			"GitHub's token check is unavailable",
+		);
+		if (status === 200) return true;
+		if (status === 404) return false;
+		// 422 is GitHub refusing to answer ("Validation failed, or the endpoint has been spammed").
+		throw new GitHubError("GitHub didn't check the token", status >= 500 ? 502 : status);
+	}
+
+	/**
+	 * Sends a user's token to GitHub's `/applications/{client_id}/token` with the App's own
+	 * credentials, and returns the status GitHub answered with. The answer's body, which can echo the
+	 * token, is never read.
+	 */
+	async #applicationToken(
+		method: "POST" | "DELETE",
+		input: { clientId: string; clientSecret: string; accessToken: string },
+		unavailable: string,
+	): Promise<number> {
+		let response: Response;
+		try {
+			response = await this.#fetch(
+				new URL(`/applications/${encodeURIComponent(input.clientId)}/token`, this.#endpoints.api),
+				{
+					method,
+					headers: {
+						accept: "application/vnd.github+json",
+						authorization: `Basic ${
+							Buffer.from(`${input.clientId}:${input.clientSecret}`).toString("base64")
+						}`,
+						"content-type": "application/json",
+					},
+					body: JSON.stringify({ access_token: input.accessToken }),
+					redirect: "error",
+					signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+				},
+			);
+		} catch {
+			throw new GitHubError(unavailable);
+		}
+		await response.body?.cancel().catch(() => {});
+		return response.status;
+	}
+
 	async #token(parameters: Record<string, string>, refreshing: boolean): Promise<GitHubTokenGrant> {
 		let response: Response;
 		try {
@@ -583,6 +729,8 @@ export class GitHubClient implements GitHub, GitHubReferenceSource {
 				refreshing ? "GitHub rejected the token refresh" : "GitHub rejected the OAuth exchange",
 				terminal ? 401 : response.status === 429 ? 429 : 502,
 				terminal,
+				// An OAuth error GitHub named, not a server's failure: it gave nothing.
+				typeof value?.error === "string" && response.status < 500 && response.status !== 429,
 			);
 		}
 		if (
@@ -618,6 +766,21 @@ export class GitHubClient implements GitHub, GitHubReferenceSource {
 			return organizationMembership(
 				await this.#api(`/user/memberships/orgs/${encodeURIComponent(organization)}`, token),
 			);
+		} catch (err) {
+			if (err instanceof GitHubError && err.status === 404) return undefined;
+			throw err;
+		}
+	}
+
+	async teamMembership(
+		token: string,
+		team: GitHubTeamIds,
+		login: string,
+	): Promise<GitHubTeamMembership | undefined> {
+		let path = `/organizations/${team.organizationId}/team/${team.teamId}`
+			+ `/memberships/${encodeURIComponent(login)}`;
+		try {
+			return teamMembership(await this.#api(path, token));
 		} catch (err) {
 			if (err instanceof GitHubError && err.status === 404) return undefined;
 			throw err;
@@ -811,15 +974,14 @@ export class GitHubClient implements GitHub, GitHubReferenceSource {
 		name: string,
 	): Promise<InstalledRepository | undefined> {
 		let fullName = `${owner}/${name}`.toLowerCase();
-		let now = this.#clock();
 		for (let [key, entry] of this.#access) {
-			if (entry.expiresAt <= now) this.#access.delete(key);
+			if (entry.asked.left(ACCESS_CACHE_MS) <= 0) this.#access.delete(key);
 		}
 		let key = tokenKey(token);
 		let cached = this.#access.get(key);
-		if (!cached || cached.expiresAt <= now) {
+		if (!cached || cached.asked.left(ACCESS_CACHE_MS) <= 0) {
 			cached = {
-				expiresAt: now + ACCESS_CACHE_MS,
+				asked: new TwoClockMoment(this.#clock, this.#monotonic),
 				installations: this.#installationIndex(token),
 				repositories: new Map(),
 			};

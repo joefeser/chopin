@@ -16,7 +16,13 @@ import { parseArgs } from "node:util";
 import { SQL } from "bun";
 
 import { BUDGET_MS, Probe } from "./overlap";
-import { checkEdits, checkTurns, gates, summarize } from "./deploy-under-load/analysis";
+import {
+	checkEdits,
+	checkTurns,
+	gates,
+	plannerReturns,
+	summarize,
+} from "./deploy-under-load/analysis";
 import { RESTART_QUIET_MS } from "../packages/protocol/restart";
 import { GRACE_MS } from "./deploy-under-load/client";
 import { startEnvironment } from "./deploy-under-load/environment";
@@ -67,8 +73,8 @@ const USAGE = `usage:
 options: --proxy <caddy|holding, caddy> --port <proxy port, 8810> --documents <3> --editors <6, at least
   the documents> --hand-overs <3> --mcp-clients <2> --held <documents with a turn running at each
   signal, 3> --type-ms <250> --request-ms <1500> --turn-ms <300> --turn-wait-ms <10000>
-  --unready-ms <300> --planner-window-ms <10000> --warm-ms <1500> --settle-ms <2000>
-  --between-ms <3000> --restart-jitter-ms <a tab's own, 1000> --max-gap-ms <${BUDGET_MS}> --report <.scratch/deploy-under-load.json>
+  --unready-ms <150> --planner-window-ms <10000> --warm-ms <1500> --settle-ms <2000>
+  --between-ms <3000> --restart-jitter-ms <as the restart notice says, as a tab does> --max-gap-ms <${BUDGET_MS}> --report <.scratch/deploy-under-load.json>
   --skip-build --keep-database`;
 
 export function parseArguments(argv: string[], env: Record<string, string | undefined>): Options {
@@ -90,7 +96,7 @@ export function parseArguments(argv: string[], env: Record<string, string | unde
 			"request-ms": { type: "string", default: "1500" },
 			"turn-ms": { type: "string", default: "300" },
 			"turn-wait-ms": { type: "string", default: "10000" },
-			"unready-ms": { type: "string", default: "300" },
+			"unready-ms": { type: "string", default: "150" },
 			"planner-window-ms": { type: "string", default: "10000" },
 			"warm-ms": { type: "string", default: "1500" },
 			"settle-ms": { type: "string", default: "2000" },
@@ -234,16 +240,21 @@ export async function run(options: Options): Promise<{ report: Report; passed: b
 		documents = await seedDocuments(env, options);
 		step(`${documents.length} documents seeded`);
 		sample = sampling(env);
-		// Opening a document is what asks its owner's machine for a Planner, so the editors come first.
 		await startEditors(documents);
 		step(`${options.editors} editors open and typing`);
-		planners = await startPlanners(env, documents, options.turnMs);
-		step(`${planners.backends.length} Planners attached`);
 		mcpClients = Array.from(
 			{ length: options.mcpClients },
 			() => new McpClient(env.origin, "mona"),
 		);
 		for (let client of mcpClients) await client.initialize();
+		// Opening a document asks for no Planner (apps/server/src/experiments/lease-cause.ts); its
+		// owner's first Chat message does. With no pool machine paired yet, the message is refused and
+		// the document waits in the pool's line, so each machine paired next takes one.
+		let firstMessages = new Requests(mcpClients[0]!, "f");
+		await Promise.all(documents.map(document => firstMessages.composer(document, "first message")));
+		step(`${documents.length} first Chat messages sent`);
+		planners = await startPlanners(env, documents, options.turnMs);
+		step(`${planners.backends.length} Planners attached`);
 		reads = mcpClients.map(client => client.read(documents.map(document => document.id), 200));
 		if (!options.skipBuild) {
 			build = await startBuild(env);
@@ -340,6 +351,8 @@ export async function run(options: Options): Promise<{ report: Report; passed: b
 			if (backend.errors.length) console.warn(backend.errors.join("\n"));
 		}
 		let finalSlot = await env.serving();
+		// The run's own stop closes every link: none of those is a hand-over's.
+		let stopping = performance.now();
 		let closed = finalSlot ? await env.stop(finalSlot) : null;
 		let sources = await readSources(env.database, documents.map(document => document.id));
 		let edits = documents.flatMap(document =>
@@ -360,17 +373,19 @@ export async function run(options: Options): Promise<{ report: Report; passed: b
 			);
 			let gaps = losses.map(loss => (loss.reopenedAt ?? performance.now()) - loss.lostAt);
 			let attempts = losses.flatMap(loss => loss.attempts);
-			let resumes = planners!.backends.flatMap(backend =>
-				backend.resumes.filter(resume =>
-					resume.at >= (record.moments.releasedAt ?? from) && resume.at < to
-				)
-					.map(resume => resume.at - (record.moments.releasedAt ?? from))
+			// Links come back after the hand-over's own steps have ended: they are its until the next
+			// hand-over is told, or the run begins stopping.
+			let returns = plannerReturns(
+				planners!.backends,
+				intervals.map((interval, at) => {
+					let releasedAt = records[at]?.moments.releasedAt;
+					return releasedAt === undefined ? interval : { ...interval, releasedAt };
+				}),
+				position,
+				stopping,
 			);
-			let misses = records[position]!.plannerMissLines
-				+ planners!.backends.filter(backend =>
-					backend.closes.some(close => close.at >= from && close.at < to)
-					&& !backend.resumes.some(resume => resume.at >= from && resume.at < to)
-				).length;
+			let resumes = returns.resumes;
+			let misses = records[position]!.plannerMissLines + returns.missed;
 			let abandoned = record.cut.abandoned.length;
 			let busy = (slot: Slot, begin: number, end: number) => {
 				let points = stats.cpu.filter(point =>
@@ -436,6 +451,8 @@ export async function run(options: Options): Promise<{ report: Report; passed: b
 				abandoned,
 			};
 		});
+		// Read once, so the gate and the report say the same of the credentials.
+		let credentials = planners.credentials();
 		let measures: Measures = {
 			budgetMs: BUDGET_MS,
 			graceMs: GRACE_MS,
@@ -466,6 +483,7 @@ export async function run(options: Options): Promise<{ report: Report; passed: b
 			},
 			connector: { withdrawn: planners.connector.withdrawn.length },
 			api: { calls: planners.calls.calls, failures: planners.calls.failures.length },
+			credentials,
 			...(built ? { build: built } : {}),
 		};
 		let list = gates(measures);
@@ -505,6 +523,11 @@ export async function run(options: Options): Promise<{ report: Report; passed: b
 					failures: mcpClients.flatMap(client => client.failures).slice(0, 10),
 				},
 				api: { calls: planners.calls.calls, failures: planners.calls.failures.slice(0, 10) },
+				credentials: {
+					...credentials,
+					renewalCalls: planners.renewals.calls,
+					renewalFailures: planners.renewals.failures.slice(0, 10),
+				},
 				connector: {
 					reopened: planners.connector.reopened,
 					withdrawn: planners.connector.withdrawn,

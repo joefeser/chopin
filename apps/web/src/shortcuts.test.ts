@@ -6,6 +6,7 @@ import {
 	shortcutLabel,
 	shortcutPlatform,
 	SHORTCUTS,
+	startsSequence,
 } from "./shortcuts";
 
 import type { ShortcutContext, ShortcutKey } from "./shortcuts";
@@ -39,9 +40,9 @@ describe("shortcut registry", () => {
 
 	test("live shortcuts avoid the editor's formatting and history chords", () => {
 		// The editor claims ⌘K only for selected text; otherwise it falls through to search.
-		let editor = SHORTCUTS.filter(entry => entry.display && entry.id !== "link").map(entry =>
-			`${entry.shift}:${entry.key}`
-		);
+		let editor = SHORTCUTS.filter(entry =>
+			entry.display && entry.group === "Editing" && entry.id !== "link"
+		).map(entry => `${entry.shift}:${entry.key}`);
 		for (let entry of SHORTCUTS.filter(entry => entry.mod && !entry.display)) {
 			expect(editor).not.toContain(`${entry.shift}:${entry.key}`);
 		}
@@ -177,6 +178,41 @@ describe("matchShortcut", () => {
 		expect(
 			matchShortcut(key("Dead", { code: "KeyN", altKey: true, isComposing: true }), "mac", idle),
 		).toBeUndefined();
+	});
+
+	test("the sidebar shows decisions with G then D and projects with G then P, as Linear goes", () => {
+		expect(shortcutLabel("show-decisions", "mac")).toBe("G then D");
+		expect(shortcutLabel("show-projects", "other")).toBe("G then P");
+		expect(shortcutKeys("show-decisions", "other")).toEqual(["G", "D"]);
+		expect(matchShortcut(key("d"), "mac", idle, "g")).toBe("show-decisions");
+		expect(matchShortcut(key("p"), "other", idle, "g")).toBe("show-projects");
+		// The second key alone, or after another key, is no shortcut.
+		expect(matchShortcut(key("d"), "mac", idle)).toBeUndefined();
+		expect(matchShortcut(key("d"), "mac", idle, "f")).toBeUndefined();
+	});
+
+	test("G then a key never fires in a field, with a modifier or with Shift", () => {
+		expect(startsSequence(key("g"), idle)).toBe(true);
+		expect(startsSequence(key("g"), typing)).toBe(false);
+		expect(startsSequence(key("g", { metaKey: true }), idle)).toBe(false);
+		expect(startsSequence(key("g", { altKey: true }), idle)).toBe(false);
+		expect(startsSequence(key("h"), idle)).toBe(false);
+		expect(matchShortcut(key("d"), "mac", typing, "g")).toBeUndefined();
+		expect(matchShortcut(key("d", { metaKey: true }), "mac", idle, "g")).toBeUndefined();
+		expect(matchShortcut(key("d", { ctrlKey: true }), "other", idle, "g")).toBeUndefined();
+		expect(matchShortcut(key("D", { shiftKey: true }), "mac", idle, "g")).toBeUndefined();
+		// The browsers' bookmark-all-tabs chord is left to the browser.
+		expect(matchShortcut(key("d", { metaKey: true, shiftKey: true }), "mac", idle))
+			.toBeUndefined();
+		expect(matchShortcut(key("d", { ctrlKey: true, shiftKey: true }), "other", idle))
+			.toBeUndefined();
+	});
+
+	test("the inbox's K and J are listed, and left to the inbox", () => {
+		expect(shortcutKeys("previous-decision", "mac")).toEqual(["K"]);
+		expect(shortcutKeys("next-decision", "other")).toEqual(["J"]);
+		expect(matchShortcut(key("k"), "mac", idle)).toBeUndefined();
+		expect(matchShortcut(key("j"), "other", idle)).toBeUndefined();
 	});
 
 	test("editor chords are listed but never handled", () => {

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { failureReason } from "@chopin/protocol/agent-failure";
 import type { ReactNode } from "react";
 
 import { withChopinMention } from "../../chat/ask-chopin";
@@ -7,10 +8,9 @@ import { ConnectionBannerView } from "../../chat/connection-banner";
 import { connectionStep, INITIAL_MEMORY } from "../../chat/connection-phase";
 import { ErrorState } from "../../chat/error-state";
 import { failureView } from "../../chat/failure";
-import { plannerGlyph, plannerStatus, PRESENCE_WORDS } from "../../chat/planner-status";
+import { plannerStatus, PRESENCE_WORDS } from "../../chat/planner-status";
 import { ChopinMark } from "@chopin/editor";
 import { QuietNote } from "../../chat/quiet-note";
-import { MachineGlyph, PlannerNote } from "../../machine-button";
 import { machineFix } from "../../machine-fix";
 import { boundedChatError } from "../../chat/references";
 import { mentionCandidates } from "../../chat/mentions";
@@ -22,6 +22,7 @@ import "../../chat/presence-dot.css";
 import type { Chat, Session } from "@chopin/protocol";
 import type { FileView } from "../../chat/attachments/files";
 import type { ChatComposerProps } from "../../chat/composer";
+import type { RunnerOs } from "../../chat/os-chip";
 
 const HANDLE = "maggieappleton";
 
@@ -44,7 +45,6 @@ let CHAT_ENTRIES: Chat.Entry[] = [
 	},
 ];
 
-const STARTING: Session.PlannerAttachment = { state: "starting", login: "mona" };
 const FAILING: Session.PlannerAttachment = {
 	state: "starting",
 	login: "mona",
@@ -55,10 +55,6 @@ const FAILING: Session.PlannerAttachment = {
 	},
 };
 
-function status(planner: Session.PlannerAttachment) {
-	return plannerStatus(planner, "Build box");
-}
-
 let MENTIONS = [
 	HANDLE,
 	...mentionCandidates({ authors: [], people: [], planner: true, self: HANDLE })
@@ -66,7 +62,7 @@ let MENTIONS = [
 ];
 
 type Specimen =
-	& Pick<ChatComposerProps, "banner" | "notice" | "run" | "unavailable">
+	& Pick<ChatComposerProps, "banner" | "light" | "notice" | "run" | "unavailable">
 	& {
 		sending?: boolean;
 		text?: string;
@@ -74,6 +70,8 @@ type Specimen =
 		files?: FileView[];
 		/** Speech can be turned into words: the microphone, and the voice while it listens. */
 		dictation?: "idle" | "listening";
+		/** The server runs a pool: the OS chip, choosing until chopin is asked to work, then `fixed`. */
+		os?: { os: RunnerOs; fixed: boolean };
 	};
 
 /** The files staged for the specimen's message: a picture, one uploading and one refused. */
@@ -117,7 +115,9 @@ export function ComposerSpecimen(
 		banner,
 		dictation,
 		files,
+		light,
 		notice,
+		os,
 		run,
 		sending = false,
 		text = "",
@@ -157,7 +157,11 @@ export function ComposerSpecimen(
 					onRetry: () => {},
 				}
 				: undefined}
+			light={light}
 			notice={notice}
+			os={os
+				? { ...os, disabled: false, onChoose: () => {}, onNewDocument: () => {} }
+				: undefined}
 			onSubmit={() => {}}
 			references={{ disabled: false, onMentionDocs: () => setDraft(value => `${value}#`) }}
 			format={{ shown: true, disabled: !draftable, onToggle: () => {} }}
@@ -225,7 +229,7 @@ let NOTES: { label: string; node: ReactNode }[] = [
 		label: "chopin couldn't take it: only visible to you, How to fix",
 		node: (
 			<QuietNote
-				fix={machineFix(plannerStatus(FAILING), { mine: false, choose: true, place: "note" })}
+				fix={machineFix(plannerStatus(FAILING))}
 				text="Can't connect to @mona's machine: exit 1. Try again once that is fixed."
 				ts={1_787_913_720}
 			/>
@@ -246,7 +250,12 @@ let NOTES: { label: string; node: ReactNode }[] = [
 let BANNERS: { label: string; node: ReactNode }[] = [
 	{
 		label: "Reply failed, Retry",
-		node: <FailureSpecimen failure={{ kind: "error", detail: "429 Too Many Requests" }} retry />,
+		node: (
+			<FailureSpecimen
+				failure={{ kind: "error", detail: failureReason({ status: 429 }, "", "reply") }}
+				retry
+			/>
+		),
 	},
 	{
 		label: "Retrying",
@@ -276,24 +285,6 @@ function FailureSpecimen(
 		/>
 	);
 }
-
-/**
- * The machine button's dot and the top of its menu, as the state of the document's machine changes
- * them: one sentence, or the fix-it steps where there is something to fix. Each dot comes from the
- * same `plannerGlyph` as the real button: a healthy machine leaves its own green, and no machine
- * connected has no dot at all, never that green.
- */
-let PRESENCE = [
-	{ label: "Connected: the machine's own dot", planner: undefined },
-	{ label: "Connecting to the machine", planner: status(STARTING) },
-	{ label: "Can't connect to the machine", planner: status(FAILING) },
-	{ label: "Machine offline", planner: status({ state: "disconnected", login: "mona" }) },
-	{
-		label: "Machine stepped away",
-		planner: status({ state: "held", login: "mona", until: "2026-11-04T18:31:00.000Z" }),
-	},
-	{ label: "No machine connected: no dot", planner: status({ state: "none" }) },
-] as const;
 
 export function ConversationPlate() {
 	return (
@@ -367,6 +358,14 @@ export function ConversationPlate() {
 					<ComposerSpecimen dictation="listening" text="Ship the cap" />
 				</div>
 				<div>
+					<StateLabel>Its OS, before chopin is asked</StateLabel>
+					<ComposerSpecimen os={{ os: "linux", fixed: false }} text="Plan the build server" />
+				</div>
+				<div>
+					<StateLabel>Its OS, fixed</StateLabel>
+					<ComposerSpecimen os={{ os: "windows", fixed: true }} text="Plan the desktop installer" />
+				</div>
+				<div>
 					<StateLabel>chopin working</StateLabel>
 					<ComposerSpecimen run={{ action: "stop", disabled: false, onClick: () => {} }} />
 				</div>
@@ -378,27 +377,6 @@ export function ConversationPlate() {
 					<StateLabel>Archived</StateLabel>
 					<ComposerSpecimen unavailable="archived" />
 				</div>
-			</div>
-			<div className="design-audit-planner-presence">
-				{PRESENCE.map(({ label, planner }) => (
-					<div key={label}>
-						<StateLabel>{label}</StateLabel>
-						<div className="design-audit-planner-glyph">
-							<MachineGlyph
-								machine={{ service: false, connected: true, reauthorize: false }}
-								planner={plannerGlyph(planner)}
-							/>
-							{planner && (
-								<PlannerNote
-									fix={planner.kind === "none"
-										? undefined
-										: machineFix(planner, { mine: true, choose: true, place: "menu" })}
-									status={planner}
-								/>
-							)}
-						</div>
-					</div>
-				))}
 			</div>
 			<div className="design-audit-planner-presence">
 				{(["active", "connecting", "failing", "away"] as const).map(presence => (

@@ -1,4 +1,4 @@
-import { AgentApp, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
+import { AgentApp, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
 import type { McpServer } from "@agentclientprotocol/sdk";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -13,7 +13,42 @@ function remoteUrl(cwd: string, ...args: string[]) {
 	return asked.status === 0 ? asked.stdout.trim() : null;
 }
 
-if (process.argv.includes("--fail-start")) process.exit(1);
+if (process.argv.includes("--fail-start")) {
+	process.stderr.write(`cannot start: the key ghp_${"A".repeat(36)} was refused\n`);
+	process.exit(1);
+}
+
+/**
+ * One call to its model, as an agent finishing its turn makes. A refused call fails its turn, as
+ * atomic-acp fails one, with --refused-wait as one whose answer asked it to wait 20 minutes; with
+ * --end-turn the turn ends all the same, and with --wait-after-call the agent goes on with its turn
+ * until it is cancelled.
+ */
+async function lastModelCall() {
+	let response = await fetch(`${process.env.OPENAI_BASE_URL}/chat/completions`, {
+		method: "POST",
+		headers: {
+			authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+			"content-type": "application/json",
+		},
+		body: JSON.stringify({ model: "fake-model", messages: [{ role: "user", content: "done?" }] }),
+	});
+	let text = await response.text();
+	if (process.argv.includes("--wait-after-call")) {
+		await new Promise<void>(resolve => cancelled = resolve);
+		return { stopReason: "cancelled" as const };
+	}
+	if (!response.ok && process.argv.includes("--refused-wait")) {
+		throw new RequestError(-32603, `${response.status} ${text}`, {
+			retryAfterMs: 1_200_000,
+			status: response.status,
+		});
+	}
+	if (!response.ok && !process.argv.includes("--end-turn")) {
+		throw new Error(`${response.status} ${text}`);
+	}
+	return { stopReason: "end_turn" as const };
+}
 
 let servers: McpServer[] = [];
 let cwd = "";
@@ -35,9 +70,13 @@ let app = new AgentApp()
 			};
 		},
 	)
-	.onRequest("session/new", ({ params }) => {
+	.onRequest("session/new", async ({ params }) => {
 		servers = params.mcpServers;
 		cwd = params.cwd;
+		// The MCP servers it was handed, for a test to read.
+		if (process.env.CHOPIN_TEST_SERVERS) {
+			await writeFile(process.env.CHOPIN_TEST_SERVERS, JSON.stringify(servers));
+		}
 		return { sessionId: "implementation-acp-session" };
 	})
 	.onNotification("session/cancel", () => cancelled())
@@ -126,6 +165,35 @@ let app = new AgentApp()
 		}
 		// The agent's own turn interrupted, as when Ctrl-C reaches it with the connector.
 		if (process.argv.includes("--self-cancel")) return { stopReason: "cancelled" as const };
+		if (process.argv.includes("--refusal")) return { stopReason: "refusal" as const };
+		if (process.argv.includes("--max-tokens")) return { stopReason: "max_tokens" as const };
+		// A turn that failed in words that hold a credential of the run's, over several lines.
+		// A turn that failed in a provider's words holding credentials in several shapes (each from
+		// CHOPIN_TEST_SECRETS, a JSON list), with atomic-acp's data about the failure.
+		if (process.argv.includes("--failed-with-secret")) {
+			let [key, basic, escaped, pem] = JSON.parse(
+				process.env.CHOPIN_TEST_SECRETS ?? "[]",
+			) as string[];
+			throw new RequestError(
+				-32603,
+				`401: {"message":"Incorrect API key provided: ${key}","headers":"Authorization: Basic ${basic}",`
+					+ `"body":"{\\"token\\":\\"${escaped}\\"}","key":"-----BEGIN PRIVATE KEY-----\\n${pem}`
+					+ `\\n-----END PRIVATE KEY-----"} ${process.env.DEPLOY_KEY}\n    at request (provider.ts:12)`,
+				{ status: 401, provider: "openai", model: "gpt-6-luna" },
+			);
+		}
+		// A turn its model's provider asked to wait longer than the agent waits, failed as atomic-acp
+		// fails one: in Atomic's words, with the wait the provider asked for.
+		let limited = process.argv.find(arg => arg.startsWith("--rate-limited="));
+		if (limited) {
+			let seconds = Number(limited.slice("--rate-limited=".length));
+			throw new RequestError(
+				-32603,
+				`Provider rate limit reached (HTTP 429). The ${seconds}s wait exceeds the configured 600s `
+					+ "retry limit. Switch models or try again after the rate limit resets.",
+				{ retryAfterMs: seconds * 1000, status: 429, provider: "openai", model: "gpt-6-luna" },
+			);
+		}
 		if (process.argv.includes("--hang")) {
 			if (process.argv.includes("--activity")) {
 				await ownerClient.notify("session/update", {
@@ -155,23 +223,6 @@ let app = new AgentApp()
 						});
 					}
 				}
-				if (process.argv.includes("--permission-activity")) {
-					let answer = await ownerClient.request("session/request_permission", {
-						sessionId: params.sessionId,
-						toolCall: { toolCallId: "tests", title: "Running server tests", kind: "execute" },
-						options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }],
-					});
-					if (answer.outcome.outcome !== "selected") throw new Error("Permission was refused");
-					await ownerClient.notify("session/update", {
-						sessionId: params.sessionId,
-						update: {
-							sessionUpdate: "tool_call_update",
-							toolCallId: "tests",
-							title: "Checking test results",
-							status: "in_progress",
-						},
-					});
-				}
 			}
 			await new Promise<void>(resolve => cancelled = resolve);
 			return { stopReason: "cancelled" as const };
@@ -185,16 +236,31 @@ let app = new AgentApp()
 			if (branch.stdout.trim()) throw new Error(`Rebuild started on a branch: ${branch.stdout}`);
 			// Outlive a heartbeat, as an agent finishing its turn after report_rebuild does.
 			if (process.argv.includes("--slow")) await new Promise(resolve => setTimeout(resolve, 200));
+			// Call its model once more to finish its turn after report_rebuild, as every agent does.
+			if (process.argv.includes("--last-model-call")) return await lastModelCall();
 			return { stopReason: "end_turn" as const };
 		}
-		if (process.argv.includes("--live")) {
-			let text = params.prompt.map(part => part.type === "text" ? part.text : "").join("\n");
-			if (
-				!text.includes("ends at the last complete_task") || text.includes("report_verification")
-				|| text.includes("request_revision")
-			) throw new Error("Live instruction missing");
-			return { stopReason: "end_turn" as const };
+		// Any build's agent calling its model, whatever it was asked to build; with --slow, once it
+		// has outlived a heartbeat.
+		if (process.argv.includes("--model-call")) {
+			if (process.argv.includes("--slow")) await new Promise(resolve => setTimeout(resolve, 200));
+			return await lastModelCall();
 		}
+		// An agent that gives up on a model call it made and fails its turn while the call is answered.
+		if (process.argv.includes("--abandon-model-call")) {
+			let given = new AbortController();
+			void fetch(`${process.env.OPENAI_BASE_URL}/chat/completions`, {
+				method: "POST",
+				headers: { authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+				body: "{}",
+				signal: given.signal,
+			}).catch(() => {});
+			await new Promise(resolve => setTimeout(resolve, 150));
+			given.abort();
+			throw new Error("The agent gave up.");
+		}
+		// An agent that ends its turn at once, having done nothing.
+		if (process.argv.includes("--end-turn")) return { stopReason: "end_turn" as const };
 		let rebuilding = process.argv.includes("--complete")
 			&& params.prompt.some(part => part.type === "text" && part.text.includes("read_rebuild"));
 		if (

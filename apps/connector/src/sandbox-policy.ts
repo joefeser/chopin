@@ -1,13 +1,9 @@
-import { isIPv6 } from "node:net";
+import { isIP, isIPv6 } from "node:net";
 
-/** What the owner chose for the sandbox, saved with the rest of `chopin connect`'s settings. */
+/** What the operator chose for the sandbox, saved with the rest of `chopin connect`'s settings. */
 export type SandboxSettings = {
 	/** Hosts agents may reach beyond the built-in list (`host`, `*.host` or `host:port`). */
 	hosts?: string[];
-	/** Directories agents may write beyond their worktree and own state, shared with each microVM. */
-	writable?: string[];
-	/** Files and folders inside what a microVM is given that no agent may read or write. */
-	hidden?: string[];
 };
 
 /**
@@ -44,25 +40,51 @@ export const HOST_GROUPS = {
 		"openrouter.ai",
 		"*.openai.azure.com",
 	],
-	/** Certificate revocation checks, which the JVM, .NET and package managers make while downloading. */
+	/** Certificate revocation and AIA endpoints, which proxy-aware clients reach while verifying TLS chains. */
 	certificates: [
 		"ocsp.digicert.com",
 		"crl3.digicert.com",
 		"crl4.digicert.com",
+		"cacerts.digicert.com:80",
 		"ocsp.sectigo.com",
 		"crl.sectigo.com",
+		"crt.sectigo.com:80",
 		"ocsp.usertrust.com",
 		"crl.usertrust.com",
 		"ocsp.globalsign.com",
+		"ocsp2.globalsign.com:80",
 		"crl.globalsign.com",
+		"secure.globalsign.com:80",
 		"ocsp.ssl.com",
 		"crls.ssl.com",
 		"ocsp.identrust.com",
 		"crl.identrust.com",
 		"oneocsp.microsoft.com",
-		"r10.o.lencr.org",
-		"r11.o.lencr.org",
+		"crl2.microsoft.com:80",
+		"caissuers.microsoft.com:80",
+		"c.pki.goog:80",
+		"i.pki.goog:80",
 		"x1.c.lencr.org",
+		"x1.i.lencr.org:80",
+		"x2.c.lencr.org:80",
+		"x2.i.lencr.org:80",
+		"ye.c.lencr.org:80",
+		"ye.i.lencr.org:80",
+		"ye1.c.lencr.org:80",
+		"ye1.i.lencr.org:80",
+		"yr.c.lencr.org:80",
+		"yr.i.lencr.org:80",
+		"yr2.c.lencr.org:80",
+		"yr2.i.lencr.org:80",
+		"ocsp.r2m04.amazontrust.com:80",
+		"crl.r2m04.amazontrust.com:80",
+		"crt.r2m04.amazontrust.com:80",
+		"ocsp.rootca1.amazontrust.com:80",
+		"crl.rootca1.amazontrust.com:80",
+		"crt.rootca1.amazontrust.com:80",
+		"ocsp.rootg2.amazontrust.com:80",
+		"crl.rootg2.amazontrust.com:80",
+		"crt.rootg2.amazontrust.com:80",
 	],
 	javascript: [
 		"registry.npmjs.org",
@@ -143,8 +165,6 @@ export const HOST_GROUPS = {
 	nix: ["cache.nixos.org", "channels.nixos.org"],
 } as const satisfies Record<string, readonly string[]>;
 
-export type HostGroup = keyof typeof HOST_GROUPS;
-
 /** The built-in hosts, every group's together. */
 export const BUILT_IN_HOST_LIST: readonly string[] = [
 	...new Set(Object.values(HOST_GROUPS).flat()),
@@ -204,6 +224,75 @@ export function matchingEntries(
 	});
 }
 
+/**
+ * The name a sandbox reaches the host's own loopback by, as a container reaches its host by
+ * `host.docker.internal`: its image's `/etc/hosts` gives it the gateway's address, and the proxy
+ * takes it to the host's loopback on a port a loopback entry of its list allows (see `loopbackEntry`),
+ * and refuses every other.
+ */
+export const HOST_NAME = "host.chopin.internal";
+
+/**
+ * The address or name `host` stands for as a URL's host, as browsers, Node and curl read one: the
+ * forms of IPv4 an address may be written in (`2130706433`, `0x7f.1`, `127.1`, `0177.0.0.1`) are
+ * dotted decimal, an IPv6 address is in brackets in its shortest form (`[0:0::1]` is `[::1]`,
+ * `[::ffff:127.0.0.1]` is `[::ffff:7f00:1]`), and a name is in lowercase without its trailing dots.
+ * Undefined for what is no host.
+ */
+export function hostAddress(host: string): string | undefined {
+	let bare = host.replace(/^\[(.*)\]$/, "$1").replace(/\.+$/, "");
+	try {
+		return new URL(`http://${bare.includes(":") ? `[${bare}]` : bare}/`).hostname;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Whether `host`, written in any form `hostAddress` reads, is the loopback of the machine it is said
+ * on: `localhost` or a name under it, an address of 127.0.0.0/8 or `::1`, one of them mapped into
+ * IPv6, or the unspecified address (`0.0.0.0`, `::`), which connects there too. In a sandbox, that
+ * is its own.
+ */
+export function loopbackName(host: string) {
+	let address = hostAddress(host);
+	if (address === undefined) return false;
+	if (address === "localhost" || address.endsWith(".localhost")) return true;
+	let six = /^\[(.*)\]$/.exec(address)?.[1];
+	if (six === undefined) {
+		return address.startsWith("127.") && isIP(address) === 4 || address === "0.0.0.0";
+	}
+	if (six === "::1" || six === "::") return true;
+	let mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(six);
+	if (!mapped) return false;
+	let [high, low] = [parseInt(mapped[1]!, 16), parseInt(mapped[2]!, 16)];
+	return high >> 8 === 127 || high === 0 && low === 0;
+}
+
+/**
+ * The entry of `hosts` that allows a connection to the host's own loopback on `port`, if one does:
+ * one naming {@link HOST_NAME} (an owner's `host.chopin.internal:5432`, the machine's database
+ * there), or one the connector made naming the loopback itself (the AI relay, a Chopin origin
+ * there).
+ */
+export function loopbackEntry(hosts: readonly string[], port: number): string | undefined {
+	return hosts.find(entry => {
+		let parsed = parseEntry(entry);
+		return !!parsed && !parsed.host.startsWith("*.")
+			&& (parsed.host === HOST_NAME || loopbackName(parsed.host))
+			&& matchingEntries([entry], parsed.host, port).length > 0;
+	});
+}
+
+/**
+ * Where a connection a loopback entry allows goes on the host: the address it names, or for one
+ * naming {@link HOST_NAME}, 127.0.0.1.
+ */
+export function loopbackTarget(entry: string) {
+	let host = parseEntry(entry)?.host;
+	return host === undefined || host === HOST_NAME ? "127.0.0.1" : host;
+}
+
 /** The first entry of `hosts` that allows a connection to `host` on `port`, if one does. */
 export function matchingEntry(
 	hosts: readonly string[],
@@ -213,23 +302,45 @@ export function matchingEntry(
 	return matchingEntries(hosts, host, port)[0];
 }
 
-/** An entry the owner may add: `host`, `*.host` or `host:port`, with no scheme or path. */
+/**
+ * An entry the operator may add: `host`, `*.host` or `host:port`, with no scheme or path, and naming
+ * no loopback in any form (see `loopbackName`), which in a sandbox is its own: the host's loopback is
+ * {@link HOST_NAME}, as `host.chopin.internal:<port>`.
+ */
 export function validHostEntry(entry: string) {
 	return /^(\*\.)?[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$/i.test(entry)
-		&& !/^\*\.[^.]*$/.test(entry);
+		&& !/^\*\.[^.]*$/.test(entry)
+		&& !loopbackName(entry.replace(/^\*\./, "").replace(/:\d+$/, ""));
 }
 
 /**
  * An entry the connector allows as it runs, as its database's `host:port`: one an owner may add,
- * or an IPv6 address in brackets, as a URL writes it; any port is 1 to 65535.
+ * or an IPv6 address in brackets, as a URL writes it, that is no loopback address; any port is 1 to
+ * 65535.
  */
 export function validAllowedEntry(entry: string) {
 	let match = entry.match(/^(?:\[([0-9a-f:]+)\]|([^:[\]]+))(?::(\d{1,5}))?$/i);
 	if (!match) return false;
 	let [, address, name, port] = match;
 	if (port !== undefined && (Number(port) < 1 || Number(port) > 65_535)) return false;
-	return address === undefined ? validHostEntry(name!) : isIPv6(address);
+	return address === undefined ? validHostEntry(name!) : isIPv6(address) && !loopbackName(address);
 }
 
-/** Where the connector keeps the clones it made, in its state directory. */
-export const CLONES = "repos";
+/**
+ * The entry the proxy's list takes for `entry`, a `host:port` the connector allows as it runs (the
+ * machine's database): one on this machine's loopback by the address it names (see `hostAddress`),
+ * which a guest reaches only as {@link HOST_NAME} (see `loopbackEntry`), so a database on `::1`
+ * stays there; any other when `validAllowedEntry` takes it; else none.
+ */
+export function allowedEntry(entry: string): string | undefined {
+	let parts = /^(\[[^\]]*\]|[^:]*)(?::(\d{1,5}))?$/.exec(entry);
+	if (parts && loopbackName(parts[1]!)) {
+		let address = hostAddress(parts[1]!);
+		let port = parts[2];
+		if (!address || port !== undefined && (Number(port) < 1 || Number(port) > 65_535)) {
+			return undefined;
+		}
+		return port === undefined ? address : `${address}:${port}`;
+	}
+	return validAllowedEntry(entry) ? entry : undefined;
+}

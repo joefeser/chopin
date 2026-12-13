@@ -9,6 +9,7 @@ import {
 	outcomeOf,
 	parseCut,
 	parseReady,
+	plannerReturns,
 	summarize,
 } from "./analysis";
 
@@ -230,6 +231,61 @@ describe("how a build ended", () => {
 	});
 });
 
+/** A Planner backend's link: when it closed and when it resumed. */
+function link(closes: number[], resumes: number[]) {
+	return { closes: closes.map(at => ({ at })), resumes: resumes.map(at => ({ at })) };
+}
+
+describe("the Planner links a hand-over brought back", () => {
+	// The first hand-over was told at 500 and released at 1,000; its own steps ended at 2,000, before
+	// its links came back. The next was told at 60,000, and the run began stopping at 90,000.
+	let handOvers = [{ from: 500, to: 2_000, releasedAt: 1_000 }, { from: 60_000, to: 62_000 }];
+	let end = 90_000;
+
+	it("counts a link that comes back after the hand-over's own steps have ended as resumed, not missed", () => {
+		expect(plannerReturns([link([900], [4_000])], handOvers, 0, end)).toEqual({
+			resumes: [3_000],
+			missed: 0,
+		});
+	});
+
+	it("counts a link closed in the hand-over that isn't back before the next is told as missed, and gives its late resume to neither", () => {
+		let late = [link([900], [61_000])];
+		expect(plannerReturns(late, handOvers, 0, end)).toEqual({ resumes: [], missed: 1 });
+		// The next hand-over never closed it, so its resume is none of that one's either.
+		expect(plannerReturns(late, handOvers, 1, end)).toEqual({ resumes: [], missed: 0 });
+	});
+
+	it("counts a link missed when a later close in the hand-over isn't followed by a resume, though an earlier one was", () => {
+		expect(plannerReturns([link([900, 5_000], [4_000])], handOvers, 0, end)).toEqual({
+			resumes: [3_000],
+			missed: 1,
+		});
+	});
+
+	it("counts the last hand-over's links until the run begins stopping, and leaves out a link it never closed", () => {
+		expect(plannerReturns([link([60_500], [70_000]), link([], [])], handOvers, 1, end)).toEqual({
+			resumes: [70_000 - 60_000],
+			missed: 0,
+		});
+	});
+
+	it("leaves the closes of the run's own stop out of the last hand-over", () => {
+		expect(plannerReturns([link([60_500, 90_500], [70_000])], handOvers, 1, end)).toEqual({
+			resumes: [70_000 - 60_000],
+			missed: 0,
+		});
+	});
+
+	it("counts a link that came back before the release as back, without a resume time from before it", () => {
+		// Closed at 600 as the hand-over was told, back at 800 from the old process, before the release.
+		expect(plannerReturns([link([600], [800])], handOvers, 0, end)).toEqual({
+			resumes: [],
+			missed: 0,
+		});
+	});
+});
+
 describe("which failures the cut explains", () => {
 	it("excuses a failure that is a request the old process closed at its bound, once each, and no other", () => {
 		let closed = ["POST /api/channels/x/poll", "POST /api/channels/x/poll"];
@@ -330,6 +386,14 @@ describe("the gates", () => {
 			"no client was without its document longer than a tab waits before saying so (5000 ms for a restart it was told of, 1500 ms otherwise)",
 			"every word typed is in the stored document exactly once, in order",
 		]);
+	});
+
+	it("passes Planner credentials renewed in time, even ones asked for again, and fails one that ran out first", () => {
+		let measures = clean();
+		measures.credentials = { renewed: 12, retried: 3, lapses: 0 };
+		expect(failing(measures)).toEqual([]);
+		measures.credentials = { renewed: 12, retried: 3, lapses: 1 };
+		expect(failing(measures)).toEqual(["every Planner credential was renewed before it ran out"]);
 	});
 
 	it("does not gate a reconnect past the design's grace that a tab would still say nothing about", () => {

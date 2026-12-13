@@ -1,6 +1,18 @@
+import { AGENT_TIMED_OUT } from "@chopin/protocol/agent-failure";
 import { noAiAccountRun } from "@chopin/protocol/ai-credentials";
+import { POOL_CHOICE } from "@chopin/protocol/connector";
+import { clockTime } from "@chopin/protocol/provider-wait";
 import { PLANNER_NAME } from "@chopin/editor/people";
-import type { BuildRequest, ImplementationSnapshot } from "@chopin/protocol/implementation";
+
+import { runEnded } from "./run-ended";
+import { SESSION_NOT_RUNNING } from "./session-status";
+
+import type { RefusalCode } from "@chopin/protocol/reasons";
+import type {
+	BuildRequest,
+	ImplementationSnapshot,
+	PlanStateView,
+} from "@chopin/protocol/implementation";
 
 type Snapshot = ImplementationSnapshot;
 type Progress = NonNullable<Snapshot["lifecycle"]["activity"]>;
@@ -35,7 +47,7 @@ export type SyncStatus =
 	| { kind: "building" }
 	| { kind: "in-sync" }
 	| { kind: "needs-attention"; outstanding: number }
-	| { kind: "out-of-sync"; reason: "pending" | "waiting" | "failed"; outstanding: number };
+	| { kind: "out-of-sync"; reason: "pending" | "failed"; outstanding: number };
 
 const RUNNING = new Set(["queued", "starting", "running"]);
 
@@ -59,30 +71,7 @@ export function syncStatus(snapshot: Snapshot | undefined): SyncStatus | undefin
 	if (live.rebuild?.state === "failed") {
 		return { kind: "out-of-sync", reason: "failed", outstanding };
 	}
-	return {
-		kind: "out-of-sync",
-		reason: live.builderConnected ? "pending" : "waiting",
-		outstanding,
-	};
-}
-
-/** Why the pull requests lag the document, naming the builder whose agent must run them. */
-export function syncHint(
-	status: SyncStatus | undefined,
-	snapshot: Snapshot | undefined,
-	userId: string | undefined,
-): string | undefined {
-	if (status?.kind === "needs-attention") return attentionHint(snapshot);
-	if (status?.kind !== "out-of-sync") return;
-	let retry = status.outstanding
-		? `. ${plural(status.outstanding, "blocked task", "blocked tasks")} will retry too`
-		: "";
-	if (status.reason === "pending") return `Changes will build shortly${retry}`;
-	if (status.reason === "failed") return `The last rebuild failed${retry}`;
-	if (snapshot?.live?.user === userId) return `Waiting for your agent${retry}`;
-	return snapshot?.builtBy
-		? `Waiting for @${snapshot.builtBy}’s agent${retry}`
-		: `Waiting for the builder’s agent${retry}`;
+	return { kind: "out-of-sync", reason: "pending", outstanding };
 }
 
 /** The longest blocker a tooltip quotes; the Build view's task row shows all of it. */
@@ -143,9 +132,6 @@ function quote(raw: string): string {
  * disconnecting, its agent going quiet while the machine stayed connected, or Chopin restarting.
  * Other failures keep the phase's own words.
  */
-/** How a connector says it stopped an agent that ran past its time limit; see the connector's `timedOut`. */
-const AGENT_TIMED_OUT = /^Its agent ran for (.{1,40}), so chopin stopped it\.$/;
-
 /**
  * What a built document's card says besides its pull requests: rebuilds' commits since, pull
  * requests a person closed or merged, and an agent that was stopped after its last task. A build
@@ -174,7 +160,7 @@ export function builtDetail(snapshot: Snapshot | undefined): string | undefined 
 		? AGENT_TIMED_OUT.exec(build.error)
 		: undefined;
 	if (ran) {
-		notes.push(`Every task finished, then its agent ran for ${ran[1]} and chopin stopped it`);
+		notes.push(`Every task finished, then its session ran for ${ran[1]} and Chopin stopped it`);
 	}
 	return notes.length ? notes.join(". ") : undefined;
 }
@@ -184,23 +170,20 @@ export function endedReason(build: { error?: string } | undefined): string | und
 	// It never started: Chopin had no AI account of its starter's to run it on, and says so.
 	if (noAiAccountRun(error)) return error;
 	if (error === "Stopped from the connector terminal.") {
-		return "Build stopped from the connector terminal.";
+		return "Build stopped on its machine.";
 	}
-	if (error === "Your local agent disconnected.") {
-		return "Build stopped — your local agent disconnected.";
-	}
-	if (error === "Your local agent stopped responding.") {
-		return "Build stopped — your local agent stopped responding.";
-	}
-	if (error === "Chopin restarted, so this build ended.") {
-		return "Build stopped — Chopin restarted.";
-	}
-	let ran = error && AGENT_TIMED_OUT.exec(error);
-	if (ran) return `Build stopped — its agent ran for ${ran[1]}.`;
+	let ended = runEnded(error);
+	if (ended) return `Build stopped: ${ended}.`;
 	// Builds that ended before Chopin told these apart.
 	if (error?.startsWith("Workspace disconnected")) {
-		return "Build stopped — your local agent disconnected or stopped responding.";
+		return "Build stopped: its session disconnected or stopped responding.";
 	}
+}
+
+/** Why a run ended as a sentence of a session's words, where `runEnded` has them. */
+function endedSentence(error: string): string | undefined {
+	let ended = runEnded(error);
+	return ended && `${ended.charAt(0).toUpperCase()}${ended.slice(1)}.`;
 }
 
 const AGAIN = "Build plan builds it again.";
@@ -213,11 +196,24 @@ function said(text: string): string {
 }
 
 /**
+ * A failed build's wait on its agent's model provider while it lasts: why it failed and when to try
+ * again, on the reader's clock. Before then a build fails the same way, so nothing offers Retry.
+ */
+export function providerWait(
+	build: { state?: string; error?: string; retryAt?: number } | undefined,
+	now = Date.now(),
+): string | undefined {
+	if (build?.state !== "failed" || build.retryAt === undefined || now >= build.retryAt) return;
+	let why = build.error ? `${said(build.error)} ` : "";
+	return `${why}Try again at ${clockTime(build.retryAt, now)}.`;
+}
+
+/**
  * The Build view's card for a first build whose run ended with it: who stopped it in Chopin and
  * when, the task its agent blocked and why, why it failed, or that its agent or a reviewer
  * returned it for changes. Each says what Chat's end line and the machine's terminal say.
  */
-export function endedCard(snapshot: Snapshot): { title: string; detail: string } {
+export function endedCard(snapshot: Snapshot, now = Date.now()): { title: string; detail: string } {
 	let build = snapshot.build;
 	let run = latestRun(snapshot);
 	if (build?.stoppedBy) {
@@ -234,10 +230,18 @@ export function endedCard(snapshot: Snapshot): { title: string; detail: string }
 		return { title: "Blocked", detail: `${said(blockerText(blocked.blocker))} ${AGAIN}` };
 	}
 	if (build?.state === "failed" && build.error === "Stopped from the connector terminal.") {
-		return { title: "Stopped from the connector terminal", detail: AGAIN };
+		return { title: "Stopped on its machine", detail: AGAIN };
 	}
 	if (build?.state === "failed") {
-		return { title: "Build failed", detail: build.error ? `${said(build.error)} ${AGAIN}` : AGAIN };
+		let waiting = providerWait(build, now);
+		return {
+			title: "Build failed",
+			detail: waiting
+				? `${waiting} ${AGAIN}`
+				: build.error
+				? `${said(endedSentence(build.error) ?? build.error)} ${AGAIN}`
+				: AGAIN,
+		};
 	}
 	let reason = run?.outcome.kind === "revision_requested" ? run.outcome.reason : undefined;
 	if (!reason || reason === UNFINISHED) {
@@ -256,8 +260,8 @@ export function unfinishedReason(
 	let summary = progress?.summary?.trim();
 	if (summary) return summary;
 	return progress?.pullRequest
-		? "Your agent stopped before finishing this task"
-		: "Your agent stopped before opening a pull request";
+		? "The session stopped before finishing this task"
+		: "The session stopped before opening a pull request";
 }
 
 /**
@@ -279,7 +283,7 @@ export function attentionHint(
 	let reason = first.blocker
 		? `“${first.title}” is blocked: ${quote(first.blocker)}`
 		: `“${first.title}” didn’t finish: ${
-			quote(unfinishedReason(progress)).replace(/^Your agent/, "your agent")
+			quote(unfinishedReason(progress)).replace(/^The session/, "the session")
 		}`;
 	let more = tasks.length > 1 ? ` (and ${plural(tasks.length - 1, "other", "others")})` : "";
 	let said = `${reason}${more}`;
@@ -309,11 +313,36 @@ export function liveTaskGroups<T extends { id: string }>(tasks: T[]): { first: T
 	return { first: tasks.filter(task => !since.includes(task)), since };
 }
 
-/** Why a first build has not started yet, when the viewer's agent is finishing a prototype. */
+/**
+ * Why a first build has not started yet: it waits in the line every machine takes from for one
+ * with room, the work the line serves first included, or for the room its document's Planner holds
+ * on the document's machine; or, on a machine already, that machine is finishing a prototype, or
+ * other documents' builds hold it, the builds queued before this one included.
+ */
 export function startingHint(snapshot: Snapshot | undefined): string | undefined {
 	if (snapshot?.build?.state !== "queued") return;
 	let other = snapshot.waitingForDocument;
+	let planner = snapshot.waitingForPlanner;
+	if (snapshot.build.connectionId === POOL_CHOICE && planner) {
+		let shared = "They share one machine, and the Planner starts again the next time you use it";
+		if (planner.unsaved) {
+			return "Starts when this document’s Planner saves the files its last reply left on its "
+				+ "machine, which Chopin keeps until then. Its next reply may save them: send it a "
+				+ "message, or stop the build";
+		}
+		return planner.replying
+			? `Starts when this document’s Planner finishes its reply. ${shared}`
+			: `Starts when this document’s Planner stops. ${shared}`;
+	}
+	if (snapshot.build.connectionId === POOL_CHOICE) {
+		return other?.ahead
+			? `Starts when a machine is free (${other.ahead} ahead)`
+			: "Starts when a machine is free";
+	}
 	if (other) {
+		let running = other.running ?? 1;
+		if (other.ahead) return `Starts when a build on your agent finishes (${other.ahead} ahead)`;
+		if (running > 1) return `Starts when one of the ${running} builds on your agent finishes`;
 		return `Starts when your agent finishes ${
 			other.title ? `“${other.title}”` : "another document"
 		}`;
@@ -470,33 +499,50 @@ export function startedBy(snapshot: Snapshot | undefined, userId: string): strin
 	return snapshot.startedBy;
 }
 
+/** Why work found no machine to take it: the server's pool has none that could. */
+export const NO_MACHINE =
+	"No machine can run this. Ask whoever runs this Chopin server to add runners";
 /**
- * Why Build plan waits when no machine can draft the tasks, in words that speak of a machine as
- * the machine button does. The first one also opens how to connect one, so the button keys on it.
+ * Why Build plan couldn't have its tasks drafted, by why its session refused the request
+ * (`REFUSALS` in `@chopin/protocol/reasons`), with what to do about the build.
  */
-export const CONNECT_MACHINE_TO_BUILD = "Connect a machine to this document to build";
-const RECONNECT_MACHINE_TO_BUILD = "Reconnect the machine to build";
+const SESSION_REFUSED_DRAFT: Record<RefusalCode, string> = {
+	"no-machine":
+		"No machine for this session yet. Ask whoever runs this Chopin server to add runners.",
+	"no-client": "This session has no agent client yet. Connect one, then select Build plan.",
+	offline: "This session's machine is offline. Select Build plan once it's back.",
+	reconnecting: "This session is reconnecting to its machine. Try again in a moment.",
+	waiting: "This session is waiting for a machine. Select Build plan once it's running.",
+	"still-starting": "This session is still starting. Try again in a moment.",
+	"cant-start": "This session can't start. Select Build plan to try once more.",
+	"start-stalled":
+		"This session didn't start on 2 machines in a row. Select Build plan to try once more.",
+	"pool-start-paused":
+		"Chopin paused new sessions after several in a row failed to start. Select Build plan once this session is running.",
+	"runner-moving": "This session is moving to another machine. Try again in a moment.",
+	"turn-unrecorded": "Chopin couldn't save this request. Try again in a moment.",
+};
 
 /**
  * Plain copy for a refusal the server explains, or `undefined` for one it does
- * not, which reads as Chopin failing to draft.
+ * not, which reads as Chopin failing to draft. A refusal for want of its session is read by its
+ * `reason`, never by its words.
  */
-export function draftRefusalCopy(message: string, code?: string): string | undefined {
-	if (/ is offline, so this message wasn't sent/.test(message)) {
-		return `${RECONNECT_MACHINE_TO_BUILD}.`;
-	}
-	if (message.startsWith("Still connecting to ")) {
-		return message.replace(
-			/, so this message wasn't sent\. Send it again in a moment\.$/,
-			". Try again in a moment.",
-		);
-	}
-	if (code === "planner-not-attached" || /Connect a machine to get a reply/.test(message)) {
-		return `${CONNECT_MACHINE_TO_BUILD}.`;
+export function draftRefusalCopy(
+	message: string,
+	code?: string,
+	reason?: RefusalCode,
+): string | undefined {
+	if (code === "planner-not-attached") {
+		// A code a newer server added has no words here yet: it reads as a session not running.
+		return (reason && SESSION_REFUSED_DRAFT[reason])
+			?? `${SESSION_NOT_RUNNING}. Select Build plan once it's running.`;
 	}
 	if (/accepted comments/.test(message)) {
 		return "Update the document for accepted comments first.";
 	}
+	// The server's own sentence: the document moved on between the read and the press.
+	if (message.startsWith("The document changed as you pressed Build plan.")) return message;
 	if (/implementation is already active/.test(message)) return "A build is already running.";
 	if (/queue is full|too many/.test(message)) {
 		return `${PLANNER_NAME} is busy with other requests. Try again shortly.`;
@@ -515,10 +561,17 @@ export function draftRefusalCopy(message: string, code?: string): string | undef
  * internal reasons; a person sees what happened and what to do. Anything unknown
  * reads as a generic failure rather than the raw reason.
  */
+/** The server's blocker for a plan that is a draft, the words a refused build answers with. */
+export function isPlanStateBlocker(message: string | undefined): boolean {
+	return !!message && (message.startsWith("The plan is a draft: ")
+		|| message.startsWith("The plan changed after it was marked ready at revision "));
+}
+
 export function buildRefusalCopy(message: string): string {
+	if (isPlanStateBlocker(message)) return message;
 	let draft = draftRefusalCopy(message);
 	if (draft) return draft.replace(/\.$/, "");
-	if (/^no-workspace$/.test(message)) return "Start your local agent, then retry";
+	if (/^no-workspace$/.test(message)) return NO_MACHINE;
 	let offline = /^(.+ is offline)\. /.exec(message);
 	if (offline) return offline[1]!;
 	if (message.startsWith("Can't read your machine choice")) return message.replace(/\.$/, "");
@@ -554,7 +607,7 @@ export function hasBuilt(snapshot: Snapshot): boolean {
 /**
  * The header's one-click first build: draft the tasks, then start them, with
  * no review in between. `failed` keeps the button so a person can try again;
- * `agent` says the last start found no local agent to run it.
+ * `noMachine` says the last start found no machine to take it.
  */
 export type FirstBuild =
 	| { stage: "idle" }
@@ -564,7 +617,13 @@ export type FirstBuild =
 	| { stage: "waiting" }
 	| { stage: "starting" }
 	| { stage: "started" }
-	| { stage: "failed"; agent?: boolean; message?: string };
+	/**
+	 * The session wasn't running, so the server keeps the press (`buildHeld`, the press `id`, `seq`
+	 * among the document's) and drafts and starts the build itself once it runs: this page only shows
+	 * how it stands.
+	 */
+	| { stage: "held"; id: string; seq: number }
+	| { stage: "failed"; noMachine?: boolean; message?: string };
 
 export type FirstBuildEvent =
 	| { type: "press" }
@@ -579,9 +638,13 @@ export type FirstBuildEvent =
 	 */
 	| { type: "draft-ended"; drafted: boolean; changed?: boolean }
 	| { type: "draft-refused"; message?: string }
+	/** The server kept the press (`id`, `seq` among the document's) until the session runs. */
+	| { type: "held"; id: string; seq: number }
+	/** The kept press ended without a build, for `message`. */
+	| { type: "held-ended"; message: string }
 	| { type: "start" }
 	| { type: "started" }
-	| { type: "start-refused"; agent: boolean; message?: string }
+	| { type: "start-refused"; noMachine: boolean; message?: string }
 	| { type: "reset" };
 
 export function advanceFirstBuild(state: FirstBuild, event: FirstBuildEvent): FirstBuild {
@@ -616,6 +679,10 @@ export function advanceFirstBuild(state: FirstBuild, event: FirstBuildEvent): Fi
 			};
 		case "draft-refused":
 			return state.stage === "drafting" ? { stage: "failed", message: event.message } : state;
+		case "held":
+			return state.stage === "drafting" ? { stage: "held", id: event.id, seq: event.seq } : state;
+		case "held-ended":
+			return state.stage === "held" ? { stage: "failed", message: event.message } : state;
 		case "start":
 			return state.stage === "drafting" || state.stage === "waiting" || state.stage === "failed"
 				? { stage: "starting" }
@@ -624,7 +691,7 @@ export function advanceFirstBuild(state: FirstBuild, event: FirstBuildEvent): Fi
 			return state.stage === "starting" ? { stage: "started" } : state;
 		case "start-refused":
 			return state.stage === "starting"
-				? { stage: "failed", agent: event.agent, message: event.message }
+				? { stage: "failed", noMachine: event.noMachine, message: event.message }
 				: state;
 		case "reset":
 			return { stage: "idle" };
@@ -647,8 +714,8 @@ export function firstBuildStep(
 	state: FirstBuild,
 	userId?: string,
 ): {
-	view: "idle" | "working" | "waiting";
-	next?: "draft" | "start" | "reset" | "resume" | "wait";
+	view: "idle" | "working" | "waiting" | "held";
+	next?: "draft" | "start" | "reset" | "resume" | "wait" | "held-ended";
 } {
 	if (!snapshot) {
 		return { view: state.stage === "idle" || state.stage === "failed" ? "idle" : "working" };
@@ -656,6 +723,19 @@ export function firstBuildStep(
 	let phase = buildPhase(snapshot);
 	if (phase.kind === "building") {
 		return { view: "working", ...(state.stage === "idle" ? {} : { next: "reset" as const }) };
+	}
+	// The server keeps a press until the session runs, then drafts and starts it: no page steps in.
+	let held = snapshot.buildHeld;
+	if (held?.state === "waiting" || held?.state === "drafting") return { view: "held" };
+	if (state.stage === "held") {
+		// How this press's hold ended, by its id alone: built, or why not.
+		if (held?.id === state.id) {
+			return held.state === "ended"
+				? { view: "idle", next: "held-ended" }
+				: { view: "idle", next: "reset" };
+		}
+		// A later press's hold took its place; an earlier one, or none, is a read from before it was kept.
+		return held && held.seq > state.seq ? { view: "idle", next: "reset" } : { view: "held" };
 	}
 	let requested = !!userId && snapshot.buildRequested?.by === userId && !hasBuilt(snapshot);
 	let pending = phase.kind === "blocked" || phase.kind === "drafting" || phase.kind === "review";
@@ -693,32 +773,25 @@ export function firstBuildStep(
 export type BuildLook =
 	| { kind: "plan"; blocked?: string }
 	| { kind: "tasks"; tip: string }
+	/** A press the server keeps until the session runs; `cancel` when this viewer may give it up. */
+	| { kind: "queued"; tip: string; cancel: boolean }
 	| { kind: "building"; done: number; total: number; tip?: string }
 	| { kind: "stopped"; tip: string; retry: boolean }
-	/** The last press found no local agent, so nothing ran; Build shows how to start one. */
-	| { kind: "agent"; tip: string; retry: boolean }
 	| { kind: "built"; pullRequests: number; noChange?: number; tip: string }
 	/** `blocked` is why Build is inert, like Build plan's reason. */
-	| { kind: "stale"; changes: number; live: boolean; tip: string; build: boolean; blocked?: string }
+	| { kind: "stale"; changes: number; tip: string; build: boolean; blocked?: string }
 	| { kind: "rebuilding"; tip: string }
 	| { kind: "failed"; tip: string; retry: boolean; blocked?: string };
 
 export type BuildContext = {
 	state: FirstBuild;
 	userId?: string;
-	/** LIVE_BUILD: edits build themselves once editing settles. */
-	live: boolean;
 	canEdit: boolean;
 	connected: boolean;
 	planner: boolean;
-	/**
-	 * Under the remote Planner harness, no Planner client is attached to draft tasks. Only
-	 * drafting needs one: starting drafted tasks, Retry and rebuilds do not.
-	 */
-	plannerDetached?: boolean;
-	/** The Planner is attached to this document but its connection dropped; it must reconnect. */
-	plannerDisconnected?: boolean;
 	hasContent: boolean;
+	/** The time now, which a provider's wait on a failed build is held until (`providerWait`). */
+	now?: number;
 };
 
 /** Tasks of the current build that have a pull request, out of all of them. */
@@ -728,16 +801,43 @@ function progressCount(snapshot: Snapshot): { done: number; total: number } {
 	return { done: tasks.filter(task => task.state === "completed").length, total };
 }
 
-/** The required investigations or accepted comments that hold any build, or nothing. */
+/**
+ * Why Build plan is off while the plan is a draft, by the server's rule and in its words: a ready
+ * mark counts only for the revision it was set on. Nothing when the plan is ready or never had a
+ * state.
+ */
+export function planStateBlocker(
+	view: PlanStateView | undefined,
+	currentRevision: number,
+): string | undefined {
+	if (!view) return;
+	let changed = view.changedSince
+		?? (view.state === "ready" && view.revision !== currentRevision
+			? { readyRevision: view.revision, currentRevision }
+			: undefined);
+	if (changed) {
+		return `The plan changed after it was marked ready at revision ${changed.readyRevision}; `
+			+ `it is a draft until the Planner checks revision ${changed.currentRevision}.`;
+	}
+	if (view.state === "draft") return `The plan is a draft: ${view.reason}`;
+}
+
+/** The required investigations, a draft plan or accepted comments that hold any build, or nothing. */
 function blockerReason(snapshot: Snapshot): string | undefined {
 	let investigations = snapshot.buildInvestigations?.length ?? 0;
 	if (investigations) {
 		return `Waiting on ${plural(investigations, "investigation", "investigations")}`;
 	}
+	let draft = planStateBlocker(snapshot.planState, snapshot.planRevision);
+	if (draft) return draft;
 	if (snapshot.blockers.includes("accepted comments awaiting plan changes")) {
 		return "Update the document for accepted comments first";
 	}
 }
+
+/** What a press the server keeps until the document's session runs says it waits for. */
+export const QUEUED = "Waiting for this session to start. It builds once the session runs, "
+	+ "or stops after an hour.";
 
 /** Why Build plan cannot be pressed while the document has no Planner. */
 export const PLANNER_OFF = `${PLANNER_NAME} isn’t running for this document`;
@@ -749,12 +849,13 @@ function planBlocker(snapshot: Snapshot | undefined, context: BuildContext): str
 	let phase = buildPhase(snapshot);
 	let reason = blockerReason(snapshot);
 	if (reason) return reason;
+	// The last build failed on its model provider's wait: one built before that wait ends fails the
+	// same way, whether its run was returned to planning or never began.
+	let waiting = providerWait(snapshot.build, context.now);
+	if (waiting) return waiting;
 	if (phase.kind === "blocked") return "This document can’t be built yet";
 	if (phase.kind === "drafting" && !context.planner) {
 		return PLANNER_OFF;
-	}
-	if (phase.kind === "drafting" && context.plannerDetached) {
-		return context.plannerDisconnected ? RECONNECT_MACHINE_TO_BUILD : CONNECT_MACHINE_TO_BUILD;
 	}
 }
 
@@ -799,31 +900,22 @@ export function buildLook(snapshot: Snapshot | undefined, context: BuildContext)
 		let act = context.canEdit && context.connected;
 		let blocked = act ? blockerReason(snapshot) : undefined;
 		if (sync.reason === "failed") {
+			let waiting = providerWait(snapshot.live?.rebuild, context.now);
 			return {
 				kind: "failed",
-				tip: endedReason(snapshot.live?.rebuild) ?? "The last build didn’t finish",
-				retry: act,
+				tip: waiting ?? endedReason(snapshot.live?.rebuild) ?? "The last build didn’t finish",
+				retry: act && !waiting,
 				blocked,
 			};
 		}
-		let build = !context.live && act;
+		let build = act;
 		let changes = Math.max(snapshot.live!.changes ?? 1, 1);
-		let tip = context.live
-			? sync.reason === "waiting"
-				? who
-					? `Waiting for ${who}’s agent`
-					: who === ""
-					? "Waiting for the agent that built it"
-					: "Waiting for your agent"
-				: who
-				? `Builds on ${who}’s agent when editing settles`
-				: "Builds when editing settles"
-			: who
+		let tip = who
 			? `Edits since ${who} built it${build ? ". Building them runs on your agent." : ""}`
 			: who === ""
 			? "Edits since someone else’s build"
 			: "Edits since the last build";
-		return { kind: "stale", changes, live: context.live, tip: blocked ?? tip, build, blocked };
+		return { kind: "stale", changes, tip: blocked ?? tip, build, blocked };
 	}
 	if (!snapshot) {
 		return step.view === "idle" ? { kind: "plan", blocked: "Chopin isn’t connected" } : {
@@ -864,17 +956,25 @@ export function buildLook(snapshot: Snapshot | undefined, context: BuildContext)
 			retry: false,
 		};
 	}
+	if (step.view === "held") {
+		return snapshot.buildHeld?.state === "drafting"
+			? { kind: "tasks", tip: "Breaking the document into tasks" }
+			: { kind: "queued", tip: QUEUED, cancel: context.canEdit && context.connected };
+	}
 	if (step.view === "working") return { kind: "tasks", tip: "Breaking the document into tasks" };
 	if (step.view === "waiting") {
 		return { kind: "plan", blocked: blockerReason(snapshot) };
 	}
-	let retry = context.canEdit && context.connected;
-	if (context.state.stage === "failed" && context.state.agent) {
-		return {
-			kind: "agent",
-			tip: "Your local agent isn’t connected. Open Build for the command that starts it.",
-			retry,
-		};
+	// A draft plan holds Retry as it holds Build plan: the header says why, beside Mark ready.
+	let retry = context.canEdit && context.connected
+		&& !planStateBlocker(snapshot.planState, snapshot.planRevision);
+	// A press the plan's state refused reads as Build plan again, held by the draft's reason while
+	// it is one and free once the plan is marked ready.
+	if (context.state.stage === "failed" && isPlanStateBlocker(context.state.message)) {
+		return { kind: "plan", blocked: planBlocker(snapshot, context) };
+	}
+	if (context.state.stage === "failed" && context.state.noMachine) {
+		return { kind: "stopped", tip: `${NO_MACHINE}.`, retry };
 	}
 	if (context.state.stage === "failed") {
 		return {
@@ -884,10 +984,12 @@ export function buildLook(snapshot: Snapshot | undefined, context: BuildContext)
 		};
 	}
 	if (phase.kind === "failed") {
+		let waiting = providerWait(snapshot.build, context.now);
 		return {
 			kind: "stopped",
-			tip: endedReason(snapshot.build) ?? "The build stopped. Your agent may not be running.",
-			retry,
+			tip: waiting ?? endedReason(snapshot.build)
+				?? "The build stopped. Your agent may not be running.",
+			retry: retry && !waiting,
 		};
 	}
 	return { kind: "plan", blocked: planBlocker(snapshot, context) };
@@ -910,12 +1012,12 @@ export function buildLabel(look: BuildLook): string {
 			return "Build plan";
 		case "tasks":
 			return "Preparing tasks";
+		case "queued":
+			return "Queued";
 		case "building":
 			return `Building ${look.done} of ${look.total}`;
 		case "stopped":
 			return "Build stopped";
-		case "agent":
-			return "Agent offline";
 		case "built":
 			return "Built";
 		case "stale":
@@ -929,17 +1031,10 @@ export function buildLabel(look: BuildLook): string {
 	}
 }
 
-/**
- * The capsule's Retry, when it has one. A build that still holds its tasks has none, only
- * Return to planning, so nothing should tell a person to press Retry.
- */
-export function retryAction(look: BuildLook): "Retry" | undefined {
-	return (look.kind === "stopped" || look.kind === "agent") && look.retry ? "Retry" : undefined;
-}
-
 /** Build opens once there is a build, or a press under way, to show. */
 export function buildTabReady(snapshot: Snapshot | undefined, look: BuildLook): boolean {
-	return look.kind !== "plan" || !!snapshot && hasBuilt(snapshot);
+	// A plan marked draft or ready opens Build before its first build, where it says why and who.
+	return look.kind !== "plan" || !!snapshot && (hasBuilt(snapshot) || !!snapshot.planState);
 }
 
 /** A running build as Chat shows it, in a card under its transcript. */

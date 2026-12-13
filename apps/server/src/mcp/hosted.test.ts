@@ -1,5 +1,8 @@
 import { Machines } from "../auth/machines";
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+import * as dialectParse from "@chopin/dialect/parse";
+import { $getRoot, $isParagraphNode, $isTextNode } from "lexical";
+import * as Y from "yjs";
 
 import { ulid } from "@chopin/dialect";
 
@@ -107,6 +110,10 @@ class GitHubBoundary implements GitHub {
 		return undefined;
 	}
 
+	async teamMembership() {
+		return undefined;
+	}
+
 	async repositories(): Promise<RepositoryPage> {
 		return { repositories: [], nextPage: undefined };
 	}
@@ -174,11 +181,7 @@ function setup() {
 		admission: new Admission(config, github, () => now.getTime()),
 		sessions: new Sessions(storage, true, () => now),
 		clock: () => now,
-		machines: new Machines(storage, () => new Date(), {
-			origin: "https://chopin.test",
-			clientId: "test",
-		}),
-		pairings: {},
+		machines: new Machines(storage, () => new Date(), {}),
 	};
 	return { auth, github, now, storage };
 }
@@ -248,10 +251,14 @@ describe("the hosted MCP adapter", () => {
 			onChannelCreated: channel => created.push(`${channel.repositoryId} ${channel.id}`),
 		});
 		let caller = (await adapter.caller(request("Bearer allowed")))!;
-		expect(await adapter.create!.create(caller, creation)).toMatchObject({ kind: "created" });
+		expect(await adapter.create!.create(caller, creation, "linux")).toMatchObject({
+			kind: "created",
+		});
 		let id = deterministicChannelId("R_score", creation.idempotencyKey);
 		expect(created).toEqual([`R_score ${id}`]);
-		expect(await adapter.create!.create(caller, creation)).toMatchObject({ kind: "replayed" });
+		expect(await adapter.create!.create(caller, creation, "linux")).toMatchObject({
+			kind: "replayed",
+		});
 		expect(created).toEqual([`R_score ${id}`]);
 	});
 
@@ -260,7 +267,7 @@ describe("the hosted MCP adapter", () => {
 		context.github.repositoryValue.permissions.push = true;
 		let initial = hosted(context.auth);
 		let caller = (await initial.caller(request("Bearer allowed")))!;
-		let created = await initial.create!.create(caller, creation);
+		let created = await initial.create!.create(caller, creation, "linux");
 		expect(created.kind).toBe("created");
 		let id = deterministicChannelId("R_score", creation.idempotencyKey);
 		let load = context.storage.collaboration.load;
@@ -274,7 +281,7 @@ describe("the hosted MCP adapter", () => {
 			return snapshot;
 		};
 		let api = hosted(context.auth);
-		expect(await api.create!.create(caller, creation)).toMatchObject({ kind: "replayed" });
+		expect(await api.create!.create(caller, creation, "linux")).toMatchObject({ kind: "replayed" });
 		expect(await context.storage.channels.get(id)).toBeUndefined();
 	});
 
@@ -366,9 +373,9 @@ describe("the hosted MCP adapter", () => {
 			).toEqual({
 				kind: "refused",
 				code: "planner-not-attached",
-				message: "Connect a machine to get a reply. Connect an agent client to "
-					+ "https://chopin.test/documents/octo-org/score/release-readiness over the agent "
-					+ "connection from a session in a checkout of octo-org/score.",
+				message: "This session has no agent client yet, so this message wasn't sent. Connect "
+					+ "an agent client to https://chopin.test/documents/octo-org/score/release-readiness "
+					+ "over the agent connection, from a checkout of octo-org/score.",
 			});
 		} finally {
 			await Service.close(opened.plan);
@@ -647,7 +654,7 @@ describe("the hosted MCP adapter", () => {
 		if (!caller) throw new Error("test caller was not authenticated");
 		if (!adapter.create) throw new Error("hosted creation adapter is unavailable");
 
-		let result = await adapter.create.create(caller, creation);
+		let result = await adapter.create.create(caller, creation, "linux");
 		expect(result.kind).toBe("created");
 		if (result.kind !== "created") return;
 		expect(result.document.id[14]).toBe("5");
@@ -882,7 +889,7 @@ describe("the hosted MCP adapter", () => {
 		if (!caller) throw new Error("test caller was not authenticated");
 		if (!adapter.create) throw new Error("hosted creation adapter is unavailable");
 
-		expect(await adapter.create.create(caller, creation)).toEqual({ kind: "forbidden" });
+		expect(await adapter.create.create(caller, creation, "linux")).toEqual({ kind: "forbidden" });
 		expect((await context.storage.channels.scan("R_score", 10)).channels).toEqual([]);
 	});
 
@@ -897,7 +904,7 @@ describe("the hosted MCP adapter", () => {
 		if (!caller) throw new Error("test caller was not authenticated");
 		if (!adapter.create) throw new Error("hosted creation adapter is unavailable");
 
-		let first = await adapter.create.create(caller, creation);
+		let first = await adapter.create.create(caller, creation, "linux");
 		expect(first.kind).toBe("created");
 		if (first.kind !== "created") return;
 		let archived = await context.storage.channels.archive({
@@ -905,7 +912,7 @@ describe("the hosted MCP adapter", () => {
 			now: context.now,
 			lease: await testLease(context.storage),
 		});
-		expect(await adapter.create.create(caller, creation)).toEqual({
+		expect(await adapter.create.create(caller, creation, "linux")).toEqual({
 			kind: "replayed",
 			document: {
 				...createdDocument(first.document.id),
@@ -915,6 +922,28 @@ describe("the hosted MCP adapter", () => {
 		});
 		expect((await context.storage.channels.get(first.document.id))?.archivedAt)
 			.toEqual(archived.channel.archivedAt);
+	});
+
+	it("creates the document's Planner on the OS asked, fixed from creation, and refuses a retry naming another", async () => {
+		let context = setup();
+		context.github.repositoryValue = {
+			...context.github.repositoryValue,
+			permissions: { pull: true, push: true, admin: false },
+		};
+		let adapter = hosted(context.auth);
+		let caller = await adapter.caller(request("Bearer allowed"));
+		if (!caller) throw new Error("test caller was not authenticated");
+		if (!adapter.create) throw new Error("hosted creation adapter is unavailable");
+		let made = await adapter.create.create(caller, creation, "windows");
+		if (made.kind !== "created") throw new Error(`creation was ${made.kind}`);
+		expect(await context.storage.channels.get(made.document.id)).toMatchObject({
+			needs: ["os:windows"],
+			osFixed: true,
+		});
+		expect(await adapter.create.create(caller, creation, "windows")).toMatchObject({
+			kind: "replayed",
+		});
+		expect(await adapter.create.create(caller, creation, "linux")).toEqual({ kind: "conflict" });
 	});
 
 	it("rejects changed content under an accepted idempotency key", async () => {
@@ -927,14 +956,14 @@ describe("the hosted MCP adapter", () => {
 		let caller = await adapter.caller(request("Bearer allowed"));
 		if (!caller) throw new Error("test caller was not authenticated");
 		if (!adapter.create) throw new Error("hosted creation adapter is unavailable");
-		await adapter.create.create(caller, creation);
+		await adapter.create.create(caller, creation, "linux");
 
 		expect(
 			await adapter.create.create(caller, {
 				...creation,
 				fingerprint: "changed-request",
 				title: "Changed title",
-			}),
+			}, "linux"),
 		).toEqual({ kind: "conflict" });
 	});
 
@@ -948,7 +977,7 @@ describe("the hosted MCP adapter", () => {
 		let caller = await adapter.caller(request("Bearer allowed"));
 		if (!caller) throw new Error("test caller was not authenticated");
 		if (!adapter.create) throw new Error("hosted creation adapter is unavailable");
-		await adapter.create.create(caller, creation);
+		await adapter.create.create(caller, creation, "linux");
 
 		expect(
 			await adapter.create.create(caller, {
@@ -956,7 +985,7 @@ describe("the hosted MCP adapter", () => {
 				idempotencyKey: "another-request",
 				fingerprint: "another-request",
 				title: creation.title.toUpperCase(),
-			}),
+			}, "linux"),
 		).toMatchObject({ kind: "created" });
 	});
 
@@ -1115,6 +1144,117 @@ describe("the hosted MCP adapter", () => {
 		}
 	});
 
+	it("reads a large open document's outline from its live document, parsing none of it", async () => {
+		let context = setup();
+		let source = "# Release readiness\n\n"
+			+ Array.from(
+				{ length: 60 },
+				(_, index) =>
+					`## Section ${index}\n\n${
+						"Words about the release and what it needs. ".repeat(12).trim()
+					}`,
+			).join("\n\n") + "\n";
+		await context.storage.users.put({
+			id: "U_allowed",
+			login: "allowed",
+			avatarUrl: "",
+			now: context.now,
+		});
+		let channel = await context.storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: "R_score",
+			repositoryOwner: "octo-org",
+			repositoryName: "score",
+			title: "Release readiness",
+			createdBy: "U_allowed",
+			now: context.now,
+			initial: await Service.initial(source, undefined, "Release readiness"),
+		});
+		let lease = (await context.storage.leases.acquire("writer", "mcp-test", 60_000))!;
+		let server = { publish() {} } as unknown as Server<SocketData>;
+		let plan = await Service.open(channel.id, {
+			storage: context.storage,
+			lease: () => lease,
+			fatal: err => {
+				throw err;
+			},
+		}, server);
+		let live = Rooms.join({ data: { room: channel.id, client: "mcp-test" } } as unknown as Socket);
+		live.plan = plan;
+		let mcp = handler(hosted(context.auth));
+		let read = async () => {
+			let response = await call(mcp, {
+				jsonrpc: "2.0",
+				id: 1,
+				method: "tools/call",
+				params: { name: "read_document", arguments: { id: channel.id } },
+			});
+			return ((await response.json()) as { result: { content: Array<{ text: string }> } })
+				.result.content[0]!.text;
+		};
+		try {
+			// Typing in a browser: the commit converts and parses only the paragraph typed into.
+			let peer = await Room.restore(
+				plan.document.epoch,
+				Y.encodeStateAsUpdate(plan.document.doc),
+				Service.source(plan),
+				[],
+			);
+			let vector = Y.encodeStateVector(peer.doc);
+			peer.editor.update(() => {
+				let text = $getRoot().getChildren().findLast($isParagraphNode)!.getLastChild();
+				if (!$isTextNode(text)) throw new Error("expected text");
+				text.setTextContent(`${text.getTextContent()} More.`);
+			}, { discrete: true });
+			await Room.settle();
+			Service.submit(
+				plan,
+				{
+					data: { room: channel.id, handle: "allowed", client: "browser", canEdit: true },
+					send() {},
+					publish() {},
+					close() {},
+				} as unknown as Socket,
+				{
+					kind: "plan:update",
+					ts: 0,
+					rid: "typed",
+					id: "typed",
+					epoch: plan.document.epoch,
+					update: Buffer.from(Y.encodeStateAsUpdate(peer.doc, vector)).toString("base64"),
+				},
+			);
+			await Service.drain(plan);
+			let typed = Service.source(plan);
+			expect(typed).toContain("More.");
+			expect(Buffer.byteLength(typed)).toBeGreaterThan(30_000);
+
+			let parses = spyOn(dialectParse, "parse");
+			let text: string;
+			try {
+				text = await read();
+				expect(parses).not.toHaveBeenCalled();
+			} finally {
+				parses.mockRestore();
+			}
+			// The outline is every heading where parsing the source puts it.
+			let headings = dialectParse.parse(typed).children.flatMap(node =>
+				node.type === "heading"
+					? [
+						`L${node.position!.start.line} ${"#".repeat(node.depth)} ${
+							(node.children[0] as { value: string }).value
+						}`,
+					]
+					: []
+			);
+			let outline = text.split("\n\n").find(part => part.startsWith("Outline (line, heading):"));
+			expect(outline?.split("\n").slice(1)).toEqual(headings);
+		} finally {
+			Rooms.forget(live);
+			await Service.close(plan);
+		}
+	});
+
 	it("reads a live created plan with its public brief but not provenance", async () => {
 		let context = setup();
 		context.github.repositoryValue = {
@@ -1125,7 +1265,7 @@ describe("the hosted MCP adapter", () => {
 		let caller = await adapter.caller(request("Bearer allowed"));
 		if (!caller) throw new Error("test caller was not authenticated");
 		if (!adapter.create) throw new Error("hosted creation adapter is unavailable");
-		let result = await adapter.create.create(caller, creation);
+		let result = await adapter.create.create(caller, creation, "linux");
 		if (result.kind !== "created") throw new Error("test plan was not created");
 		let lease = await context.storage.leases.acquire("writer", "mcp-test", 60_000);
 		if (!lease) throw new Error("could not acquire test lease");
@@ -1285,6 +1425,425 @@ describe("the hosted MCP adapter", () => {
 		} finally {
 			Rooms.forget(live);
 			await Service.close(opened.plan);
+		}
+	});
+
+	it("reads a document still opening from its open, without loading it from storage again", async () => {
+		let context = setup();
+		let opened = await plan(context);
+		opened.plan.creation = {
+			brief: creation.brief,
+			origin: {
+				idempotencyKey: creation.idempotencyKey,
+				fingerprint: creation.fingerprint,
+				repository: creation.repository,
+				baseBranch: creation.baseBranch,
+				baseCommit: creation.baseCommit,
+				title: "Created",
+			},
+		};
+		expect(
+			(await implementationGraphs().revise(opened.plan, {
+				planRevision: 0,
+				graphRevision: 0,
+				operations: [{ op: "add", task: claimTask }],
+			})).ok,
+		).toBe(true);
+		expect((await implementationGraphs().approve(opened.plan)).ok).toBe(true);
+		let adapter = hosted(context.auth, { lease: () => opened.lease });
+		let caller = await adapter.caller(request("Bearer allowed"));
+		if (!caller || !adapter.implementations) throw new Error("implementation adapter unavailable");
+		// What only the open document holds: storage has no open decision.
+		opened.plan.records.set("deploy", {
+			id: "deploy",
+			status: "open" as const,
+			origin: "planner" as const,
+			definition: {
+				questions: [{
+					id: "rollout",
+					header: "Rollout",
+					question: "How should we deploy?",
+					multiple: false,
+					options: [{ id: "canary", label: "Canary", description: "" }],
+				}],
+			},
+			history: [],
+			optionOrigins: {},
+			editors: [],
+		});
+		let loads = spyOn(context.storage.collaboration, "load");
+		let live = Rooms.join(
+			{ data: { room: opened.channel.id, client: "mcp-opening" } } as unknown as Socket,
+		);
+		let open = Promise.withResolvers<Service.Plan>();
+		live.opening = open.promise;
+		try {
+			let reading = adapter.implementations.readImplementation(caller, opened.channel.id);
+			await Bun.sleep(10);
+			expect(loads).not.toHaveBeenCalled();
+			live.plan = opened.plan;
+			open.resolve(opened.plan);
+			expect(await reading).toMatchObject({
+				unapprovedDecisions: { decisions: [{ id: "deploy", questionId: "rollout" }] },
+			});
+			expect(loads).not.toHaveBeenCalled();
+		} finally {
+			loads.mockRestore();
+			Rooms.forget(live);
+			await Service.close(opened.plan);
+		}
+	});
+
+	it("stops waiting for a document's open once its caller has gone, and reads nothing", async () => {
+		let context = setup();
+		let opened = await plan(context);
+		let adapter = hosted(context.auth, { lease: () => opened.lease });
+		let gone = new AbortController();
+		let caller = await adapter.caller(
+			new Request("https://chopin.test/mcp", {
+				headers: { authorization: "Bearer allowed" },
+				signal: gone.signal,
+			}),
+		);
+		if (!caller || !adapter.implementations) throw new Error("implementation adapter unavailable");
+		let loads = spyOn(context.storage.collaboration, "load");
+		let live = Rooms.join(
+			{ data: { room: opened.channel.id, client: "mcp-opening" } } as unknown as Socket,
+		);
+		live.opening = Promise.withResolvers<Service.Plan>().promise;
+		try {
+			let reading = adapter.implementations.readImplementation(caller, opened.channel.id);
+			gone.abort();
+			expect(await reading).toBeUndefined();
+			expect(loads).not.toHaveBeenCalled();
+		} finally {
+			loads.mockRestore();
+			Rooms.forget(live);
+			await Service.close(opened.plan);
+		}
+	});
+
+	it("reads a document from storage when it closed as its open finished", async () => {
+		let context = setup();
+		let opened = await plan(context);
+		opened.plan.creation = {
+			brief: creation.brief,
+			origin: {
+				idempotencyKey: creation.idempotencyKey,
+				fingerprint: creation.fingerprint,
+				repository: creation.repository,
+				baseBranch: creation.baseBranch,
+				baseCommit: creation.baseCommit,
+				title: "Created",
+			},
+		};
+		expect(
+			(await implementationGraphs().revise(opened.plan, {
+				planRevision: 0,
+				graphRevision: 0,
+				operations: [{ op: "add", task: claimTask }],
+			})).ok,
+		).toBe(true);
+		expect((await implementationGraphs().approve(opened.plan)).ok).toBe(true);
+		let adapter = hosted(context.auth, { lease: () => opened.lease });
+		let caller = await adapter.caller(request("Bearer allowed"));
+		if (!caller || !adapter.implementations) throw new Error("implementation adapter unavailable");
+		let live = Rooms.join(
+			{ data: { room: opened.channel.id, client: "mcp-opening" } } as unknown as Socket,
+		);
+		let open = Promise.withResolvers<Service.Plan>();
+		live.opening = open.promise;
+		let loads = spyOn(context.storage.collaboration, "load");
+		// The document's queue is busy, so the read waits there once the open has finished.
+		let busy = Promise.withResolvers<void>();
+		let holding = Service.exclusive(opened.plan, () => busy.promise);
+		try {
+			let reading = adapter.implementations.readImplementation(caller, opened.channel.id);
+			live.plan = opened.plan;
+			open.resolve(opened.plan);
+			await Bun.sleep(10);
+			// The room closes meanwhile: `closeRoom` takes the plan and closes it.
+			live.plan = undefined;
+			let closing = Service.close(opened.plan);
+			busy.resolve();
+			await holding;
+			expect(await reading).toMatchObject({ execution: { state: "idle" } });
+			// What a closing document held is read from storage, not from the document.
+			expect(loads).toHaveBeenCalledTimes(1);
+			await closing;
+		} finally {
+			busy.resolve();
+			loads.mockRestore();
+			Rooms.forget(live);
+		}
+	});
+
+	it("refuses a read whose caller lost access to the document while it waited for its open", async () => {
+		let context = setup();
+		let opened = await plan(context);
+		opened.plan.creation = {
+			brief: creation.brief,
+			origin: {
+				idempotencyKey: creation.idempotencyKey,
+				fingerprint: creation.fingerprint,
+				repository: creation.repository,
+				baseBranch: creation.baseBranch,
+				baseCommit: creation.baseCommit,
+				title: "Created",
+			},
+		};
+		expect(
+			(await implementationGraphs().revise(opened.plan, {
+				planRevision: 0,
+				graphRevision: 0,
+				operations: [{ op: "add", task: claimTask }],
+			})).ok,
+		).toBe(true);
+		expect((await implementationGraphs().approve(opened.plan)).ok).toBe(true);
+		// The caller's repository access ends as the read gathers the last of its answer.
+		let adapter = hosted(context.auth, { lease: () => opened.lease }, {
+			heldBuild: async () => {
+				context.github.accessible = false;
+				return undefined;
+			},
+		});
+		let caller = await adapter.caller(request("Bearer allowed"));
+		if (!caller || !adapter.implementations) throw new Error("implementation adapter unavailable");
+		let live = Rooms.join(
+			{ data: { room: opened.channel.id, client: "mcp-opening" } } as unknown as Socket,
+		);
+		let open = Promise.withResolvers<Service.Plan>();
+		live.opening = open.promise;
+		try {
+			let reading = adapter.implementations.readImplementation(caller, opened.channel.id);
+			await Bun.sleep(10);
+			live.plan = opened.plan;
+			open.resolve(opened.plan);
+			expect(await reading).toBe("forbidden");
+		} finally {
+			context.github.accessible = true;
+			Rooms.forget(live);
+			await Service.close(opened.plan);
+		}
+	});
+
+	it("refuses a read whose caller's grant ended while their repository access was asked again", async () => {
+		let context = setup();
+		let opened = await plan(context);
+		opened.plan.creation = {
+			brief: creation.brief,
+			origin: {
+				idempotencyKey: creation.idempotencyKey,
+				fingerprint: creation.fingerprint,
+				repository: creation.repository,
+				baseBranch: creation.baseBranch,
+				baseCommit: creation.baseCommit,
+				title: "Created",
+			},
+		};
+		expect(
+			(await implementationGraphs().revise(opened.plan, {
+				planRevision: 0,
+				graphRevision: 0,
+				operations: [{ op: "add", task: claimTask }],
+			})).ok,
+		).toBe(true);
+		expect((await implementationGraphs().approve(opened.plan)).ok).toBe(true);
+		let adapter = hosted(context.auth, { lease: () => opened.lease });
+		let signedIn = await adapter.caller(request("Bearer allowed"));
+		if (!signedIn || !adapter.implementations) {
+			throw new Error("implementation adapter unavailable");
+		}
+		// A caller whose grant Chopin can end: it ends while GitHub is asked about the repository again.
+		let standing: "standing" | "ended" = "standing";
+		let caller = { ...signedIn, standing: async () => standing };
+		let lookups = 0;
+		let repository = context.github.repository.bind(context.github);
+		context.github.repository = async (...args) => {
+			if (++lookups === 2) standing = "ended";
+			return repository(...args);
+		};
+		let live = Rooms.join(
+			{ data: { room: opened.channel.id, client: "mcp-opening" } } as unknown as Socket,
+		);
+		let open = Promise.withResolvers<Service.Plan>();
+		live.opening = open.promise;
+		try {
+			let reading = adapter.implementations.readImplementation(caller, opened.channel.id);
+			await Bun.sleep(10);
+			live.plan = opened.plan;
+			open.resolve(opened.plan);
+			expect(await reading).toBe("forbidden");
+			expect(lookups).toBe(2);
+		} finally {
+			Rooms.forget(live);
+			await Service.close(opened.plan);
+		}
+	});
+
+	it("reads a document still opening for get_document from its open, without loading it from storage", async () => {
+		let context = setup();
+		let opened = await plan(context);
+		let adapter = hosted(context.auth, { lease: () => opened.lease });
+		let caller = await adapter.caller(request("Bearer allowed"));
+		if (!caller || !adapter.documents) throw new Error("document adapter unavailable");
+		let loads = spyOn(context.storage.collaboration, "load");
+		let live = Rooms.join(
+			{ data: { room: opened.channel.id, client: "mcp-opening" } } as unknown as Socket,
+		);
+		let open = Promise.withResolvers<Service.Plan>();
+		live.opening = open.promise;
+		try {
+			let reading = adapter.documents.read(caller, opened.channel.id);
+			await Bun.sleep(10);
+			expect(loads).not.toHaveBeenCalled();
+			live.plan = opened.plan;
+			open.resolve(opened.plan);
+			expect(await reading).toMatchObject({
+				id: opened.channel.id,
+				revision: opened.plan.revision,
+			});
+			expect(loads).not.toHaveBeenCalled();
+		} finally {
+			loads.mockRestore();
+			Rooms.forget(live);
+			await Service.close(opened.plan);
+		}
+	});
+
+	it("answers get_document nothing for a caller who lost access to the document while it waited for its open", async () => {
+		let context = setup();
+		let opened = await plan(context);
+		let adapter = hosted(context.auth, { lease: () => opened.lease });
+		let caller = await adapter.caller(request("Bearer allowed"));
+		if (!caller || !adapter.documents) throw new Error("document adapter unavailable");
+		let live = Rooms.join(
+			{ data: { room: opened.channel.id, client: "mcp-opening" } } as unknown as Socket,
+		);
+		let open = Promise.withResolvers<Service.Plan>();
+		live.opening = open.promise;
+		try {
+			let reading = adapter.documents.read(caller, opened.channel.id);
+			await Bun.sleep(10);
+			context.github.accessible = false;
+			live.plan = opened.plan;
+			open.resolve(opened.plan);
+			expect(await reading).toBeUndefined();
+		} finally {
+			context.github.accessible = true;
+			Rooms.forget(live);
+			await Service.close(opened.plan);
+		}
+	});
+
+	for (let tool of ["read_implementation", "get_document"] as const) {
+		it(`${tool} loads nothing from storage once its caller went while it waited in the document's queue`, async () => {
+			let context = setup();
+			let opened = await plan(context);
+			opened.plan.creation = {
+				brief: creation.brief,
+				origin: {
+					idempotencyKey: creation.idempotencyKey,
+					fingerprint: creation.fingerprint,
+					repository: creation.repository,
+					baseBranch: creation.baseBranch,
+					baseCommit: creation.baseCommit,
+					title: "Created",
+				},
+			};
+			expect(
+				(await implementationGraphs().revise(opened.plan, {
+					planRevision: 0,
+					graphRevision: 0,
+					operations: [{ op: "add", task: claimTask }],
+				})).ok,
+			).toBe(true);
+			expect((await implementationGraphs().approve(opened.plan)).ok).toBe(true);
+			let adapter = hosted(context.auth, { lease: () => opened.lease });
+			let gone = new AbortController();
+			let caller = await adapter.caller(
+				new Request("https://chopin.test/mcp", {
+					headers: { authorization: "Bearer allowed" },
+					signal: gone.signal,
+				}),
+			);
+			if (!caller || !adapter.implementations || !adapter.documents) {
+				throw new Error("adapter unavailable");
+			}
+			let live = Rooms.join(
+				{ data: { room: opened.channel.id, client: "mcp-opening" } } as unknown as Socket,
+			);
+			let open = Promise.withResolvers<Service.Plan>();
+			live.opening = open.promise;
+			// The document's queue is busy, so the read waits there once the open has finished.
+			let busy = Promise.withResolvers<void>();
+			let holding = Service.exclusive(opened.plan, () => busy.promise);
+			let ahead = opened.plan.flushing;
+			let loads = spyOn(context.storage.collaboration, "load");
+			try {
+				let reading = tool === "get_document"
+					? adapter.documents.read(caller, opened.channel.id)
+					: adapter.implementations.readImplementation(caller, opened.channel.id);
+				await Bun.sleep(10);
+				live.plan = opened.plan;
+				open.resolve(opened.plan);
+				let until = performance.now() + 1_000;
+				while (opened.plan.flushing === ahead && performance.now() < until) await Bun.sleep(1);
+				expect(opened.plan.flushing).not.toBe(ahead);
+				// The caller goes, and the room closes, before the read reaches the document.
+				gone.abort();
+				live.plan = undefined;
+				busy.resolve();
+				await holding;
+				expect(await reading).toBeUndefined();
+				expect(loads).not.toHaveBeenCalled();
+			} finally {
+				busy.resolve();
+				loads.mockRestore();
+				Rooms.forget(live);
+				await Service.close(opened.plan);
+			}
+		});
+	}
+
+	it("reads a document from storage when the open it waited for failed", async () => {
+		let context = setup();
+		let opened = await plan(context);
+		opened.plan.creation = {
+			brief: creation.brief,
+			origin: {
+				idempotencyKey: creation.idempotencyKey,
+				fingerprint: creation.fingerprint,
+				repository: creation.repository,
+				baseBranch: creation.baseBranch,
+				baseCommit: creation.baseCommit,
+				title: "Created",
+			},
+		};
+		expect(
+			(await implementationGraphs().revise(opened.plan, {
+				planRevision: 0,
+				graphRevision: 0,
+				operations: [{ op: "add", task: claimTask }],
+			})).ok,
+		).toBe(true);
+		expect((await implementationGraphs().approve(opened.plan)).ok).toBe(true);
+		await Service.close(opened.plan);
+		let adapter = hosted(context.auth, { lease: () => opened.lease });
+		let caller = await adapter.caller(request("Bearer allowed"));
+		if (!caller || !adapter.implementations) throw new Error("implementation adapter unavailable");
+		let live = Rooms.join(
+			{ data: { room: opened.channel.id, client: "mcp-opening" } } as unknown as Socket,
+		);
+		let open = Promise.withResolvers<Service.Plan>();
+		live.opening = open.promise;
+		open.promise.catch(() => {});
+		try {
+			let reading = adapter.implementations.readImplementation(caller, opened.channel.id);
+			open.reject(new Error("the document could not open"));
+			expect(await reading).toMatchObject({ execution: { state: "idle" } });
+		} finally {
+			Rooms.forget(live);
 		}
 	});
 
@@ -2104,9 +2663,63 @@ describe("the hosted MCP adapter", () => {
 		await call(restarted, start, session);
 		expect((await context.storage.mcpSessions.find(session))!.lastSeenAt).toEqual(context.now);
 
+		// Even before deleteIdle runs, a session idle for MCP_SESSION_IDLE_MS is rejected on read
+		// and its lastSeenAt is never revived by touch.
+		let beforeIdle = new Date(context.now.getTime());
+		context.now.setTime(context.now.getTime() + 30 * 24 * 60 * 60_000);
+		expect(await code(await call(restarted, start, session))).toBe("session-required");
+		expect((await context.storage.mcpSessions.find(session))!.lastSeenAt).toEqual(beforeIdle);
+
 		// An idle one is forgotten, and its id is unknown again.
 		await context.storage.mcpSessions.deleteIdle(new Date(context.now.getTime() + 1));
 		expect(await code(await call(restarted, start, session))).toBe("session-required");
+	});
+
+	it("leaves a document as it was for a Planner's update made in no turn, and rewrites it for the same call in one", async () => {
+		let context = setup();
+		context.github.repositoryValue.permissions.push = true;
+		let opened = await plan(context);
+		await Service.close(opened.plan);
+		let adapter = hosted(context.auth, { lease: () => opened.lease });
+		// A call made in no live turn is the Planner credential's, made as nobody.
+		let mcp = handler({
+			...adapter,
+			caller: async request => {
+				let caller = await adapter.caller(request);
+				return caller && request.headers.has("x-in-turn")
+					? caller
+					: caller && { ...caller, launch: { unpaid: true } as never };
+			},
+		});
+		let update = (inTurn: boolean, revision: number, key: string) =>
+			mcp(
+				new Request("https://chopin.test/mcp", {
+					method: "POST",
+					headers: { authorization: "Bearer allowed", ...(inTurn ? { "x-in-turn": "1" } : {}) },
+					body: JSON.stringify({
+						jsonrpc: "2.0",
+						id: 1,
+						method: "tools/call",
+						params: {
+							name: "update_document",
+							arguments: {
+								id: opened.channel.id,
+								revision,
+								plan: `# Revised\n\nBy ${key}.\n`,
+								idempotencyKey: key,
+							},
+						},
+					}),
+				}),
+			);
+		// The document is at revision 1: a change made as nobody would move it on.
+		expect(await code(await update(false, 1, "nobody"))).toBe("turn-required");
+		let made = (await (await update(true, 1, "allowed")).json()).result;
+		expect(made.isError).toBeUndefined();
+		expect(made.structuredContent).toMatchObject({
+			revision: 2,
+			source: "# Revised\n\nBy allowed.\n",
+		});
 	});
 
 	it("records where a revision's files were pushed, once checked on GitHub, and keeps it", async () => {
@@ -2148,5 +2761,208 @@ describe("the hosted MCP adapter", () => {
 
 		context.github.repositoryValue.permissions.push = false;
 		expect(await code(await record(pushed))).toBe("repository-forbidden");
+	});
+
+	it("returns document-archived cleanly when a channel is archived concurrently during update_document, record_plan_source, or set_plan_state", async () => {
+		let context = setup();
+		context.github.repositoryValue.permissions.push = true;
+		let opened = await plan(context);
+		await Service.close(opened.plan);
+		let commit = "d".repeat(40);
+		context.github.commits.add(commit);
+
+		let origCommit = context.storage.collaboration.commit.bind(context.storage.collaboration);
+		let archiveOnNextCommit = false;
+		(context.storage.collaboration as { commit: typeof origCommit }).commit = async input => {
+			if (archiveOnNextCommit) {
+				archiveOnNextCommit = false;
+				await context.storage.channels.archive({
+					id: opened.channel.id,
+					now: context.now,
+					lease: opened.lease,
+				});
+			}
+			return origCommit(input);
+		};
+
+		let mcp = handler(hosted(context.auth, { lease: () => opened.lease }));
+		// Opening under hosted documentTitles normalizes the seed document to revision 1.
+		let rev = 1;
+		// 1. update_document races with archive -> clean document-archived refusal (not fatal or 500).
+		archiveOnNextCommit = true;
+		let updateRes = await call(mcp, {
+			jsonrpc: "2.0",
+			id: 1,
+			method: "tools/call",
+			params: {
+				name: "update_document",
+				arguments: {
+					id: opened.channel.id,
+					revision: rev,
+					plan: "# Archived mid-flight\n",
+					idempotencyKey: "race-update-1",
+				},
+			},
+		});
+		expect(await code(updateRes)).toBe("document-archived");
+
+		// Restore and test record_plan_source racing with archive.
+		await context.storage.channels.restore({ id: opened.channel.id, now: context.now });
+		archiveOnNextCommit = true;
+		let sourceRes = await call(mcp, {
+			jsonrpc: "2.0",
+			id: 2,
+			method: "tools/call",
+			params: {
+				name: "record_plan_source",
+				arguments: {
+					id: opened.channel.id,
+					revision: rev,
+					branch: "plans/race",
+					commit,
+				},
+			},
+		});
+		expect(await code(sourceRes)).toBe("document-archived");
+
+		// Restore and test set_plan_state racing with archive.
+		await context.storage.channels.restore({ id: opened.channel.id, now: context.now });
+		archiveOnNextCommit = true;
+		let stateRes = await call(mcp, {
+			jsonrpc: "2.0",
+			id: 3,
+			method: "tools/call",
+			params: {
+				name: "set_plan_state",
+				arguments: {
+					id: opened.channel.id,
+					state: "draft",
+					reason: "Drafting",
+					revision: rev,
+					idempotencyKey: "race-state-1",
+				},
+			},
+		});
+		expect(await code(stateRes)).toBe("document-archived");
+	});
+
+	it("keeps live and reopened documents unchanged when a source document is archived during MCP orchestrate index", async () => {
+		let context = setup();
+		context.github.repositoryValue.permissions.push = true;
+		let opened = await plan(context);
+		let originalSource = Service.source(opened.plan);
+		let childId = crypto.randomUUID();
+		await context.storage.channels.create({
+			id: childId,
+			repositoryId: "R_score",
+			repositoryOwner: "octo-org",
+			repositoryName: "score",
+			title: "Follow-on doc",
+			createdBy: "U_allowed",
+			createdFrom: opened.channel.id,
+			now: context.now,
+		});
+
+		let live = Rooms.hold(opened.channel.id);
+		live.room.plan = opened.plan;
+		let origCreatedFrom = context.storage.channels.createdFrom.bind(context.storage.channels);
+		let origCommit = context.storage.collaboration.commit.bind(context.storage.collaboration);
+		let archiveOnCreatedFrom = false;
+		let archiveOnCommit = false;
+		(context.storage.channels as { createdFrom: typeof origCreatedFrom }).createdFrom = async (
+			id,
+			limit,
+		) => {
+			let rows = await origCreatedFrom(id, limit);
+			if (archiveOnCreatedFrom && id === opened.channel.id) {
+				archiveOnCreatedFrom = false;
+				await context.storage.channels.archive({
+					id: opened.channel.id,
+					now: context.now,
+					lease: opened.lease,
+				});
+			}
+			return rows;
+		};
+		(context.storage.collaboration as { commit: typeof origCommit }).commit = async input => {
+			if (archiveOnCommit && input.channelId === opened.channel.id) {
+				archiveOnCommit = false;
+				await context.storage.channels.archive({
+					id: opened.channel.id,
+					now: context.now,
+					lease: opened.lease,
+				});
+			}
+			return origCommit(input);
+		};
+
+		let adapter = hosted(context.auth, { lease: () => opened.lease });
+		let caller = await adapter.caller(request("Bearer allowed"));
+		if (!caller || !adapter.documents) throw new Error("document adapter unavailable");
+		let mcp = handler(adapter);
+		let runIndex = (id: number) =>
+			call(mcp, {
+				jsonrpc: "2.0",
+				id,
+				method: "tools/call",
+				params: {
+					name: "orchestrate",
+					arguments: { id: opened.channel.id, operation: "index" },
+				},
+			});
+
+		try {
+			// Case A: archived after outer lifecycle check, before serializeDocument's re-check.
+			archiveOnCreatedFrom = true;
+			let lockedRes = (await (await runIndex(1)).json()).result;
+			expect(lockedRes.isError).toBeUndefined();
+			expect(lockedRes.structuredContent.index).toMatchObject({
+				state: "refused",
+				reason: "document-unavailable",
+			});
+			expect(Service.source(opened.plan)).toBe(originalSource);
+			expect(Service.source(opened.plan)).not.toContain("Documents created from this one");
+			let readA = await adapter.documents.read(caller, opened.channel.id);
+			expect(readA?.source).toBe(originalSource);
+
+			// Case B: restored, then archived concurrently right as commit runs after live Yjs edit.
+			await context.storage.channels.restore({ id: opened.channel.id, now: context.now });
+			archiveOnCommit = true;
+			let raceRes = (await (await runIndex(3)).json()).result;
+			expect(raceRes.isError).toBeUndefined();
+			expect(raceRes.structuredContent.index).toMatchObject({
+				state: "refused",
+				reason: "document-unavailable",
+			});
+			// Dirty live room is evicted immediately and subsequent live/MCP reads see original text.
+			expect(Service.discarded(opened.plan)).toBe(true);
+			expect(Rooms.get(opened.channel.id)?.plan).toBeUndefined();
+			expect(Service.source(opened.plan)).toBe(originalSource);
+			let readB = await adapter.documents.read(caller, opened.channel.id);
+			expect(readB?.source).toBe(originalSource);
+			expect(readB?.source).not.toContain("Documents created from this one");
+
+			// Sidecar maintenance + close checkpoint must never persist the refused index table.
+			opened.plan.chat.initiativePaused = true;
+			await Service.close(opened.plan);
+			let reopened = await Service.open(opened.channel.id, {
+				documentTitles: true,
+				storage: context.storage,
+				lease: () => opened.lease,
+				fatal: err => {
+					throw err;
+				},
+			}, opened.plan.server);
+			try {
+				expect(Service.source(reopened)).toBe(originalSource);
+				expect(Service.source(reopened)).not.toContain("Documents created from this one");
+			} finally {
+				await Service.close(reopened);
+			}
+		} finally {
+			live.release();
+			Rooms.forget(live.room);
+			await Service.close(opened.plan);
+		}
 	});
 });

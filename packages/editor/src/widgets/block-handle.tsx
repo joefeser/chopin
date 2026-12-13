@@ -2,8 +2,10 @@
  * The handle beside a block, as Notion has it: ⋮⋮ appears beside the block under the pointer (and,
  * on a touch screen, beside blocks selected as blocks). Dragged, it moves the block, or every
  * selected block if it is one of them, to where a line shows it will land. Clicked, it selects the
- * block and opens its menu: Turn into, Duplicate and Delete. Mod+/ opens the same menu from the
- * keyboard, for the selected blocks or the block holding the caret.
+ * block and opens its menu: Turn into, Add or Remove disclosure, Add or Remove caption for an image
+ * or a fenced block, Fold for a callout (how much stays in view when it is closed, or Unfold),
+ * Duplicate and Delete. Mod+/ opens the same menu from the keyboard, for the selected blocks or
+ * the block holding the caret.
  *
  * The handle and the line are drawn on `body`, outside the editor's clipped and scrolled content,
  * at the block's place on screen. Nothing is written into the document until a drop.
@@ -23,6 +25,7 @@ import {
 	$createParagraphNode,
 	$createRangeSelection,
 	$getNodeByKey,
+	$getState,
 	$isElementNode,
 	$isParagraphNode,
 	$isRootNode,
@@ -31,13 +34,24 @@ import {
 	KEY_DOWN_COMMAND,
 } from "lexical";
 import { GripIcon } from "@chopin/icons";
-import { $isCalloutNode, $isColumnNode, $isTabNode } from "@chopin/dialect";
+import {
+	$isCalloutNode,
+	$isDetailsNode,
+	$isFigureNode,
+	$restate,
+	calloutFoldState,
+	limits,
+} from "@chopin/dialect";
 
 import { usePopoverDismissal } from "../popover-dismissal";
 import { useTransitionPresence } from "../transition-presence";
 import { $block, convertBlock } from "../toolbar/bubble";
 import { isApplePlatform, shortcut } from "../toolbar/shortcut";
 import { $plainBlock } from "./block-keys";
+import { $addCaption, $captionable, $removeCaption } from "./figure";
+import { $setFold, CLOSE_CALLOUT_COMMAND } from "./callout-fold";
+import { $addDisclosure, $canDisclose, $removeDisclosure, OPEN_DETAILS_COMMAND } from "./details";
+import { $isBlockHost } from "./block-hosts";
 import { $liveRangeSelection } from "../live-selection";
 import {
 	$blockOf,
@@ -89,6 +103,8 @@ export function $dropBlocks(
 		}
 	}
 	if (blocks.some(block => block.is(at) || block.isParentOf(at))) return false;
+	// A moved block is written to the shared document anew, with only the state this client has read.
+	for (let block of blocks) $restate(block);
 	let parents = new Set(blocks.map(block => block.getParent()).filter(parent => parent !== null));
 	let moving: LexicalNode[] = [...blocks];
 	if (items && !$isListItemNode(at)) {
@@ -110,7 +126,7 @@ export function $dropBlocks(
 			let wrapper = parent.getParent();
 			parent.remove();
 			if ($isListItemNode(wrapper) && wrapper.getChildrenSize() === 0) wrapper.remove();
-		} else if ($isCalloutNode(parent) || $isColumnNode(parent) || $isTabNode(parent)) {
+		} else if ($isBlockHost(parent) && !$isRootNode(parent)) {
 			parent.append($createParagraphNode());
 		}
 	}
@@ -142,6 +158,12 @@ type Hover = { key: string; top: number; left: number };
 type Drop = { top: number; left: number; width: number };
 type Item = { label: string; shortcut?: string; disabled?: boolean; run: () => void };
 type Group = { label?: string; items: Item[] };
+
+/** What a callout shows when it is closed, for each `fold` from 0 up. */
+const FOLD_LABELS = Array.from(
+	{ length: limits.MAX_CALLOUT_FOLD + 1 },
+	(_, lead) => lead === 0 ? "Title only" : `Title and ${lead} block${lead === 1 ? "" : "s"}`,
+);
 
 const HANDLE = 20;
 const GAP = 4;
@@ -312,6 +334,77 @@ export function BlockHandlePlugin() {
 						run: turn(id),
 					})),
 				});
+			}
+			let only = found.blocks.length === 1 ? found.blocks[0] : undefined;
+			// A disclosure, or the blocks in one, can be taken out of it.
+			let parent = found.blocks[0]!.getParent();
+			let enclosing = $isDetailsNode(only)
+				? only
+				: $isDetailsNode(parent) && found.blocks.every(block => block.getParent()?.is(parent))
+				? parent
+				: undefined;
+			let enclosingKey = enclosing?.getKey();
+			let disclosure: Item | undefined = enclosingKey
+				? {
+					label: "Remove disclosure",
+					run: () => {
+						back();
+						editor.update(() => {
+							let node = $getNodeByKey(enclosingKey);
+							if ($isDetailsNode(node)) $removeDisclosure(node);
+						});
+					},
+				}
+				: $canDisclose(found.blocks)
+				? {
+					label: "Add disclosure",
+					run: () => {
+						back();
+						let made: string | undefined;
+						editor.update(() => {
+							let details = $addDisclosure(blocks());
+							details?.getFirstChild()?.selectStart();
+							made = details?.getKey();
+						}, { discrete: true });
+						if (made) editor.dispatchCommand(OPEN_DETAILS_COMMAND, made);
+					},
+				}
+				: undefined;
+			if (disclosure) groups.push({ items: [disclosure] });
+			if ($captionable(only) || $isFigureNode(only)) {
+				let figure = $isFigureNode(only);
+				groups.push({
+					items: [{
+						label: figure ? "Remove caption" : "Add caption",
+						run: () => {
+							back();
+							editor.update(() => {
+								let [node] = blocks();
+								if ($isFigureNode(node)) $removeCaption(node);
+								else if (node) $addCaption(node);
+							});
+						},
+					}],
+				});
+			}
+			if ($isCalloutNode(only)) {
+				let fold = $getState(only, calloutFoldState);
+				let choose = (to: number | null): Item => ({
+					label: to === null ? "Unfold" : FOLD_LABELS[to]!,
+					disabled: to === fold,
+					run: () => {
+						back();
+						let key: string | undefined;
+						editor.update(() => {
+							let [node] = blocks();
+							if (!$isCalloutNode(node)) return;
+							$setFold(node, to);
+							key = node.getKey();
+						}, { discrete: true });
+						if (key) editor.dispatchCommand(CLOSE_CALLOUT_COMMAND, key);
+					},
+				});
+				groups.push({ label: "Fold", items: [...FOLD_LABELS.keys(), null].map(choose) });
 			}
 			groups.push({
 				items: [

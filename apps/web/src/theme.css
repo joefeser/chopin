@@ -3,7 +3,6 @@
 @import "./conversation-plan/source.css";
 @import "./build-view.css";
 @import "./criteria.css";
-@import "./local-agent-note.css";
 
 /*
  * Sibling packages that build on these utilities.
@@ -380,6 +379,25 @@
 		}
 	}
 }
+
+/*
+ * A caption under a picture or a drawing, as a well-made publication sets one: a step below the
+ * text around it, in the quiet ink, centred under what it captions on a short measure, its lines
+ * balanced so a two-line caption never leaves one word alone on its last.
+ */
+@utility caption {
+	max-inline-size: min(100%, var(--caption-measure));
+	margin-inline: auto;
+	overflow-wrap: anywhere;
+	color: var(--color-text-tertiary);
+	font-size: var(--text-xs);
+	line-height: var(--text-xs--line-height);
+	text-align: center;
+	text-wrap: balance;
+}
+
+/* The dialect writes a figure's caption with it, and the dialect's sources are not scanned. */
+@source inline("caption");
 
 @utility field-ghost {
 	border: var(--edge-width) solid transparent;
@@ -1257,8 +1275,17 @@ body {
 	transition-duration: var(--page-slide-dur);
 }
 
+/*
+ * One cell, the stack's own size, that each layer fills. A row sized to its content (`auto`) had the
+ * browser measure the layers' content whenever any of it changed, so a keystroke in a long document
+ * laid the whole document out again to size a row that comes out the stack's height anyway, and
+ * recalculated the styles of the container-query roots inside it in the middle of that layout. A
+ * stack whose height is its content's, such as a decision's question steps, still takes its tallest
+ * layer.
+ */
 .content-swap-stack {
 	display: grid;
+	grid-template-rows: minmax(0, 1fr);
 }
 
 .content-swap-stack > :is(.motion-content-swap, .motion-route-swap) {
@@ -1627,6 +1654,12 @@ body {
 	margin-inline-end: calc(
 		var(--card-corner-inset) - var(--corner-pad-inline, var(--card-corner-inset))
 	);
+}
+
+/* A settled card's head or line: padded 0.625rem by 0.75rem, so its actions tuck into the corner. */
+.question-settled-row {
+	--corner-pad-block: 0.625rem;
+	--corner-pad-inline: 0.75rem;
 }
 
 .question-head-text {
@@ -2454,6 +2487,13 @@ textarea.question-written-field {
 }
 
 :where(a, button, input, select, summary, textarea, [role="button"], [tabindex]):is(:focus-visible, [data-force-state="focus"]) {
+	outline: var(--focus-ring-width) solid var(--focus-ring-color);
+	outline-offset: var(--focus-ring-offset);
+}
+
+/* A slider's range input is hidden in its thumb (`@chopin/visuals/slider`), so the thumb wears the
+   ring. */
+.cv-slider-thumb:has(:focus-visible) {
 	outline: var(--focus-ring-width) solid var(--focus-ring-color);
 	outline-offset: var(--focus-ring-offset);
 }

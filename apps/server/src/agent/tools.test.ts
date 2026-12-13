@@ -13,7 +13,10 @@ import * as room from "../plan/room";
 import * as Service from "../plan/service";
 import * as Store from "../questions/store";
 import { openPlan } from "../testing/plan";
+import { readingOutput } from "./reading-output";
 import { approveGraph, validate } from "../tasks/graphs";
+import { queueBuild } from "../tasks/builds";
+import { applyPlanState, implementationGraphs } from "../tasks/plan-graphs";
 
 import type { HostedAuth } from "../auth/routes";
 import type { SeedState } from "../testing/plan";
@@ -95,6 +98,8 @@ test("document tool names and schemas remain available to the Planner", async ()
 		"ask",
 		"read_implementation_graph",
 		"edit_implementation_graph",
+		"set_document_needs",
+		"set_plan_state",
 		"anchor_plan",
 		"reply_comment",
 		"list_children",
@@ -296,7 +301,8 @@ test("orchestrate hands checked arguments and this room's index to the member tu
 	expect(await callOrchestrate(fixtureTools(room), { operation: "list" })).toEqual({
 		ok: false,
 		reason: "member-request-required",
-		message: "Only a turn a person asked for in Chat can work with created documents.",
+		message: "Only a turn a person asked for in Chat or by answering a Decision can work with "
+			+ "created documents.",
 	});
 	let received: unknown[] = [];
 	let tools = fixtureTools({
@@ -307,6 +313,7 @@ test("orchestrate hands checked arguments and this room's index to the member tu
 				id: "doc",
 				title: "Login",
 				url: "https://chopin.test/d",
+				os: "linux",
 				planner: "idle",
 				openDecisions: 0,
 				build: "not built",
@@ -356,7 +363,8 @@ test("create_document hands checked arguments to the member turn and refuses wit
 	expect(await call(fixtureTools(room), draft)).toEqual({
 		ok: false,
 		reason: "member-request-required",
-		message: "Only a turn a person asked for in Chat can create documents.",
+		message:
+			"Only a turn a person asked for in Chat or by answering a Decision can create documents.",
 	});
 	let received: unknown[] = [];
 	let tools = fixtureTools({
@@ -941,6 +949,180 @@ test("graph reads identify stale approval and an unchanged task can refresh its 
 	expect(plan.graph?.versions.at(-1)).toMatchObject({ number: 2, state: "draft", planRevision: 1 });
 });
 
+test("the Planner marks its plan draft or ready, naming its call and the mark it read", async () => {
+	let { plan, server } = await opened("Review the cache.\n");
+	let tools = fixtureTools({
+		plan,
+		server,
+		room: "test",
+		persist: () => Service.persist(plan),
+		exclusive: action => Service.exclusive(plan, action),
+		publish: mutation => Service.publish(plan, server, plan.id, mutation),
+		anchors() {},
+		changes() {},
+	});
+	let raw = async (name: string, input: unknown) =>
+		await tools.find(tool => tool.name === name)!.handler(input, { toolCallId: name }) as string;
+	let call = async (name: string, input: unknown) => JSON.parse(await raw(name, input));
+	expect((await call("read_plan", {})).plan_state).toBeUndefined();
+
+	let draft = { state: "draft", reason: "Writing the plan files" };
+	expect(await call("set_plan_state", draft)).toEqual({
+		ok: false,
+		reason: "idempotency-key-required",
+	});
+	expect(await call("set_plan_state", { ...draft, idempotencyKey: "start" })).toMatchObject({
+		ok: true,
+		changed: true,
+		plan_state: { state: "draft", revision: 0, seq: 1, by: { kind: "planner" }, ready: false },
+	});
+
+	let ready = { state: "ready", reason: "Spec and tests are in", idempotencyKey: "ready-1" };
+	expect(await call("set_plan_state", { ...ready, basedOn: 1 }))
+		.toEqual({ ok: false, reason: "revision-required" });
+	expect(await call("set_plan_state", { ...ready, revision: 0 }))
+		.toEqual({ ok: false, reason: "based-on-required" });
+	expect(await call("set_plan_state", { ...ready, revision: 0, basedOn: 0 })).toMatchObject({
+		ok: false,
+		reason: "conflict",
+		plan_state: { state: "draft", seq: 1 },
+	});
+	expect(await call("set_plan_state", { ...ready, revision: 0, basedOn: 1 })).toMatchObject({
+		ok: true,
+		plan_state: { state: "ready", seq: 2, ready: true },
+	});
+	let read = await raw("read_plan", {});
+	expect(JSON.parse(read).plan_state).toMatchObject({ state: "ready", seq: 2, ready: true });
+	expect(readingOutput({ toolName: "read_plan", input: {}, output: read })).toContain(
+		"plan: ready, marked by the Planner at revision 0: Spec and tests are in (seq 2)",
+	);
+
+	await call("edit_plan", {
+		revision: 0,
+		operations: [{ op: "replace", index: 0, source: "Review the cache again.\n" }],
+	});
+	expect((await call("read_implementation_graph", {})).plan_state).toMatchObject({
+		state: "ready",
+		revision: 0,
+		seq: 2,
+		ready: false,
+		changed_since_ready: true,
+	});
+	expect(
+		await call("set_plan_state", { ...ready, idempotencyKey: "ready-2", revision: 0, basedOn: 2 }),
+	)
+		.toEqual({ ok: false, reason: "stale-revision", revision: 1 });
+});
+
+test("a member's draft holds against the Planner unless a member asked for the turn after it", async () => {
+	let { plan, server } = await opened("Review the cache.\n");
+	let requestedAt: number | undefined;
+	let tools = fixtureTools({
+		plan,
+		server,
+		room: "test",
+		persist: () => Service.persist(plan),
+		exclusive: action => Service.exclusive(plan, action),
+		async publish() {},
+		anchors() {},
+		changes() {},
+		memberRequestedAt: () => requestedAt,
+	});
+	let call = async (input: unknown) =>
+		JSON.parse(
+			await tools.find(tool => tool.name === "set_plan_state")!.handler(input, {
+				toolCallId: "set_plan_state",
+			}) as string,
+		);
+	await Service.exclusive(plan, () =>
+		applyPlanState(plan, {
+			state: "draft",
+			reason: "Needs the refund rule",
+			by: { kind: "member", id: "U_ana", login: "ana" },
+			key: "member",
+		}));
+	let ready = { state: "ready", revision: 0, basedOn: 1, reason: "Looks done" };
+	expect(await call({ ...ready, idempotencyKey: "auto" })).toMatchObject({
+		ok: false,
+		reason: "member-draft",
+		plan_state: { state: "draft", by: { kind: "member", login: "ana" }, held_by: { login: "ana" } },
+	});
+	// A member's request that came before the draft, as in a turn already running, can't lift it.
+	let draftedAt = Date.parse(plan.planState!.heldBy!.at);
+	requestedAt = draftedAt - 1_000;
+	expect(await call({ ...ready, idempotencyKey: "earlier" })).toMatchObject({
+		ok: false,
+		reason: "member-draft",
+	});
+	requestedAt = draftedAt + 1_000;
+	expect(await call({ ...ready, idempotencyKey: "asked", reason: "@ana asked to build it" }))
+		.toMatchObject({ ok: true, plan_state: { state: "ready", ready: true } });
+	expect(plan.planState?.heldBy).toBeUndefined();
+});
+
+test("the Planner's draft waits for a running build to end, and says why", async () => {
+	let { plan, server } = await opened("Review the cache.\n");
+	let tools = fixtureTools({
+		plan,
+		server,
+		room: "test",
+		persist: () => Service.persist(plan),
+		exclusive: action => Service.exclusive(plan, action),
+		async publish() {},
+		anchors() {},
+		changes() {},
+	});
+	let call = async (input: unknown) =>
+		JSON.parse(
+			await tools.find(tool => tool.name === "set_plan_state")!.handler(input, {
+				toolCallId: "set_plan_state",
+			}) as string,
+		);
+	await implementationGraphs().revise(plan, {
+		planRevision: 0,
+		graphRevision: 0,
+		operations: [{
+			op: "add",
+			task: {
+				id: "cache",
+				title: "Cache tiles",
+				context: "The renderer.",
+				goal: "Cache tiles for 60 seconds.",
+				acceptance: ["Tiles are cached.", "They expire."],
+				dependsOn: [],
+			},
+		}],
+	});
+	await queueBuild(plan, {
+		planRevision: 0,
+		graphVersion: 1,
+		graphRevision: 1,
+		user: "U_test",
+		connectionId: "laptop",
+		machineId: "M_laptop",
+		repositoryId: "R_test",
+		checkout: { repository: "owner/repository", branch: "main", commit: "a".repeat(40) },
+	});
+	expect(await call({ state: "draft", reason: "Writing the plan files", idempotencyKey: "d" }))
+		.toEqual({
+			ok: false,
+			reason: "building",
+			message: "A build of this plan is running, so the plan can't be converted to a draft until "
+				+ "it ends. Only the person who started the build can stop it, in Build; otherwise wait "
+				+ "for it to finish.",
+		});
+	expect(plan.planState).toBeUndefined();
+	expect(
+		await call({
+			state: "ready",
+			revision: 0,
+			basedOn: 0,
+			reason: "Spec and tests are in",
+			idempotencyKey: "r",
+		}),
+	).toMatchObject({ ok: true, plan_state: { state: "ready", seq: 1 } });
+});
+
 test("chat-started tools retain only the current member request provenance", async () => {
 	let { plan, server, storage, channel } = await opened("Prepare the implementation.\n");
 	let now = new Date();
@@ -1020,11 +1202,7 @@ test("chat-started tools retain only the current member request provenance", asy
 		admission: new Admission(config, github, () => now.getTime()),
 		sessions,
 		clock: () => now,
-		machines: new Machines(storage, () => new Date(), {
-			origin: "https://chopin.test",
-			clientId: "test",
-		}),
-		pairings: {},
+		machines: new Machines(storage, () => new Date(), {}),
 	};
 	let ownership = await Chat.resolveOwner(auth, repository, channel.id, claimant.id);
 	let activeOwner = () =>
@@ -1392,4 +1570,50 @@ test("graph refusals explain how to correct the batch", async () => {
 		message: "An operation or dependsOn names a task id that is not in the graph.",
 	});
 	expect(plan.graph).toBeUndefined();
+});
+
+test("the Planner says what a machine must have to run its document's work for someone else", async () => {
+	let saved: string[][] = [];
+	let room = {
+		id: "doc",
+		plan: {},
+		setNeeds: async (needs: string[]) => {
+			if (needs.includes("os:linux")) {
+				return {
+					refused: "os-fixed" as const,
+					message: "This Planner runs on Windows. To use Linux, start a new Planner.",
+				};
+			}
+			saved.push(needs);
+			return { needs };
+		},
+	};
+	let call = async (needs: unknown) =>
+		JSON.parse(
+			await documentTools.set_document_needs.execute!(
+				{ needs } as never,
+				{ context: { room }, toolCallId: "needs", messages: [] } as never,
+			) as string,
+		);
+	expect(await call(["os:windows", "tool:cuda"])).toEqual({
+		ok: true,
+		needs: ["os:windows", "tool:cuda"],
+	});
+	expect(saved).toEqual([["os:windows", "tool:cuda"]]);
+	// Its OS is fixed once its Planner has started: another is refused, saying where to go instead.
+	expect(await call(["os:linux"])).toEqual({
+		ok: false,
+		reason: "os-fixed",
+		message: "This Planner runs on Windows. To use Linux, start a new Planner.",
+	});
+	expect(await call([1])).toEqual({ ok: false, reason: "invalid-needs" });
+	// Where nothing can save it, such as outside a turn of the document's own.
+	expect(
+		JSON.parse(
+			await documentTools.set_document_needs.execute!(
+				{ needs: [] } as never,
+				{ context: { room: { id: "doc", plan: {} } }, toolCallId: "needs", messages: [] } as never,
+			) as string,
+		),
+	).toEqual({ ok: false, reason: "unavailable" });
 });

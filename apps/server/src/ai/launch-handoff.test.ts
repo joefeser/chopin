@@ -2,9 +2,9 @@ import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
 	chmodSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
-	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
@@ -14,11 +14,12 @@ import { join } from "node:path";
 
 import { AI_PROXY_PATH } from "@chopin/protocol/ai-credentials";
 
-import { checkouts } from "../../../connector/src/checkouts";
 import { endMachineAiLaunch, machineAiLaunch } from "../../../connector/src/machine";
+import { shellWord } from "../../../connector/src/images";
 import { createOutput } from "../../../connector/src/output";
 import { runWork } from "../../../connector/src/run";
 import { hostSandbox } from "../../../connector/src/testing/host-sandbox";
+import { localCheckouts } from "../../../connector/src/testing/local-checkouts";
 import { testGitHubToken } from "../../../connector/src/testing/github-grant";
 import { Router } from "../http/router";
 import { testLease } from "../storage/contract-support";
@@ -26,12 +27,13 @@ import { MemoryStorage } from "../storage/memory/adapter";
 import { AiCredentials } from "./credentials";
 import { handOut, RUN_AI_LAUNCH_MS } from "./launches";
 import { aiProxy } from "./proxy";
+import { storedMachineMay } from "../testing/machine-may";
 
 /**
  * A run on a paired machine handed its AI launch, end to end: Chopin's own credential store and
  * proxy, the connector's request for the launch and its relay, and an agent that calls its model
- * as a coding agent does. The agent starts on the host (see `hostSandbox`): what its microVM keeps
- * from its sight is the connector's microVM tests' to show.
+ * as a coding agent does. The agent starts on the host (see `hostSandbox`): what its sandbox keeps
+ * from its sight is the connector's MXC tests' to show.
  */
 let usable = process.platform !== "win32";
 let scratch = usable ? realpathSync(mkdtempSync("/var/tmp/chopin-ai-handoff-")) : "";
@@ -100,7 +102,18 @@ test.skipIf(!usable)(
 		git(checkout, "init", "-b", "main");
 		writeFileSync(join(checkout, "README.md"), "the repository\n");
 		git(checkout, "add", ".");
-		git(checkout, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "initial");
+		git(
+			checkout,
+			"-c",
+			"user.name=t",
+			"-c",
+			"user.email=t@t",
+			"-c",
+			"commit.gpgsign=false",
+			"commit",
+			"-m",
+			"initial",
+		);
 		// Named as GitHub's are, so the connector takes it for a checkout of octo-org/score.
 		let remote = join(scratch, "github.com", "octo-org", "score.git");
 		mkdirSync(join(scratch, "github.com", "octo-org"), { recursive: true });
@@ -110,8 +123,8 @@ test.skipIf(!usable)(
 		let agent = join(bin, "atomic-acp");
 		writeFileSync(
 			agent,
-			`#!/bin/sh\nexec ${process.execPath} ${
-				join(import.meta.dir, "../../../connector/src/testing/ai-agent.ts")
+			`#!/bin/sh\nexec ${shellWord(process.execPath)} ${
+				shellWord(join(import.meta.dir, "../../../connector/src/testing/ai-agent.ts"))
 			}\n`,
 		);
 		chmodSync(agent, 0o755);
@@ -167,6 +180,7 @@ test.skipIf(!usable)(
 		let lease = await testLease(storage);
 		let credentials = new AiCredentials({
 			storage,
+			machineMay: storedMachineMay(storage.machines),
 			lease: () => lease,
 			key: new Uint8Array(32).fill(5),
 			origin,
@@ -232,7 +246,7 @@ test.skipIf(!usable)(
 					},
 				},
 				{
-					checkouts: checkouts({ directory: state, registered: { "octo-org/score": checkout } }),
+					checkouts: localCheckouts({ "octo-org/score": checkout }),
 					directory: state,
 					command: [agent],
 					url: origin,
@@ -253,10 +267,6 @@ test.skipIf(!usable)(
 				},
 			);
 			expect(calls, said).toContain("complete_experiment");
-			let runs = join(state, "runs");
-			// The run's own folder, which its agent's state is named from.
-			let worktree = readdirSync(runs).filter(name => name.endsWith(".agent"))
-				.map(name => join(runs, name.slice(0, -".agent".length)))[0];
 			let report = JSON.parse(
 				readFileSync(join(sandbox.work, "score", "ai-report.json"), "utf8"),
 			);
@@ -274,7 +284,11 @@ test.skipIf(!usable)(
 			// It was handed a stand-in, its own state directory, and nothing of anyone's credentials.
 			let [launch] = handed;
 			expect(report.env.OPENAI_API_KEY).toStartWith("chopin_ai_");
-			expect(report.env.ATOMIC_CODING_AGENT_DIR).toBe(join(`${worktree}.agent`, "atomic"));
+			// The run's own agent state, in its launch's folder, removed with it.
+			let atomic = report.env.ATOMIC_CODING_AGENT_DIR as string;
+			expect(atomic).toStartWith(join(state, "guests") + "/");
+			expect(atomic).toEndWith(".agent/atomic");
+			expect(existsSync(atomic)).toBe(false);
 			let held = JSON.stringify({ env: report.env, state: report.state });
 			for (
 				let secret of [
@@ -289,7 +303,7 @@ test.skipIf(!usable)(
 			) {
 				expect(held).not.toContain(secret);
 			}
-			let models = JSON.parse(report.state[join(`${worktree}.agent`, "atomic", "models.json")]);
+			let models = JSON.parse(report.state[join(atomic, "models.json")]);
 			expect(models.providers.openai).toEqual({
 				baseUrl: report.env.OPENAI_BASE_URL,
 				apiKey: "$OPENAI_API_KEY",

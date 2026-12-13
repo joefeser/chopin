@@ -2,7 +2,7 @@
 
 import { openDecisionDocument } from "./decision-deck-fixtures";
 
-import { content, expect, test, written } from "./room";
+import { content, expect, rangeRead, selectionRead, test, wholeDocument, written } from "./room";
 import { keepCompany, openJevWire, sendChat, wireFrames } from "./jev-wire";
 import { resetPlannerJobs, scriptJob } from "./planner-jobs";
 import * as Y from "../apps/server/node_modules/yjs";
@@ -157,7 +157,8 @@ test("a custom browser update cannot remove an accepted Decision projection", as
 	await page.routeWebSocket("**/ws?**", route => {
 		let server = route.connectToServer();
 		browserSocket = server;
-		route.onMessage(message => server.send(message));
+		// The reload's open answers with the whole document, which the test rebuilds below.
+		route.onMessage(message => server.send(wholeDocument(message)));
 		server.onMessage(message => {
 			if (typeof message === "string") {
 				let frame = JSON.parse(message) as Record<string, unknown>;
@@ -353,6 +354,7 @@ test(
 		);
 
 		await prose(page).selectText();
+		await rangeRead(page);
 		await page.keyboard.press("ControlOrMeta+X");
 		await expect(content(page)).not.toContainText(`We decided: ${OPTION}`);
 		let destination = content(page).locator(":scope > p").filter({
@@ -368,6 +370,7 @@ test(
 			paragraph: "Move destination.",
 			contentEditable: "true",
 		});
+		await selectionRead(page);
 		await page.keyboard.press("Enter");
 		let pasteTarget = destination.locator("xpath=following-sibling::p[1]");
 		await expect(pasteTarget).toBeEmpty();

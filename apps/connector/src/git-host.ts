@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { stateDirectory } from "./workspace";
+import { nullFile } from "./null-file";
 
 /**
  * Every git command the connector runs itself, on the host and outside any sandbox, against a
@@ -38,16 +39,20 @@ import { stateDirectory } from "./workspace";
  * - **No SSH.** `GIT_SSH_COMMAND` is `false`, which wins over any configuration: the connector
  *   reaches GitHub only over https with Chopin's token, never with the person's SSH keys or agent.
  *
+ * A guest launch's own clone (see `guests.ts`) gets none of the person's configuration, nor the
+ * system's (`alone`): theirs could name their credentials (`http.*.extraHeader`, a token in a
+ * `url.*.insteadOf`) or a filter of theirs to run, for a repository fetched for someone else.
+ *
  * What this does not do: a repository's configuration is still read, so a filter, a proxy or
  * another setting a repository carries applies to the connector's commands as it would to anyone's.
  * It is the sandbox's policy that keeps an agent from writing that configuration, and this keeps
  * what an agent might have written elsewhere from being found.
  */
 export const HOST_GIT_CONFIG: Array<[string, string]> = [
-	["core.hooksPath", "/dev/null"],
+	["core.hooksPath", nullFile()],
 	["core.fsmonitor", "false"],
 	["core.sshCommand", ""],
-	["core.attributesFile", "/dev/null"],
+	["core.attributesFile", nullFile()],
 	["protocol.ext.allow", "never"],
 	["protocol.file.allow", "never"],
 ];
@@ -182,6 +187,30 @@ function privateDirectory() {
 	return made;
 }
 
+/**
+ * What a guest launch's git (`alone`) takes nothing of from the connector's environment: settings
+ * a `git -c` above it passed down, and where a repository, its objects or its index are, which only
+ * the caller's own record of the repository says.
+ */
+const ALONE_UNSET = [
+	"GIT_CONFIG_PARAMETERS",
+	"GIT_CONFIG_SYSTEM",
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_COMMON_DIR",
+	"GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_NAMESPACE",
+];
+
+/** An empty configuration file of this process's own, which a guest launch's git reads as its global. */
+function emptyConfig() {
+	let file = join(privateDirectory(), "gitconfig-empty");
+	if (!existsSync(file)) writeFileSync(file, "", { mode: 0o600 });
+	return file;
+}
+
 /** Removes the folders of `chopin` processes that ended without removing their own. */
 export function sweepGitFolders(base: string) {
 	let names: string[];
@@ -265,18 +294,29 @@ function personConfig(env: NodeJS.ProcessEnv, repository?: Repository): Person {
 
 /**
  * The environment for a host git command: `env`, with the settings above after its own
- * `GIT_CONFIG_*` entries, the person's configuration as the connector copied it, and, for a
- * working tree the connector has recorded, where its git directories are.
+ * `GIT_CONFIG_*` entries, the person's configuration as the connector copied it, or, `alone`, none
+ * of it (a guest launch's), and, for a working tree the connector has recorded, where its git
+ * directories are.
  */
 export function hostGitEnvironment(
 	env: NodeJS.ProcessEnv = process.env,
 	repository?: Repository,
 	after: Array<[string, string]> = [],
+	alone = false,
 ): NodeJS.ProcessEnv {
-	let person = personConfig(env, repository);
+	let global = alone ? emptyConfig() : personConfig(env, repository).file;
 	let count = Number(env.GIT_CONFIG_COUNT ?? 0);
 	if (!Number.isInteger(count) || count < 0) count = 0;
 	let hardened: NodeJS.ProcessEnv = { ...env };
+	// Alone, nothing of the environment the connector runs in says where git's configuration,
+	// repository or objects are: `git -c` settings its parent passed down among them.
+	if (alone) { for (let name of ALONE_UNSET) delete hardened[name]; }
+	// Nor does it trace: a trace of its HTTP prints a relay key's header into what the connector keeps of its output.
+	if (alone) {
+		for (let name of Object.keys(hardened)) {
+			if (/^GIT_(TRACE|CURL_VERBOSE)/i.test(name)) delete hardened[name];
+		}
+	}
 	// Credential helpers any configuration named are reset first, and none is named again.
 	let entries: Array<[string, string]> = [["credential.helper", ""]];
 	for (let index = 0; index < count; index++) {
@@ -292,7 +332,7 @@ export function hostGitEnvironment(
 		hardened[`GIT_CONFIG_VALUE_${index}`] = value;
 	});
 	hardened.GIT_CONFIG_NOSYSTEM = "1";
-	hardened.GIT_CONFIG_GLOBAL = person.file;
+	hardened.GIT_CONFIG_GLOBAL = global;
 	hardened.GIT_ATTR_NOSYSTEM = "1";
 	// Never the person's SSH keys or agent: GitHub is reached over https with Chopin's token.
 	hardened.GIT_SSH_COMMAND = "false";
@@ -313,11 +353,15 @@ export function hostGitEnvironment(
  * and a process that are empty run nothing, and none is required. A `.gitattributes` that selects
  * one then has git copy the file as it is stored.
  */
-function withoutFilters(env: NodeJS.ProcessEnv, repository?: Repository): Array<[string, string]> {
+function withoutFilters(
+	env: NodeJS.ProcessEnv,
+	repository?: Repository,
+	alone = false,
+): Array<[string, string]> {
 	let listed = spawnSync("git", ["config", "--name-only", "--get-regexp", "^filter\\."], {
 		cwd: repository?.workTree ?? tmpdir(),
 		encoding: "utf8",
-		env: hostGitEnvironment(env, repository),
+		env: hostGitEnvironment(env, repository, [], alone),
 		timeout: 10_000,
 	});
 	let drivers = new Set(
@@ -337,11 +381,14 @@ type Options = {
 	/** Where the command runs; for a working tree the connector has recorded, that is the repository. */
 	cwd?: string;
 	timeout?: number;
+	signal?: AbortSignal;
 	env?: NodeJS.ProcessEnv;
 	maxBuffer?: number;
 	repository?: Repository;
 	/** Run no filter, as a checkout of files the person has not asked to see converted needs. */
 	noFilters?: boolean;
+	/** Read none of the person's or the system's configuration: a guest launch's git. */
+	alone?: boolean;
 };
 
 function prepared(options: Options) {
@@ -350,13 +397,14 @@ function prepared(options: Options) {
 	return hostGitEnvironment(
 		env,
 		repository,
-		options.noFilters ? withoutFilters(env, repository) : [],
+		options.noFilters ? withoutFilters(env, repository, options.alone) : [],
+		options.alone,
 	);
 }
 
 /** Run git to its end, as `spawnSync` does. */
 export function gitSync(args: string[], options: Omit<Options, "maxBuffer"> = {}) {
-	let { repository: _repository, noFilters: _noFilters, ...rest } = options;
+	let { repository: _repository, noFilters: _noFilters, alone: _alone, ...rest } = options;
 	return spawnSync("git", args, { encoding: "utf8", ...rest, env: prepared(options) });
 }
 
@@ -364,6 +412,6 @@ const execFileAsync = promisify(execFile);
 
 /** Run git to its end, as `execFile` does, resolving with its output and rejecting as it fails. */
 export function gitAsync(args: string[], options: Options = {}) {
-	let { repository: _repository, noFilters: _noFilters, ...rest } = options;
+	let { repository: _repository, noFilters: _noFilters, alone: _alone, ...rest } = options;
 	return execFileAsync("git", args, { ...rest, env: prepared(options) });
 }

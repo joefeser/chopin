@@ -4,6 +4,7 @@ import {
 	REACTION_TOOL_NAMES,
 	THREAD_NOTE_TOOL_NAME,
 } from "./tool-names";
+import { OwnerRecheckFailed } from "./turn-errors";
 import { createJustBashNetworkSandboxSession } from "@ai-sdk/sandbox-just-bash";
 import {
 	decisionFollowupPlannerAgent,
@@ -30,6 +31,8 @@ import type { ActiveOwnerBinding } from "../agent/active-owner";
 import type { HostedRepository } from "../agent/repository";
 import type { DocumentRoom } from "../agent/tools";
 import type { RemoteWorkspace } from "../agent/planner";
+import type { JsonValue, PlannerHeldTurn } from "../storage/model";
+import type { Payer } from "../ai/payer";
 
 export type OpenError =
 	| GitHubToolsError
@@ -84,6 +87,28 @@ export type PlannerChannel = {
 	tellChat?: TellChat;
 	/** An answer to a reader's reaction: no tools, isolated on every harness. */
 	reader?: true;
+	/** Set only on a thread's Chat: what its session is, in the log. */
+	thread?: true;
+	/**
+	 * Who caused the turn starting now, read as the session opens and as each turn starts: under
+	 * `HARNESS=remote` a session's AI launch is that person's (see `RemotePlanner.payer`).
+	 */
+	payer?: () => Payer | undefined;
+	/**
+	 * Hears that the machine that runs a turn's model has its prompt, under `HARNESS=remote`: as its
+	 * client sends the turn's first frame (`RemotePlanner.sent`), not as the socket takes the `turn`.
+	 */
+	sent?: () => void;
+	/**
+	 * Under `HARNESS=copilot-sdk`, the GitHub token of whoever caused the turn starting now, read as
+	 * each turn starts: its Copilot calls run on it, in place of the Planner owner's.
+	 */
+	payerToken?: () => string | undefined;
+	/**
+	 * A remote session the process before handed over a running turn of (`turn-handover`), whose
+	 * client resumed it: the session is taken as it is, under its own id, never started again.
+	 */
+	adopt?: { sessionId: string };
 };
 
 export type PlannerChoice = { model?: string; thinkingLevel?: string };
@@ -141,6 +166,12 @@ export type PlannerSession = {
 	 * does or something explicit ends it.
 	 */
 	suspended?: () => boolean;
+	/**
+	 * A remote Planner's: a turn's prompt reaches its machine only once its client has the turn,
+	 * which `PlannerChannel.sent` hears, not as `stream` is called, when a harness of this process
+	 * has it.
+	 */
+	sendsLater?: true;
 	/** Whether the server is going down, so what its links close says nothing about the client. */
 	shuttingDown?: () => boolean;
 	/** Takes the binding of the owner's renewed credential in place of one that ended. */
@@ -149,6 +180,23 @@ export type PlannerSession = {
 	rebinding?: (wait: Promise<void>) => void;
 	/** Explicitly withdraws open questions held by this session (as when a person clicks Stop). */
 	withdrawInputs?: () => void;
+	/**
+	 * Hands the running turn to the next process instead of ending it, for a remote client that
+	 * offered `turn-handover`; `before` runs just before the turn ends here. Undefined when it could
+	 * not, and the turn is then cut as before.
+	 */
+	handOver?: (withinMs: number, before: () => void) => Promise<PlannerHeldTurn | undefined>;
+	/** Records what Chat needs to go on with the turn handed over, for the next process. */
+	handedChat?: (chat: JsonValue) => void;
+	/**
+	 * Gives a remote client's link what Chat needs to take the turn it runs now back from its first
+	 * frame after this process is killed (`RemotePlanner.armedChat`); undefined stops giving it.
+	 */
+	arming?: (chat: ((turn: string) => JsonValue | undefined) | undefined) => void;
+	/** The turn handed over cannot be kept for the next process: its client is told to abort it. */
+	abandonHandOver?: () => void;
+	/** Chat saved the end of the turn: one armed as it ran is no longer kept for the next process. */
+	endSaved?: () => void;
 };
 
 export type PlannerSessionDependencies = {
@@ -165,6 +213,14 @@ export type PlannerSessionDependencies = {
 	registerCredential?: typeof registerCredential;
 	timeoutMs?: number;
 };
+
+/**
+ * The longest a remote Planner session takes to open, past which Chopin gives up on it. Its link
+ * bounds each answer of its own: a start the client restores files for (`RESTORE_TIMEOUT_MS`),
+ * then each start again of a session held elsewhere (three, `SESSION_HELD_RETRY_MS` apart), and a
+ * fork that falls back to a start, with room for the checks between.
+ */
+const REMOTE_OPEN_TIMEOUT_MS = 4 * 60_000;
 
 export async function openPlannerSession(
 	owner: ActiveOwnerBinding,
@@ -184,11 +240,14 @@ export async function openPlannerSession(
 		};
 	}
 	try {
-		if (owner.signal.aborted || !await owner.revalidate()) {
+		if (owner.signal.aborted) {
 			return {
 				ok: false,
 				error: { kind: "Unavailable", cause: new Error("Planner owner unavailable") },
 			};
+		}
+		if (!await owner.revalidate()) {
+			return { ok: false, error: { kind: "Unavailable", cause: new OwnerRecheckFailed() } };
 		}
 	} catch (cause) {
 		return { ok: false, error: { kind: "Unavailable", cause } };
@@ -310,11 +369,11 @@ export async function openPlannerSession(
 	let timeout: ReturnType<typeof setTimeout> | undefined;
 	try {
 		if (owner.signal.aborted) throw new Error("Planner owner unavailable");
-		let sessionId = crypto.randomUUID();
-		unregister = (deps.registerCredential ?? registerCredential)(
-			sessionId,
-			() => current.currentToken(),
-		);
+		let sessionId = channel.adopt?.sessionId ?? crypto.randomUUID();
+		// The model's credential: each turn's payer's where the harness runs on a GitHub token, never
+		// the Planner owner's for another person's turn.
+		let modelToken = channel.payerToken ?? (() => current.currentToken());
+		unregister = (deps.registerCredential ?? registerCredential)(sessionId, modelToken);
 		// Background jobs keep the isolated boundary; only a Planner turn may run as a full session.
 		let workspace = channel.harness === "atomic" && !isolated
 			? await plannerWorkspace(channel.room.id, channel.repository)
@@ -351,6 +410,15 @@ export async function openPlannerSession(
 			let held: RemotePlanner = {
 				channelId: channel.room.id,
 				isolated,
+				kind: job
+					? `job:${job.kind}`
+					: channel.reader
+					? "reaction"
+					: channel.thread
+					? "thread"
+					: "chat",
+				...(channel.payer ? { payer: channel.payer } : {}),
+				...(channel.sent ? { sent: channel.sent } : {}),
 				...(opensOn.model || opensOn.thinkingLevel ? { choice: opensOn } : {}),
 				...(channel.fork?.remoteFrom ? { forkFrom: { ...channel.fork.remoteFrom } } : {}),
 				...(channel.fork?.onRemoteTurn ? { onRemoteTurn: channel.fork.onRemoteTurn } : {}),
@@ -389,7 +457,7 @@ export async function openPlannerSession(
 		let deadline = new Promise<never>((_, reject) => {
 			timeout = setTimeout(
 				() => reject(new Error("Planner session timed out")),
-				deps.timeoutMs ?? 30_000,
+				deps.timeoutMs ?? (channel.harness === "remote" ? REMOTE_OPEN_TIMEOUT_MS : 30_000),
 			);
 		});
 		try {
@@ -398,7 +466,13 @@ export async function openPlannerSession(
 			void opening.then(late => late.destroy()).catch(() => {});
 			throw cause;
 		}
-		let { choice: _opened, ...callOptions } = channel;
+		let {
+			choice: _opened,
+			adopt: _adopt,
+			payer: _payer,
+			payerToken: _payerToken,
+			...callOptions
+		} = channel;
 		let instructions = typeof channel.instructions === "function"
 			? channel.instructions(
 				workspace
@@ -426,6 +500,7 @@ export async function openPlannerSession(
 					return planner?.activeTools ?? remote?.activeTools ?? fixedTools;
 				},
 				...(planner || remote && !isolated ? { inputs } : {}),
+				...(remote ? { sendsLater: true as const } : {}),
 				...(remote && !isolated
 					? {
 						rebind: (renewed: ActiveOwnerBinding) => {
@@ -433,10 +508,7 @@ export async function openPlannerSession(
 							current = renewed;
 							if (ownerEnded?.signal.aborted) ownerEnded = new AbortController();
 							watchOwner(renewed);
-							unregister = (deps.registerCredential ?? registerCredential)(
-								sessionId,
-								() => current.currentToken(),
-							);
+							unregister = (deps.registerCredential ?? registerCredential)(sessionId, modelToken);
 						},
 						rebinding: (wait: Promise<void>) => {
 							if (ownerEnded?.signal.aborted && isCredentialRenewal(current.signal)) {
@@ -450,6 +522,21 @@ export async function openPlannerSession(
 						suspended: () => remote.suspended === true,
 						shuttingDown: () => remote.stopping === true,
 						withdrawInputs: () => remote.withdrawInputs?.(),
+						handOver: async (withinMs: number, before: () => void) => {
+							let held = await remote.handOver?.(withinMs, before);
+							// The session goes on in the next process, which takes it under the same id.
+							if (held) {
+								unregisterRemote?.();
+								unregisterRemote = undefined;
+							}
+							return held;
+						},
+						handedChat: (chat: JsonValue) => remote.handedChat?.(chat),
+						arming: (chat: ((turn: string) => JsonValue | undefined) | undefined) => {
+							remote.armedChat = chat;
+						},
+						abandonHandOver: () => remote.abandonHandOver?.(),
+						endSaved: () => remote.endSaved?.(),
 					}
 					: {}),
 				stream: (prompt, abortSignal, choice, files, message, context) => {

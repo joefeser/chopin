@@ -76,7 +76,7 @@ function restartable(): {
 	deny: () => void;
 	drop: () => void;
 	restart: () => void;
-	announce: (reconnectWithinMs: number) => void;
+	announce: (reconnectWithinMs: number, reconnectSpreadMs?: number) => void;
 	probes: () => number;
 	urls: () => string[];
 } {
@@ -115,8 +115,13 @@ function restartable(): {
 		restart: () => {
 			for (let socket of sockets) socket.close(1012, "server restarting");
 		},
-		announce: reconnectWithinMs => {
-			let frame = JSON.stringify({ kind: "session:restarting", ts: 1, reconnectWithinMs });
+		announce: (reconnectWithinMs, reconnectSpreadMs) => {
+			let frame = JSON.stringify({
+				kind: "session:restarting",
+				ts: 1,
+				reconnectWithinMs,
+				...(reconnectSpreadMs === undefined ? {} : { reconnectSpreadMs }),
+			});
 			for (let socket of sockets) socket.send(frame);
 		},
 		probes: () => probes,
@@ -313,6 +318,33 @@ describe("status", () => {
 				let lost = Date.now();
 				service.restart();
 				await until(() => seen.filter(status => status === "connected").length === 2, "back");
+				expect(Date.now() - lost).toBeGreaterThanOrEqual(950);
+			} finally {
+				Math.random = random;
+			}
+		});
+
+		it("comes back at once when the restart's notice says not to spread it, and only for that restart", async () => {
+			let service = restartable();
+			let seen: Status[] = [];
+			let wire = connect(service.port, seen);
+			await until(() => wire.status === "connected", "connected");
+
+			let random = Math.random;
+			Math.random = () => 0.999;
+			try {
+				// A server behind a proxy that holds the attempt until the next process is ready says 0.
+				service.announce(10_000, 0);
+				let lost = Date.now();
+				service.restart();
+				await until(() => seen.filter(status => status === "connected").length === 2, "back");
+				expect(Date.now() - lost).toBeLessThan(500);
+
+				// The notice belongs to the socket that heard it: a restart the next one was not told of
+				// is spread as ever.
+				lost = Date.now();
+				service.restart();
+				await until(() => seen.filter(status => status === "connected").length === 3, "back again");
 				expect(Date.now() - lost).toBeGreaterThanOrEqual(950);
 			} finally {
 				Math.random = random;
@@ -961,6 +993,40 @@ describe("the build a socket names", () => {
 			globalThis.document = page;
 		}
 	});
+
+	it("loads in a page served without HTTPS, which has no randomUUID", async () => {
+		let randomUUID = crypto.randomUUID;
+		Object.defineProperty(crypto, "randomUUID", {
+			value: undefined,
+			configurable: true,
+			writable: true,
+		});
+		try {
+			// A specifier of its own, so the module is evaluated again rather than taken from the cache.
+			let loaded = (await import(`./wire?${"without-random-uuid"}`)) as typeof import("./wire");
+			expect(typeof loaded.Wire).toBe("function");
+		} finally {
+			Object.defineProperty(crypto, "randomUUID", {
+				value: randomUUID,
+				configurable: true,
+				writable: true,
+			});
+		}
+	});
+
+	it("names the page load the same on every connection the page makes", async () => {
+		let service = restartable();
+		let wire = connect(service.port, []);
+		await until(() => wire.status === "connected", "connected");
+		let again = connect(service.port, []);
+		await until(() => service.urls().length === 2, "second connection");
+
+		let pages = service.urls().map(url => new URL(url).searchParams.get("page"));
+		expect(pages[0]).toMatch(/^[0-9a-f]{16}$/);
+		expect(pages[1]).toBe(pages[0]!);
+		wire.dispose();
+		again.dispose();
+	});
 });
 
 describe("fanning a frame out", () => {
@@ -994,7 +1060,10 @@ describe("fanning a frame out", () => {
 		wire.on("session:ping", () => reached.push("second"));
 
 		let complain = console.error;
-		console.error = () => {};
+		let logged: unknown[][] = [];
+		console.error = (...args: unknown[]) => {
+			logged.push(args);
+		};
 		try {
 			wire.send("session:ping");
 			await until(() => reached.length > 0, "the listener behind the broken one");
@@ -1003,6 +1072,10 @@ describe("fanning a frame out", () => {
 		}
 
 		expect(reached).toEqual(["second"]);
+		expect(logged).toHaveLength(1);
+		expect(logged[0]![0]).toBe("[wire] %s listener failed:");
+		expect(logged[0]![1]).toBe("session:ping");
+		expect(logged[0]![2]).toBeInstanceOf(Error);
 	});
 });
 

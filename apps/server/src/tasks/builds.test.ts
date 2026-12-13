@@ -1,14 +1,16 @@
 import { expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { openPlan } from "../testing/plan";
 import * as Plan from "../plan/service";
-import { implementationGraphs } from "./plan-graphs";
+import { applyPlanState, implementationGraphs } from "./plan-graphs";
 import { pickBuild, queueBuild, reportBuild, restoreBuilds } from "./builds";
+import { signedOutSince } from "../auth/session";
 
 let task = {
 	id: "first",
 	title: "First task",
 	context: "Launcher tracer",
-	goal: "Prove the handoff",
+	goal: "Check the handoff",
 	acceptance: ["Starts locally", "Reports to Chopin"],
 	dependsOn: [],
 };
@@ -23,6 +25,44 @@ async function prepared() {
 	});
 	return context;
 }
+
+test("a build's start is kept no later than the database's clock says, which sign out everywhere is stamped on", async () => {
+	let { plan, backend } = await prepared();
+	// This server's clock runs two hours ahead of the database's.
+	let database = new Date(Date.now() - 2 * 60 * 60_000);
+	backend.storage.now = async () => database;
+	await backend.storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now: database });
+	let build = await queueBuild(plan, {
+		planRevision: 0,
+		graphVersion: 1,
+		graphRevision: 1,
+		user: "U_test",
+		connectionId: "laptop",
+		machineId: "M_laptop",
+		repositoryId: "R_test",
+		checkout,
+	});
+	expect(build.createdAt).toBe(database.toISOString());
+	// Signed out everywhere a minute later by the database's clock: the build began before that.
+	await backend.storage.sessions.deleteForUser("U_test", new Date(database.getTime() + 60_000));
+	expect(await signedOutSince(backend.storage, "U_test", Date.parse(build.createdAt))).toBe(true);
+});
+
+test("a build counts from when it was asked for, on the database's clock, before its person's standing was read", async () => {
+	let { plan } = await prepared();
+	let asked = new Date(Date.now() - 60 * 60_000);
+	let build = await queueBuild(plan, {
+		planRevision: 0,
+		graphVersion: 1,
+		graphRevision: 1,
+		user: "U_test",
+		connectionId: "laptop",
+		machineId: "M_laptop",
+		repositoryId: "R_test",
+		checkout,
+	}, asked);
+	expect(build.createdAt).toBe(asked.toISOString());
+});
 
 test("approval queues the reviewed graph once and pickup survives reopening", async () => {
 	let { plan, backend, server } = await prepared();
@@ -104,6 +144,207 @@ test("a stale graph approval or an accepted comment cannot queue a build", async
 	await Plan.close(plan);
 });
 
+test("a draft plan can't queue a build in the step that commits it, and its mark survives a reopen", async () => {
+	let { plan, backend, server } = await prepared();
+	let input = {
+		planRevision: 0,
+		graphVersion: 1,
+		graphRevision: 1,
+		user: "U_test",
+		connectionId: "laptop",
+		machineId: "M_laptop",
+		repositoryId: "R_test",
+		checkout,
+	};
+	let member = { kind: "member" as const, id: "U_ana", login: "ana" };
+	// Ready when Build was pressed; a member converts it to a draft before the build commits.
+	await Plan.exclusive(
+		plan,
+		() =>
+			applyPlanState(plan, {
+				state: "ready",
+				revision: 0,
+				reason: "Spec is in",
+				by: member,
+				key: "a",
+			}),
+	);
+	await Plan.exclusive(
+		plan,
+		() =>
+			applyPlanState(plan, {
+				state: "draft",
+				reason: "Needs the refund rule",
+				by: member,
+				key: "b",
+			}),
+	);
+	await expect(queueBuild(plan, input)).rejects.toThrow(
+		"The plan is a draft: Needs the refund rule",
+	);
+	expect(plan.builds).toEqual([]);
+	let id = plan.id;
+	await Plan.close(plan);
+	let reopened = await Plan.open(id, backend, server);
+	expect(reopened.planState).toMatchObject({
+		state: "draft",
+		revision: 0,
+		seq: 2,
+		keys: ["a", "b"],
+	});
+	await Plan.exclusive(
+		reopened,
+		() =>
+			applyPlanState(reopened, {
+				state: "ready",
+				revision: 0,
+				reason: "Settled",
+				by: member,
+				key: "c",
+			}),
+	);
+	expect((await queueBuild(reopened, input)).state).toBe("queued");
+	await Plan.close(reopened);
+});
+
+test("a draft waits for a running build to end, whoever asks, while Mark ready and a replayed key go through", async () => {
+	let { plan } = await prepared();
+	let input = {
+		planRevision: 0,
+		graphVersion: 1,
+		graphRevision: 1,
+		user: "U_test",
+		connectionId: "laptop",
+		machineId: "M_laptop",
+		repositoryId: "R_test",
+		checkout,
+	};
+	let member = { kind: "member" as const, id: "U_ana", login: "ana" };
+	let mark = (value: Parameters<typeof applyPlanState>[1]) =>
+		Plan.exclusive(plan, () => applyPlanState(plan, value));
+	let ready = {
+		state: "ready" as const,
+		revision: 0,
+		reason: "Spec is in",
+		by: { kind: "planner" as const },
+		key: "ready",
+	};
+	let draft = {
+		state: "draft" as const,
+		reason: "Needs the refund rule",
+		by: member,
+		key: "draft",
+	};
+	try {
+		expect(await mark(ready)).toMatchObject({ kind: "recorded", changed: true });
+		let build = await queueBuild(plan, input);
+		// Queued, starting and running alike: neither a member's draft nor the Planner's lands.
+		expect(await mark(draft)).toEqual({ kind: "building" });
+		await pickBuild(plan, input.user, input.connectionId);
+		expect(await mark({ ...draft, by: { kind: "planner" }, key: "planner-draft" }))
+			.toEqual({ kind: "building" });
+		await reportBuild(plan, input.user, input.connectionId, build.id, { state: "running" });
+		expect(await mark({ ...draft, revision: 0 })).toEqual({ kind: "building" });
+		expect(plan.planState).toMatchObject({ state: "ready", seq: 1, keys: ["ready"] });
+		// A key already applied answers as it did, and Mark ready is never held.
+		expect(await mark(ready)).toMatchObject({ kind: "recorded", changed: false });
+		expect(await mark({ ...ready, reason: "Checked again", by: member, key: "again" }))
+			.toMatchObject({ kind: "recorded", changed: true, state: { state: "ready", seq: 2 } });
+		// Once the build ends the same draft lands: a refused key was never applied.
+		await reportBuild(plan, input.user, input.connectionId, build.id, { state: "stopped" });
+		expect(await mark(draft)).toMatchObject({
+			kind: "recorded",
+			changed: true,
+			state: { state: "draft", seq: 3, heldBy: { login: "ana" } },
+		});
+	} finally {
+		await Plan.close(plan);
+	}
+});
+
+/** Holds the commit `holds` picks until released, as a slow store does, while its step locks. */
+function slowed(context: Awaited<ReturnType<typeof prepared>>, holds: () => boolean) {
+	let { storage } = context;
+	let commit = storage.collaboration.commit;
+	let reached = Promise.withResolvers<void>();
+	let release = Promise.withResolvers<void>();
+	storage.collaboration.commit = async (...args: Parameters<typeof commit>) => {
+		if (holds()) {
+			reached.resolve();
+			await release.promise;
+		}
+		return commit.apply(storage.collaboration, args);
+	};
+	return {
+		reached: reached.promise,
+		release() {
+			storage.collaboration.commit = commit;
+			release.resolve();
+		},
+	};
+}
+
+/** Whether a promise has settled yet, read later. */
+function settled(promise: Promise<unknown>): () => boolean {
+	let done = false;
+	void promise.then(() => (done = true), () => (done = true));
+	return () => done;
+}
+
+test("a draft and a build take the plan's lock in turn, so whichever comes second sees the first", async () => {
+	let input = {
+		planRevision: 0,
+		graphVersion: 1,
+		graphRevision: 1,
+		user: "U_test",
+		connectionId: "laptop",
+		machineId: "M_laptop",
+		repositoryId: "R_test",
+		checkout,
+	};
+	let draft = {
+		state: "draft" as const,
+		reason: "Needs the refund rule",
+		by: { kind: "member" as const, id: "U_ana", login: "ana" },
+		key: "draft",
+	};
+	// A build commits first: the draft waits for its step, then finds it queued.
+	let first = await prepared();
+	try {
+		let store = slowed(first, () => first.plan.builds.length > 0);
+		let queued = queueBuild(first.plan, input);
+		await store.reached;
+		let marked = Plan.exclusive(first.plan, () => applyPlanState(first.plan, draft));
+		let done = settled(marked);
+		await Bun.sleep(20);
+		expect(done()).toBe(false);
+		store.release();
+		expect((await queued).state).toBe("queued");
+		expect(await marked).toEqual({ kind: "building" });
+		expect(first.plan.planState).toBeUndefined();
+	} finally {
+		await Plan.close(first.plan);
+	}
+
+	// A draft commits first: Build waits for its step, then refuses the draft plan.
+	let second = await prepared();
+	try {
+		let store = slowed(second, () => second.plan.planState?.state === "draft");
+		let marked = Plan.exclusive(second.plan, () => applyPlanState(second.plan, draft));
+		await store.reached;
+		let queued = queueBuild(second.plan, input);
+		let done = settled(queued);
+		await Bun.sleep(20);
+		expect(done()).toBe(false);
+		store.release();
+		expect(await marked).toMatchObject({ kind: "recorded", changed: true });
+		await expect(queued).rejects.toThrow("The plan is a draft: Needs the refund rule");
+		expect(second.plan.builds).toEqual([]);
+	} finally {
+		await Plan.close(second.plan);
+	}
+});
+
 test("open decisions do not stop a build from queueing, and stay open", async () => {
 	let { plan } = await prepared();
 	let record = { id: "open", status: "open" } as never;
@@ -175,7 +416,7 @@ test("failed pickup requires an explicit idempotent retry of the reviewed build"
 		await pickBuild(plan, input.user, input.connectionId);
 		await reportBuild(plan, input.user, input.connectionId, first.id, {
 			state: "failed",
-			error: "Agent could not start",
+			error: chopinWords("Agent could not start"),
 		});
 		expect(Plan.implementationActive(plan)).toBe(false);
 		expect((await queueBuild(plan, input)).id).toBe(first.id);

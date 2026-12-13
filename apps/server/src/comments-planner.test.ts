@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { documentTools } from "./agent/tools";
 import { authenticatedMemory } from "./chat/job-authenticated-memory.test-fixtures";
 import { createRootChat } from "./chat/root";
+import { OwnerRecheckFailed } from "./harness/turn-errors";
 import * as Chat from "./chat/service";
 import * as Comments from "./comments/service";
 import { decideReplying } from "./conversation-plan/decisions.test-fixtures";
@@ -63,14 +64,40 @@ async function opened(options: { agent?: boolean; busy?: boolean } = {}) {
 	let fixture = await openPlan(SOURCE);
 	let { broadcasts, plan, server } = fixture;
 	opens.push(plan);
+	let turns: Turn[] = [];
+	let context = await roomFor(fixture, turns, options);
+	plan.chat.busy = options.busy ?? false;
+	return {
+		broadcasts: broadcasts as Sent[],
+		context,
+		fixture,
+		plan,
+		server,
+		storage: fixture.storage,
+		turns,
+		/** Settles once `count` turns have reached the model. */
+		async started(count = 1) {
+			for (let deadline = Date.now() + 2_000; turns.length < count; await Bun.sleep(2)) {
+				if (Date.now() > deadline) throw new Error("the turn did not reach the model");
+			}
+		},
+	};
+}
+
+/** A Chat for `fixture`'s plan whose Planner takes each turn on a session the test holds open. */
+async function roomFor(
+	fixture: Awaited<ReturnType<typeof openPlan>>,
+	turns: Turn[],
+	options: { agent?: boolean } = {},
+): Promise<Chat.Room> {
+	let { plan } = fixture;
 	let identity = await authenticatedMemory(fixture);
 	cleanups.push(async () => {
 		for (let turn of turns) turn.finish();
 		await plan.chat.running?.catch(() => {});
 		identity.revokeAll();
 	});
-	let turns: Turn[] = [];
-	let context: Chat.Room = {
+	return {
 		...identity.context,
 		config: { agent: options.agent ?? true } as Config,
 		openPlannerSession: async () => ({
@@ -94,21 +121,6 @@ async function opened(options: { agent?: boolean; busy?: boolean } = {}) {
 				async destroy() {},
 			},
 		}),
-	};
-	plan.chat.busy = options.busy ?? false;
-	return {
-		broadcasts: broadcasts as Sent[],
-		context,
-		plan,
-		server,
-		storage: fixture.storage,
-		turns,
-		/** Settles once `count` turns have reached the model. */
-		async started(count = 1) {
-			for (let deadline = Date.now() + 2_000; turns.length < count; await Bun.sleep(2)) {
-				if (Date.now() > deadline) throw new Error("the turn did not reach the model");
-			}
-		},
 	};
 }
 
@@ -252,9 +264,116 @@ describe("sending a new comment to the Planner", () => {
 		expect(plan.chat.entries).toEqual([]);
 	});
 
+	it("runs a note it accepted even when Chopin starts a turn of its own while the note is saved", async () => {
+		let { broadcasts, context, started, storage, turns } = await opened();
+		let ana = member("ana");
+		// While the note is being saved, Chopin starts a turn nobody asked for, as a background job or
+		// a follow-up does.
+		let commit = storage.collaboration.commit.bind(storage.collaboration);
+		let first = true;
+		storage.collaboration.commit = (async (...args: Parameters<typeof commit>) => {
+			if (first) {
+				first = false;
+				void Chat.instruct(context, "chopin", "Tidy the plan.", "", {});
+			}
+			return await commit(...args);
+		}) as typeof commit;
+
+		let answered = await start(context, ana);
+
+		expect(answered).toMatchObject({ ok: true, planner: "running" });
+		let thread = idOf(answered);
+		// The note's turn runs, before or after Chopin's own; nothing told the room it couldn't reply.
+		await started(1);
+		turns[0]!.finish();
+		await started(2);
+		expect(turns.map(turn => turn.prompt).some(prompt => prompt.includes("Rephrase this.")))
+			.toBe(true);
+		expect(working(broadcasts)).not.toContainEqual(
+			expect.objectContaining({ id: thread, working: false, reason: "failed" }),
+		);
+	});
+
+	it("shows nobody a turn while the note is held for its turn", async () => {
+		let { context, started, storage } = await opened();
+		let ana = member("ana");
+		let kris = member("kris");
+		let commit = storage.collaboration.commit.bind(storage.collaboration);
+		let first = true;
+		storage.collaboration.commit = (async (...args: Parameters<typeof commit>) => {
+			if (first) {
+				first = false;
+				// Someone opens the document while the note is held for and saved.
+				Chat.greet(context.plan.chat, kris.socket);
+			}
+			return await commit(...args);
+		}) as typeof commit;
+
+		expect(await start(context, ana)).toMatchObject({ ok: true, planner: "running" });
+
+		let history = kris.replies.find(frame => frame.kind === "chat:history");
+		expect(history).toMatchObject({ busy: false });
+		expect(history).not.toHaveProperty("turn");
+		await started();
+	});
+
+	it("starts no turn for a held note once the process begins stopping, and says it couldn't reply", async () => {
+		let { broadcasts, context, storage, turns } = await opened();
+		let ana = member("ana");
+		let commit = storage.collaboration.commit.bind(storage.collaboration);
+		let first = true;
+		storage.collaboration.commit = (async (...args: Parameters<typeof commit>) => {
+			if (first) {
+				first = false;
+				Chat.holdStarts();
+			}
+			return await commit(...args);
+		}) as typeof commit;
+		try {
+			let answered = await start(context, ana);
+			let thread = idOf(answered);
+			await Bun.sleep(20);
+			expect(turns).toHaveLength(0);
+			expect(working(broadcasts)).toContainEqual(
+				expect.objectContaining({ id: thread, working: false, reason: "failed" }),
+			);
+			expect(context.plan.chat.busy).toBe(false);
+		} finally {
+			Chat.holdStarts(false);
+		}
+	});
+
+	it("holds nothing once the note can't be saved: a turn asked meanwhile still starts", async () => {
+		let { broadcasts, context, plan, started, storage, turns } = await opened();
+		let ana = member("ana");
+		let commit = storage.collaboration.commit.bind(storage.collaboration);
+		let first = true;
+		storage.collaboration.commit = (async (...args: Parameters<typeof commit>) => {
+			if (first) {
+				first = false;
+				// Asked while the note is held for: it waits behind it.
+				void Chat.instruct(context, "chopin", "Tidy the plan.", "", {});
+				throw new Error("storage is down");
+			}
+			return await commit(...args);
+		}) as typeof commit;
+
+		await expect(start(context, ana)).rejects.toThrow();
+
+		await started(1);
+		expect(turns[0]?.prompt).toContain("Tidy the plan.");
+		expect(plan.chat.waiting).toEqual([]);
+		// The Chat was said to be free once the hold let go, before the waiting turn took it.
+		expect(broadcasts.filter(frame => frame.kind === "chat:state").map(frame => frame.busy))
+			.toEqual([false, true]);
+	});
+
 	it("refuses before saving anything when no remote Planner is attached", async () => {
 		let { broadcasts, context, plan } = await opened({ busy: false });
-		context.plannerNotAttached = async () => "Attach a Planner to this document first.";
+		context.plannerNotAttached = async () => ({
+			reason: "no-machine",
+			message: "Attach a Planner to this document first.",
+		});
 		let ana = member("ana");
 
 		let answered = await start(context, ana);
@@ -441,6 +560,572 @@ describe("how a turn ends on its thread", () => {
 		}
 	});
 });
+
+describe("a note whose turn failed after Chopin accepted it", () => {
+	async function failedOnce() {
+		let fixture = await opened();
+		let ana = member("ana");
+		let id = idOf(await start(fixture.context, ana));
+		await fixture.started();
+		fixture.turns[0]!.fail(new Error("The model stopped answering."));
+		await fixture.context.chat.running;
+		return { ...fixture, ana, id };
+	}
+
+	it("is kept on the thread as failed, so whoever opens it later sees it and can retry", async () => {
+		let quiet = console.error;
+		console.error = () => {};
+		try {
+			let { id, plan, storage } = await failedOnce();
+
+			expect(await storedThread(storage, plan, id)).toMatchObject({ failed: true });
+			let kris = member("kris");
+			Comments.greet(plan, kris.socket);
+			expect(syncedThread(kris, id)).toMatchObject({ failed: true });
+		} finally {
+			console.error = quiet;
+		}
+	});
+
+	it("stays failed, with Retry, when the retry fails too, and the retry adds no note", async () => {
+		let quiet = console.error;
+		console.error = () => {};
+		try {
+			let { ana, context, id, plan, started, storage, turns } = await failedOnce();
+
+			expect(await retry(context, ana, id)).toMatchObject({ ok: true, planner: "running" });
+			await started(2);
+			expect(turns[1]!.prompt).toContain("Rephrase this.");
+			turns[1]!.fail(new Error("Still not answering."));
+			await context.chat.running;
+
+			expect(plan.threads.get(id)!.notes).toHaveLength(1);
+			expect(await storedThread(storage, plan, id)).toMatchObject({ failed: true });
+			let lee = member("lee");
+			Comments.greet(plan, lee.socket);
+			expect(syncedThread(lee, id)).toMatchObject({ failed: true });
+		} finally {
+			console.error = quiet;
+		}
+	});
+
+	it("is no longer failed once a retry is answered", async () => {
+		let quiet = console.error;
+		console.error = () => {};
+		try {
+			let { ana, context, id, plan, started, storage, turns } = await failedOnce();
+
+			await retry(context, ana, id);
+			await started(2);
+			turns[1]!.finish(said("Shortened it to 30s."));
+			await context.chat.running;
+
+			expect(await storedThread(storage, plan, id)).not.toHaveProperty("failed");
+			let kris = member("kris");
+			Comments.greet(plan, kris.socket);
+			expect(syncedThread(kris, id)).not.toHaveProperty("failed");
+		} finally {
+			console.error = quiet;
+		}
+	});
+
+	it("is no longer failed once a new note to Chopin on the thread is accepted", async () => {
+		let quiet = console.error;
+		console.error = () => {};
+		try {
+			let { context, id, plan, started, storage } = await failedOnce();
+			let kris = member("kris");
+
+			expect(await reply(context, kris, id, "Try a shorter one.", "planner")).toMatchObject({
+				ok: true,
+				planner: "running",
+			});
+			await started(2);
+
+			expect(await storedThread(storage, plan, id)).not.toHaveProperty("failed");
+		} finally {
+			console.error = quiet;
+		}
+	});
+
+	it("is kept as failed when its Chat closes before its turn could start", async () => {
+		let { broadcasts, context, plan, storage, turns } = await opened();
+		let ana = member("ana");
+		let commit = storage.collaboration.commit.bind(storage.collaboration);
+		let first = true;
+		storage.collaboration.commit = (async (...args: Parameters<typeof commit>) => {
+			if (first) {
+				first = false;
+				void Chat.close(context.plan.chat);
+			}
+			return await commit(...args);
+		}) as typeof commit;
+
+		let id = idOf(await start(context, ana));
+		await Bun.sleep(20);
+
+		expect(turns).toHaveLength(0);
+		expect(await storedThread(storage, plan, id)).toMatchObject({ failed: true });
+		expect(working(broadcasts)).toContainEqual(
+			expect.objectContaining({ id, working: false, reason: "failed" }),
+		);
+	});
+
+	it("refuses a retry, and stays failed, when no Planner runs on this server", async () => {
+		let quiet = console.error;
+		console.error = () => {};
+		try {
+			let { ana, context, id, plan, storage, turns } = await failedOnce();
+			let off = { ...context, config: { ...context.config, agent: false } };
+
+			expect(await retry(off, ana, id)).toMatchObject({ ok: false, reason: "invalid" });
+
+			expect(turns).toHaveLength(1);
+			expect(plan.threads.get(id)).toMatchObject({ failed: true });
+			expect(await storedThread(storage, plan, id)).toMatchObject({ failed: true });
+		} finally {
+			console.error = quiet;
+		}
+	});
+
+	it("refuses a retry of a thread whose turn did not fail", async () => {
+		let { context, started } = await opened();
+		let ana = member("ana");
+		let id = idOf(await start(context, ana));
+		await started();
+
+		expect(await retry(context, ana, id)).toMatchObject({ ok: false, reason: "invalid" });
+	});
+});
+
+describe("a note to Chopin that a writer's stop kept from its turn", () => {
+	afterEach(() => Chat.holdStarts(false));
+
+	/**
+	 * A note accepted as its process begins stopping: the stop refuses its turn before anything of
+	 * it is sent.
+	 */
+	async function cutOff() {
+		let fixture = await opened();
+		let ana = member("ana");
+		fixture.context.person = { userId: "U_test", handle: "ana" };
+		let commit = fixture.storage.collaboration.commit.bind(fixture.storage.collaboration);
+		let first = true;
+		fixture.storage.collaboration.commit = (async (...args: Parameters<typeof commit>) => {
+			if (first) {
+				first = false;
+				Chat.holdStarts();
+			}
+			return await commit(...args);
+		}) as typeof commit;
+		let id = idOf(await start(fixture.context, ana));
+		await Bun.sleep(20);
+		return { ...fixture, ana, id };
+	}
+
+	/**
+	 * A process that is gone as far as storage goes: its writes are refused, which it no longer
+	 * reports, and it saves nothing on its own any more.
+	 */
+	function retire(plan: Plan) {
+		(plan.persistence as { fatal: (error: unknown) => void }).fatal = () => {};
+		plan.persistence.closing = true;
+		if (plan.timer) clearTimeout(plan.timer);
+		clearInterval(plan.attention);
+		if (plan.persistence.checkpointTimer) clearTimeout(plan.persistence.checkpointTimer);
+		plan.persistence.checkpointTimer = undefined;
+		let at = opens.indexOf(plan);
+		if (at >= 0) opens.splice(at, 1);
+	}
+
+	/**
+	 * The next writer: the stopping process's close commits what it holds, the lease moves on, and
+	 * the document opens again from storage. `abandon` leaves the old process as a crash would.
+	 */
+	async function nextWriter(
+		before: { fixture: Awaited<ReturnType<typeof openPlan>>; plan: Plan },
+		options: { abandon?: boolean } = {},
+	) {
+		if (options.abandon) retire(before.plan);
+		else {
+			opens.splice(opens.indexOf(before.plan), 1);
+			await Service.close(before.plan);
+		}
+		Chat.holdStarts(false);
+		let { fixture } = before;
+		let stale = fixture.backend.lease();
+		await fixture.storage.leases.release(stale).catch(() => {});
+		let lease = await fixture.storage.leases.acquire("writer", crypto.randomUUID(), 60_000);
+		if (!lease) throw new Error("could not take the lease");
+		let backend = { ...fixture.backend, lease: () => lease! };
+		let plan = await Service.open(fixture.channel.id, backend, fixture.server);
+		opens.push(plan);
+		let turns: Turn[] = [];
+		let next = { ...fixture, backend, lease, plan };
+		let context = await roomFor(next, turns);
+		let access = {
+			writes: true as boolean | undefined,
+			/** Runs while the sender's write access is read, as anything else may meanwhile. */
+			meanwhile: () => {},
+		};
+		/** The context the next writer opens for the note's sender. */
+		// The sender's sign-in, as the next process restores it from storage.
+		let open = (mark: Comments.Resend): Chat.Room => ({
+			...context,
+			person: { userId: mark.userId, handle: mark.handle },
+			writes: async () => {
+				await Bun.sleep(0);
+				access.meanwhile();
+				return access.writes;
+			},
+			signedIn: async () => "live" as const,
+		});
+		return {
+			access,
+			context,
+			fixture: next,
+			open,
+			plan,
+			storage: fixture.storage,
+			turns,
+			async started(count = 1) {
+				for (let deadline = Date.now() + 2_000; turns.length < count; await Bun.sleep(2)) {
+					if (Date.now() > deadline) throw new Error("the turn did not reach the model");
+				}
+			},
+		};
+	}
+
+	it("is kept to send again, not failed, and offers no Retry", async () => {
+		let { ana, broadcasts, context, id, plan, storage, turns } = await cutOff();
+
+		expect(turns).toHaveLength(0);
+		let stored = await storedThread(storage, plan, id);
+		expect(stored).toMatchObject({ resend: { state: "pending", userId: "U_test", handle: "ana" } });
+		expect(stored).not.toHaveProperty("failed");
+		expect(working(broadcasts)).not.toContainEqual(
+			expect.objectContaining({ id, reason: "failed" }),
+		);
+		expect(await retry(context, ana, id)).toMatchObject({ ok: false, reason: "invalid" });
+	});
+
+	it("is sent once by the next writer, in its own words, and then forgotten", async () => {
+		let before = await cutOff();
+		let next = await nextWriter(before);
+		let asked = sent(next.plan);
+
+		await Comments.resume(next.plan, next.open);
+		await next.started();
+		expect(next.turns[0]!.prompt).toContain("Rephrase this.");
+		next.turns[0]!.finish();
+		await next.plan.chat.running;
+
+		let stored = await storedThread(next.storage, next.plan, before.id);
+		expect(stored).not.toHaveProperty("resend");
+		expect(stored).not.toHaveProperty("failed");
+		await Comments.resume(next.plan, next.open);
+		await Bun.sleep(20);
+		expect(next.turns).toHaveLength(1);
+		expect(sent(next.plan)).toBe(asked + 1);
+	});
+
+	it("is recorded as taken on the thread as it is now, when the document moved while its sender was checked", async () => {
+		let before = await cutOff();
+		let next = await nextWriter(before);
+		// An edit rebases every thread meanwhile, which replaces each record with a moved copy.
+		next.access.meanwhile = () => Comments.rebase(next.plan);
+
+		await Comments.resume(next.plan, next.open);
+		await next.started();
+
+		expect(next.plan.threads.get(before.id)?.resend).toMatchObject({ state: "picked" });
+		expect(await storedThread(next.storage, next.plan, before.id)).toMatchObject({
+			resend: { state: "picked" },
+		});
+	});
+
+	it("is forgotten once its turn is answered, when the document moved while the answer was saved", async () => {
+		let before = await cutOff();
+		let next = await nextWriter(before);
+		await Comments.resume(next.plan, next.open);
+		await next.started();
+		let commit = next.storage.collaboration.commit.bind(next.storage.collaboration);
+		let first = true;
+		next.storage.collaboration.commit = (async (...args: Parameters<typeof commit>) => {
+			if (first) {
+				first = false;
+				Comments.rebase(next.plan);
+			}
+			return await commit(...args);
+		}) as typeof commit;
+
+		next.turns[0]!.finish(said("Shortened it."));
+		await next.plan.chat.running;
+		await Bun.sleep(20);
+
+		let stored = await storedThread(next.storage, next.plan, before.id);
+		expect(stored).not.toHaveProperty("resend");
+		expect(stored).not.toHaveProperty("failed");
+	});
+
+	it("fails, with Retry, when the writer that took it ended before its turn did", async () => {
+		let before = await cutOff();
+		let taker = await nextWriter(before);
+		await Comments.resume(taker.plan, taker.open);
+		await taker.started();
+
+		// The writer that took it dies with its turn running; the one after finds it taken.
+		let after = await nextWriter({ fixture: taker.fixture, plan: taker.plan }, { abandon: true });
+		let asked = sent(after.plan);
+		await Comments.resume(after.plan, after.open);
+		await Bun.sleep(20);
+
+		expect(after.turns).toHaveLength(0);
+		expect(sent(after.plan)).toBe(asked);
+		let stored = await storedThread(after.storage, after.plan, before.id);
+		expect(stored).toMatchObject({ failed: true });
+		expect(stored).not.toHaveProperty("resend");
+
+		// The turn the old writer still had ends: what it would save is refused, so the thread stays
+		// failed.
+		let quiet = console.error;
+		console.error = () => {};
+		try {
+			taker.turns[0]!.finish();
+			await taker.plan.chat.running;
+		} finally {
+			console.error = quiet;
+		}
+		expect(await storedThread(after.storage, after.plan, before.id)).toMatchObject({
+			failed: true,
+		});
+	});
+
+	it("is not taken by a writer whose lease has moved on", async () => {
+		let before = await cutOff();
+		Chat.holdStarts(false);
+		await before.storage.leases.release(before.fixture.backend.lease());
+		await before.storage.leases.acquire("writer", crypto.randomUUID(), 60_000);
+		retire(before.plan);
+		let quiet = console.error;
+		console.error = () => {};
+		try {
+			let open = (mark: Comments.Resend): Chat.Room => ({
+				...before.context,
+				person: { userId: mark.userId, handle: mark.handle },
+				writes: async () => true,
+				signedIn: async () => "live" as const,
+			});
+			let asked = sent(before.plan);
+			await Comments.resume(before.plan, open).catch(() => {});
+			await Bun.sleep(20);
+			expect(sent(before.plan)).toBe(asked);
+		} finally {
+			console.error = quiet;
+		}
+
+		expect(before.turns).toHaveLength(0);
+		expect(before.plan.threads.get(before.id)?.resend).toMatchObject({ state: "pending" });
+		expect(await storedThread(before.storage, before.plan, before.id)).toMatchObject({
+			resend: { state: "pending" },
+		});
+	});
+
+	it("fails, with Retry, when its sender can no longer write to the repository", async () => {
+		let before = await cutOff();
+		let next = await nextWriter(before);
+		next.access.writes = false;
+		let asked = sent(next.plan);
+
+		await Comments.resume(next.plan, next.open);
+		await Bun.sleep(20);
+
+		expect(next.turns).toHaveLength(0);
+		expect(sent(next.plan)).toBe(asked);
+		let stored = await storedThread(next.storage, next.plan, before.id);
+		expect(stored).toMatchObject({ failed: true });
+		expect(stored).not.toHaveProperty("resend");
+	});
+
+	it("waits while whether its sender may write can't be read yet", async () => {
+		let before = await cutOff();
+		let next = await nextWriter(before);
+		next.access.writes = undefined;
+		let asked = sent(next.plan);
+
+		await Comments.resume(next.plan, next.open);
+		await Bun.sleep(20);
+
+		expect(next.turns).toHaveLength(0);
+		expect(sent(next.plan)).toBe(asked);
+		expect(await storedThread(next.storage, next.plan, before.id)).toMatchObject({
+			resend: { state: "pending" },
+		});
+	});
+
+	it("is kept to send again when its session couldn't be opened because the process began stopping", async () => {
+		let fixture = await opened();
+		let ana = member("ana");
+		fixture.context.person = { userId: "U_test", handle: "ana" };
+		// The stop begins as the turn's session opens, and the owner's check fails with it.
+		fixture.context.openPlannerSession = async () => {
+			Chat.holdStarts();
+			return { ok: false, error: { kind: "Unavailable", cause: new OwnerRecheckFailed() } };
+		};
+		let quiet = console.error;
+		console.error = () => {};
+		try {
+			let id = idOf(await start(fixture.context, ana));
+			await fixture.plan.chat.running;
+			await Bun.sleep(20);
+
+			let stored = await storedThread(fixture.storage, fixture.plan, id);
+			expect(stored).toMatchObject({ resend: { state: "pending" } });
+			expect(stored).not.toHaveProperty("failed");
+		} finally {
+			console.error = quiet;
+		}
+	});
+
+	it("fails, with Retry, when its sender loses access while it waits behind another turn", async () => {
+		let before = await cutOff();
+		let next = await nextWriter(before);
+		// Another turn runs, so the kept note waits behind it.
+		void Chat.instruct(next.context, "chopin", "Tidy the plan.", "", {});
+		await next.started();
+		await Comments.resume(next.plan, next.open);
+		expect(next.plan.threads.get(before.id)?.resend).toMatchObject({ state: "picked" });
+
+		next.access.writes = false;
+		next.turns[0]!.finish();
+		for (
+			let deadline = Date.now() + 2_000;
+			next.plan.chat.busy && next.turns.length < 2;
+			await Bun.sleep(2)
+		) {
+			if (Date.now() > deadline) throw new Error("the Chat did not settle");
+		}
+		await Bun.sleep(20);
+
+		expect(next.turns).toHaveLength(1);
+		let stored = await storedThread(next.storage, next.plan, before.id);
+		expect(stored).toMatchObject({ failed: true });
+		expect(stored).not.toHaveProperty("resend");
+	});
+
+	it("does not start, and fails with Retry, when the process begins stopping as it is handed the Chat", async () => {
+		let before = await cutOff();
+		let next = await nextWriter(before);
+		let waits = () => next.plan.chat.waiting.some(item => item.thread === before.id);
+		// The stop begins during the save that hands the Chat to the kept note, once it has left the
+		// line of waiting turns.
+		let persist = next.context.persist;
+		let stopping = false;
+		next.context.persist = async (...args: Parameters<typeof persist>) => {
+			if (taken && !waits() && !stopping) {
+				stopping = true;
+				Chat.holdStarts();
+			}
+			return await persist(...args);
+		};
+		let taken = false;
+		void Chat.instruct(next.context, "chopin", "Tidy the plan.", "", {});
+		await next.started();
+		await Comments.resume(next.plan, next.open);
+		expect(waits()).toBe(true);
+		taken = true;
+
+		next.turns[0]!.finish();
+		for (
+			let deadline = Date.now() + 2_000;
+			(!stopping || next.plan.chat.busy) && next.turns.length < 2;
+			await Bun.sleep(2)
+		) {
+			if (Date.now() > deadline) throw new Error("the Chat did not settle");
+		}
+		await Bun.sleep(20);
+		expect(next.turns).toHaveLength(1);
+
+		await Chat.close(next.plan.chat);
+		await Bun.sleep(20);
+		let stored = await storedThread(next.storage, next.plan, before.id);
+		expect(stored).toMatchObject({ failed: true });
+		expect(stored).not.toHaveProperty("resend");
+	});
+
+	it("fails, with Retry, when the writer that took it stops before its turn could start", async () => {
+		let before = await cutOff();
+		let next = await nextWriter(before);
+		// Another turn runs, so the kept note waits behind it.
+		void Chat.instruct(next.context, "chopin", "Tidy the plan.", "", {});
+		await next.started();
+
+		await Comments.resume(next.plan, next.open);
+		expect(await storedThread(next.storage, next.plan, before.id)).toMatchObject({
+			resend: { state: "picked" },
+		});
+		Chat.holdStarts();
+		await Chat.close(next.plan.chat);
+		await Bun.sleep(20);
+
+		expect(next.turns).toHaveLength(1);
+		let stored = await storedThread(next.storage, next.plan, before.id);
+		expect(stored).toMatchObject({ failed: true });
+		expect(stored).not.toHaveProperty("resend");
+	});
+
+	it("is forgotten once a new note to Chopin on its thread is accepted, which is the one sent", async () => {
+		let before = await cutOff();
+		let next = await nextWriter(before);
+		let kris = member("kris");
+
+		expect(await reply(next.context, kris, before.id, "Shorter still.")).toMatchObject({
+			ok: true,
+			planner: "running",
+		});
+		await next.started();
+		expect(await storedThread(next.storage, next.plan, before.id)).not.toHaveProperty("resend");
+		next.turns[0]!.finish();
+		await next.plan.chat.running;
+		await Comments.resume(next.plan, next.open);
+		await Bun.sleep(20);
+		expect(next.turns).toHaveLength(1);
+	});
+});
+
+/** How many times a plan's Chat says a comment was sent to Chopin: once per turn asked for. */
+function sent(plan: Plan): number {
+	return plan.chat.entries.filter(entry => JSON.stringify(entry).includes("Comment on")).length;
+}
+
+/** A thread as storage keeps it beside the plan. */
+async function storedThread(
+	storage: Awaited<ReturnType<typeof opened>>["storage"],
+	plan: Plan,
+	id: string,
+) {
+	let saved = await storage.collaboration.load(plan.id, new Date());
+	return (saved?.sidecar as { threads?: Array<{ id: string }> } | undefined)?.threads
+		?.find(thread => thread.id === id);
+}
+
+/** A thread as a client that joins is sent it. */
+function syncedThread(who: ReturnType<typeof member>, id: string) {
+	let sync = who.replies.find(frame => frame.kind === "comment:sync") as
+		| { threads: Array<{ id: string }> }
+		| undefined;
+	return sync?.threads.find(thread => thread.id === id);
+}
+
+async function retry(context: Chat.Room, who: ReturnType<typeof member>, id: string) {
+	await Comments.retry(
+		context.plan,
+		who.socket,
+		ask({ kind: "comment:retry" as const, id }),
+		context,
+	);
+	return who.replies.findLast(frame => frame.kind === "comment:retry");
+}
 
 describe("the Planner's reply", () => {
 	it("is refused for any thread but the one its turn was sent", async () => {
@@ -744,6 +1429,28 @@ describe("a comment sent to Chopin inside a child document", () => {
 		});
 	});
 
+	it("runs a child's note it accepted even when the root starts a turn of its own while the note is saved", async () => {
+		let { child, childContext, rootContext, turns } = await rootAndChild();
+		let store = child.plan.persistence.storage;
+		let commit = store.collaboration.commit.bind(store.collaboration);
+		let first = true;
+		store.collaboration.commit = (async (...args: Parameters<typeof commit>) => {
+			if (first) {
+				first = false;
+				void Chat.instruct(rootContext, "chopin", "Tidy the root plan.", "", {});
+			}
+			return await commit(...args);
+		}) as typeof commit;
+
+		let answered = await start(childContext, member("ana"), "tighten this");
+
+		expect(answered).toMatchObject({ ok: true, planner: "running" });
+		await turns.started(1);
+		await turns.finish();
+		await turns.started(2);
+		expect(turns.prompts.some(prompt => prompt.includes("tighten this"))).toBe(true);
+	});
+
 	it("a busy root refuses the child comment before saving it", async () => {
 		let { child, busyRoot } = await rootAndChild();
 		await busyRoot();
@@ -856,7 +1563,10 @@ describe("a comment sent to Chopin inside a child document", () => {
 describe("a comment sent to Chopin while its machine is away", () => {
 	it("is refused before it is saved, with the connection's own words, and nothing is held", async () => {
 		let { broadcasts, context, plan } = await opened({ busy: false });
-		context.plannerNotAttached = async () => "No machine is connected.";
+		context.plannerNotAttached = async () => ({
+			reason: "no-machine",
+			message: "No machine is connected.",
+		});
 		let ana = member("ana");
 		let answered = await start(context, ana, "Rephrase this.");
 		expect(answered).toMatchObject({

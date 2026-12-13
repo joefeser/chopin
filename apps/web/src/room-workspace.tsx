@@ -66,20 +66,20 @@ import { buildRun } from "./build-model";
 import type { BuildBlocker } from "./build-blockers";
 import {
 	nextReading,
-	offlineChoice,
 	plannerLastSeen,
 	plannerMachineName,
-	showsMachineChoice,
-	useMachineChoice,
-} from "./machine-choice";
-import { switchedStatus } from "./chat/machine-switch";
-import {
-	plannerPresence,
-	plannerSentence,
-	plannerStatus,
-	plannerWithheld,
-} from "./chat/planner-status";
+	useMachinePlacement,
+} from "./machine-placement";
+import { plannerPresence, plannerStatus, plannerWithheld } from "./chat/planner-status";
 import { machineFix } from "./machine-fix";
+import {
+	placementState,
+	plannerSessionState,
+	sessionStatus,
+	spokenPlanner,
+} from "./session-status";
+import { useSessionStrip } from "./use-session-status";
+import { machineLight, savedAnswerAsks, useMachineLight } from "./machine-light";
 import {
 	ConnectionAnnouncement,
 	NO_TRANSCRIPT,
@@ -92,10 +92,10 @@ import {
 	plannerWordHeard,
 	useSettledPlannerStatus,
 } from "./chat/planner-settle";
-import { MachineButton, openMachinePicker } from "./machine-button";
-import { machines as machineStore, summarizeMachines, useLiveMachines } from "./machine-summary";
-import { useLiveBuild } from "./live-build";
+import { pool as livePool, useLivePool } from "./pool-summary";
 import { BuildView } from "./build-view";
+import { PlanStateHeader, usePlanStateChange } from "./plan-state";
+import { planStateLook } from "./plan-state-model";
 import { Chat } from "./chat/chat";
 import { ChildPhoneChromeContext, sameEditState } from "./child-phone-chrome";
 import { ChildProvenance } from "./child-provenance";
@@ -127,12 +127,15 @@ import {
 	documentActivity,
 	QUIET_DOCUMENT,
 } from "./document-activity";
-import { newestDocumentMetadata } from "./document-actions";
+import { newestDocumentMetadata, onlyTimeChanged } from "./document-actions";
 import { DocumentActionsMenu } from "./document-actions-menu";
 import { useDocumentWidth } from "./document-width";
 import { setDocumentFullWidth } from "./api";
+import { requestNewDocument } from "./new-document-request";
 import { MenuSwitchItem } from "./menu-switch";
 import { DocumentContents } from "./document-contents";
+import { documentCache } from "./document-cache";
+import { hide as hideFirstScreen } from "./first-screen";
 import { APP_LINKS, useSectionLinks } from "./section-links";
 import {
 	DocumentHistoryPanel,
@@ -140,7 +143,14 @@ import {
 	DocumentVersionView,
 } from "./document-history-panel";
 import { DocumentRename } from "./document-rename";
-import { LostEditsNotice, UNDO_REFUSALS, UndoRefusedNotice } from "./document-status-notices";
+import {
+	LostEditsNotice,
+	PASTE_TOO_LARGE,
+	PasteTooLargeNotice,
+	SavingPausedNotice,
+	UNDO_REFUSALS,
+	UndoRefusedNotice,
+} from "./document-status-notices";
 import { rememberOpened } from "./documents-sheet-model";
 import { PhoneHeader, PhoneHeaderContent } from "./phone-header";
 import { DocumentSkeleton } from "./phone-skeleton";
@@ -161,7 +171,9 @@ import {
 } from "./question-page";
 import { ResearchRequestStore } from "./research-requests";
 import { GitHubReferenceCache } from "./github-references";
+import { keepFocusAlive } from "./focus-keepalive";
 import { Wire } from "./wire";
+import { adoptEarlyRoom } from "./early-room";
 import { readsConnected } from "./wire-loss";
 import { ExperimentStore } from "./experiments/store";
 import { InvestigationReference, removableInvestigation } from "./experiments/card";
@@ -169,7 +181,14 @@ import { EvidenceDecisions, ViewDecision } from "./experiments/evidence";
 import { useWorkspaceIds, useWorkspaceLayout, useWorkspaceState, Workspace } from "./workspace";
 import { initialDocumentView, presentWorkspace, workspaceProfile } from "./workspace-model";
 
-import type { ConversationPlan, Plan, Question, Research, Session } from "@chopin/protocol";
+import type {
+	Chat as ChatWire,
+	ConversationPlan,
+	Plan,
+	Question,
+	Research,
+	Session,
+} from "@chopin/protocol";
 import type {
 	DecisionView,
 	DecisionViewState,
@@ -186,15 +205,28 @@ import type { TitleEdit } from "./title-edit";
 import type { HostedWorkspaceProps } from "./hosted";
 import type { ReactNode } from "react";
 import type { QuestionPageRoot } from "./question-page";
-import type { Outage, Status } from "./wire";
+import type { Outage, Status, WireCallbacks } from "./wire";
 import type { ChatDestination } from "./conversation-plan/source";
 import type { SourceDestination } from "./conversation-plan/card-parts";
 import type { WorkspaceDocumentView } from "./workspace-model";
+import type { RunnerOs } from "./chat/os-chip";
 
 type ManagedHello = Session.Hello & { archivedAt?: string; canManage: boolean };
 type ManagedChannel = Session.Channel & { archivedAt?: string; canManage: boolean };
 type ManagedAccess = Session.Access & { canManage: boolean };
 type WorkspaceMetadata = DocumentMetadata;
+/**
+ * What asked for the document's machine from this page: a message, a comment, Build, Retry, a saved
+ * answer, or one investigation run (each its own, as runs overlap).
+ */
+type MachineAsk =
+	| "chat"
+	| "comment"
+	| "build"
+	| "retry"
+	| "decision"
+	| `investigation ${number}`;
+const NO_ASKS: ReadonlySet<MachineAsk> = new Set();
 
 // Lives here rather than in `title-edit.ts` to keep it out of the initial bundle.
 function claimTitleEdit(id: string): TitleEdit | undefined {
@@ -532,6 +564,21 @@ export function RoomWorkspace(
 	}: HostedWorkspaceProps,
 ) {
 	let [wire, setWire] = useState<Wire>();
+	// While this document is in view with focus, its runner stays awake; a hidden tab keeps nothing.
+	// Each greeting from the room, a reconnect's included, reports at once.
+	useEffect(() => {
+		if (!wire) return;
+		let keeper = keepFocusAlive(() => {
+			if (!wire.connected) return false;
+			wire.send("session:focus");
+			return true;
+		});
+		let off = wire.on("session:hello", () => keeper.connected());
+		return () => {
+			off();
+			keeper.stop();
+		};
+	}, [wire]);
 	let [sourceDestination, setSourceDestination] = useState<ChatDestination | undefined>(undefined);
 	let sourceToken = useRef(0);
 	let conversationStore = useMemo(() => new ConversationPlanStore(room), [room]);
@@ -546,6 +593,8 @@ export function RoomWorkspace(
 		} | undefined
 	>(undefined);
 	let {
+		channel: routeDocument,
+		navigationRevision,
 		onDocumentAction,
 		onDocumentChanged,
 		onDocumentDeleted,
@@ -558,6 +607,11 @@ export function RoomWorkspace(
 		if (!archivedAt) rememberOpened(safeLocalStorage, userId, repository.id, room);
 	}, [archivedAt, repository.id, room, userId]);
 	let [status, setStatus] = useState<Status>("connecting");
+	// Incremented on every "connected" callback so a direct S1 -> S2 make-before-break promotion
+	// (where React batches reconnecting -> connected into one render) still triggers PlanEditor resume.
+	let [connectionGeneration, setConnectionGeneration] = useState(0);
+	// The room refused this reader before the server's answer arrived.
+	let [refusedRoom, setRefusedRoom] = useState<string>();
 	let [outage, setOutage] = useState<Outage>();
 	let [planState, setPlanState] = useState<PlanState>({ synced: false });
 	// Contents ticks sit in the document's margin. History slides over the views bar and document,
@@ -639,6 +693,39 @@ export function RoomWorkspace(
 		/** Where the word arrived in the order of `nextReading`. */
 		heard?: number;
 	}>({});
+	// Where the server runs a pool, the document's runner as the socket last said; scoped to it.
+	// `current` is whether it said so since the socket last connected: a reconnect makes it stale
+	// until the runner's next word, which the server sends after every hello.
+	let [runner, setRunner] = useState<{ wire?: Wire; runner?: Session.Runner; current?: boolean }>(
+		{},
+	);
+	// The person's own ask, from this page, for the document's machine: a message to chopin from
+	// Chat's composer, a comment sent to chopin (its `thread`), Build, or Retry on the session strip.
+	// The machine light shows only after one, never because the page opened, reconnected or the
+	// document was edited, and the ask ends once the session runs, or its strip warns or fails.
+	// Each kind of ask stands until its own action fails, or the session runs, warns or fails.
+	let [asks, setAsks] = useState<ReadonlySet<MachineAsk>>(NO_ASKS);
+	// The thread whose reply draws the light for a comment's ask, kept through the ready ring.
+	let [askedThread, setAskedThread] = useState<string>();
+	let askMachine = useCallback((kind: MachineAsk, thread?: string) => {
+		setAsks(current => new Set(current).add(kind));
+		if (thread) setAskedThread(thread);
+	}, []);
+	let endAsk = useCallback((kind: MachineAsk) => {
+		setAsks(current => {
+			if (!current.has(kind)) return current;
+			let next = new Set(current);
+			next.delete(kind);
+			return next;
+		});
+	}, []);
+	let askChat = useCallback(() => askMachine("chat"), [askMachine]);
+	let endChatAsk = useCallback(() => endAsk("chat"), [endAsk]);
+	let asked = asks.size > 0;
+	useEffect(() => {
+		setAsks(NO_ASKS);
+		setAskedThread(undefined);
+	}, [room]);
 	let [chatSendAcks, setChatSendAcks] = useState<{ wire?: Wire; enabled: boolean }>({
 		enabled: false,
 	});
@@ -660,6 +747,14 @@ export function RoomWorkspace(
 	let metadataRef = useRef(metadata);
 	let repositoryRef = useRef(repository);
 	repositoryRef.current = repository;
+	// This reader's copy of the document from an earlier visit, read while the room connects, and
+	// kept at the address the room shows the document at, which follows a new name as it arrives.
+	let cachedAt = useRef("");
+	let shownAt = documentPath(repository.owner, repository.name, metadata.slug);
+	cachedAt.current = shownAt;
+	let cache = useMemo(() => documentCache(userId, room, () => cachedAt.current), [room, userId]);
+	// Each address the room shows the document at names it from then on.
+	useEffect(() => cache.at(shownAt), [cache, shownAt]);
 	let user = useMemo(() => ({ name: personName(handle), color: cursor(handle).color }), [handle]);
 	let { frame, mode, phone, space } = useWorkspaceLayout();
 	let workspaceIds = useWorkspaceIds();
@@ -672,7 +767,6 @@ export function RoomWorkspace(
 	let [showImplementation, setShowImplementation] = useState(false);
 	/** Which end of the capsule-to-Build-tab link is hovered, so the other lights up. */
 	let [buildHover, setBuildHover] = useState<"capsule" | "tab">();
-	let liveBuild = useLiveBuild();
 	useEffect(() => {
 		setImplementation({ revision: -1, locked: false, hasGraph: false });
 		let update = (value: Plan.ImplementationStatus) => {
@@ -780,82 +874,148 @@ export function RoomWorkspace(
 	// A disconnected Planner is as unable to take a message or draft tasks as a detached one.
 	let plannerDetached = plannerAttachment.wire === wire && !!plannerAttachment.planner
 		&& plannerAttachment.planner.state !== "attached";
-	let plannerDisconnected = plannerDetached && plannerAttachment.planner?.state === "disconnected";
-	// The machine button beside Build plan chooses where work runs; Build plan says when it is offline.
-	let machinesEnabled = profile.implementation && !!effectiveCanEdit
-		&& !(archivedAt ?? metadata.archivedAt);
-	let machineChoice = useMachineChoice(room, machinesEnabled);
-	// What is not well with the Planner, told quietly: presence on the machine button and on chopin,
-	// its story and fix-it steps in the button's menu and in a refused message's How to fix. Which
+	// Where the document's work runs, which names the machine in the Planner's status; nobody chooses it.
+	let machinesEnabled = profile.implementation && !!effectiveCanEdit && !metadata.archivedAt;
+	let machinePlacement = useMachinePlacement(room, machinesEnabled);
+	// Whether the server runs a pool at all, which a spike needs.
+	useLivePool();
+	// What is not well with the Planner, told quietly: presence on chopin, its story and fix-it steps
+	// in a refused message's How to fix. Which
 	// machine it is on is said only once the person's machines are in, and read after the socket's
 	// last word: null says nothing until then.
 	let attachment = plannerAttachment.wire === wire ? plannerAttachment.planner : undefined;
-	// While a choice is being saved the list is the person's own guess at the answer: it still
-	// describes the Planner as it was, and must not be read as the machine of the word that comes.
-	let listCurrent = !machineChoice.saving && machineChoice.read
-			> (plannerAttachment.wire === wire ? plannerAttachment.heard ?? 0 : 0);
+	// A list read before the socket's last word describes the Planner as it was.
+	let listCurrent = machinePlacement.read
+		> (plannerAttachment.wire === wire ? plannerAttachment.heard ?? 0 : 0);
 	let machineName = plannerMachineName(
-		machineChoice.state,
+		machinePlacement.state,
 		attachment,
 		handle,
 		machinesEnabled,
 		listCurrent,
 	);
-	let lastSeen = plannerLastSeen(machineChoice.state);
+	let lastSeen = plannerLastSeen(machinePlacement.state);
+	// The pool has no machine of the document's OS at all: its Planner waits for one, as Chat says.
+	let noMachineFor = runner.wire === wire && runner.runner?.reason === "no-machine-for-os"
+		? runner.runner.os
+		: undefined;
 	let plannerReal = useMemo(
-		() => plannerStatus(attachment, machineName, lastSeen),
-		[attachment, machineName, lastSeen],
+		() => plannerStatus(attachment, machineName, lastSeen, Date.now(), noMachineFor),
+		[attachment, machineName, lastSeen, noMachineFor],
 	);
-	let realWithheld = plannerWithheld(attachment, machineName);
-	// A move to another machine is one state, connecting to it, from the click until the server's
-	// word after it is known; only then does the server's own status say the rest.
-	let switching = machineChoice.switching;
-	let switched = switchedStatus(switching, {
-		status: plannerReal,
-		saving: machineChoice.saving,
-		heard: plannerAttachment.wire === wire ? plannerAttachment.heard : undefined,
-		withheld: realWithheld,
-	});
-	let endSwitch = machineChoice.endSwitch;
-	useEffect(() => {
-		if (switching && switched.over) endSwitch(switching);
-	}, [switching, switched.over, endSwitch]);
-	let midSwitch = !!switching && !switched.over;
-	let switchedText = switched.status && plannerSentence(switched.status);
-	let plannerNow = useMemo(
-		() => midSwitch ? switched.status : plannerReal,
-		// oxlint-disable-next-line react-hooks/exhaustive-deps -- the switch's status is its words
-		[midSwitch, switchedText, plannerReal],
-	);
-	let plannerWithheldNow = !midSwitch && realWithheld;
+	let plannerWithheldNow = plannerWithheld(attachment, machineName);
 	let plannerNote = useSettledPlannerStatus(
-		plannerNow,
-		!midSwitch && plannerAttachment.placeholder,
+		plannerReal,
+		plannerAttachment.placeholder,
 		plannerWithheldNow,
-		machineChoice.chosen,
 	);
-	// The choice shows only while the person has a paired machine, live, or the document lists a
-	// teammate's shared one: it appears with their first and goes with their last.
-	let ownsMachine = showsMachineChoice(useLiveMachines(true).machines, machineChoice.state);
-	// Refresh the machine choice when the Planner moves to another machine.
-	let refreshMachine = machineChoice.refresh;
+	// Where the document's session runs, as the strip on Chat's composer and Build plan say it. A
+	// placeholder the room sends after a restart says nothing, as the Planner's own status does.
+	let roomRunner = runner.wire === wire ? runner.runner : undefined;
+	// How far the document's machine has come, only while the room is connected and has said so
+	// since: the light on the composer and on a queued build's card follows nothing older.
+	let livePhase = status === "connected" && runner.wire === wire && runner.current
+		? runner.runner?.phase
+		: undefined;
+	let wake = useMemo(
+		() => wire ? () => wire.ask<ChatWire.Woke>("chat:wake") : undefined,
+		[wire],
+	);
+	let session = useSessionStrip({
+		state: plannerAttachment.placeholder
+			? { kind: "idle" }
+			: plannerSessionState({ planner: attachment, runner: roomRunner }),
+		unheld: !!agent && attachment?.state === "none",
+		document: room,
+		...(wake ? { wake } : {}),
+	});
+	// A build's or investigation's session waits on the same runner: where it stands, in the same words.
+	let placement = useMemo(() => {
+		let state = placementState(roomRunner);
+		return state && sessionStatus(state);
+	}, [roomRunner]);
+	let sessionTone = session.status?.tone;
+	let sessionRuns = attachment?.state === "attached";
+	// The ask ends once the session runs or its machine is ready, and when its strip turns to a
+	// warning or a failure. One made over a strip that already warns (Retry, or a message while new
+	// starts are paused) stands until the session moves on.
+	useEffect(() => {
+		if (asked && (sessionRuns || livePhase === "ready")) setAsks(NO_ASKS);
+	}, [asked, sessionRuns, livePhase]);
+	let sessionFailing = sessionTone === "warning" || sessionTone === "danger";
+	useEffect(() => {
+		if (sessionFailing) setAsks(NO_ASKS);
+	}, [sessionFailing]);
+	useEffect(() => threads.onAsk(thread => askMachine("comment", thread)), [threads, askMachine]);
+	// A saved answer the Planner acts on in a turn of its own asks for the machine too, as the
+	// server's reply to this page alone says; an answer a turn waits for, or a person's card, doesn't.
+	useEffect(
+		() =>
+			wire?.on<Question.Submit.Reply>("question:submit", reply => {
+				if (savedAnswerAsks(reply)) askMachine("decision");
+			}),
+		[wire, askMachine],
+	);
+	// Running or retrying an investigation asks for the machine; a refused run ends its own ask only.
+	useEffect(
+		() =>
+			experiments.onRun((event, attempt) =>
+				event === "asked"
+					? askMachine(`investigation ${attempt}`)
+					: endAsk(`investigation ${attempt}`)
+			),
+		[experiments, askMachine, endAsk],
+	);
+	// A comment sent to chopin lights its reply's edge too, with the same words in the strip.
+	let commentLight = useMachineLight(
+		machineLight({
+			phase: livePhase,
+			tone: sessionTone,
+			arrived: sessionRuns,
+			connected: status === "connected",
+			asked: asks.has("comment"),
+		}),
+	);
+	useEffect(() => threads.lightReply(askedThread, commentLight), [
+		threads,
+		askedThread,
+		commentLight,
+	]);
+	// Read where it runs again when the Planner moves to another machine.
+	let refreshMachine = machinePlacement.refresh;
 	useEffect(() => {
 		refreshMachine();
 	}, [plannerAttachment.planner, refreshMachine]);
-	let build = useBuildPlan({
-		canEdit: effectiveCanEdit && !(archivedAt ?? metadata.archivedAt) && shownConnected,
+	let planBuild = useBuildPlan({
+		canEdit: effectiveCanEdit && !metadata.archivedAt && shownConnected,
 		connected: shownConnected,
 		enabled: profile.implementation,
 		hasContent: hasPlanContent,
-		live: liveBuild,
 		planner: agent,
-		plannerDetached,
-		plannerDisconnected,
 		room,
 		userId,
 		wire,
+		onRefused: () => endAsk("build"),
 	});
+	// Build plan, Retry after a stopped build and building the changes are each the person's ask.
+	let build = {
+		...planBuild,
+		press: () => {
+			askMachine("build");
+			planBuild.press();
+		},
+		rebuild: () => {
+			askMachine("build");
+			planBuild.rebuild();
+		},
+		// Giving up a Build kept until the session runs ends the ask it made.
+		cancel: () => {
+			endAsk("build");
+			return planBuild.cancel();
+		},
+	};
 	let namedBuildBlockers = useMemo(() => buildBlockers(build.snapshot), [build.snapshot]);
+	let planChange = usePlanStateChange(room, build.snapshot, build.reload);
 	let runningBuild = useMemo(() => buildRun(build.snapshot), [build.snapshot]);
 	// Touch has no tooltips, so a phone tap on Build, or on the build slot, says why it can't open.
 	let buildUnavailable = build.look.kind === "plan" && build.look.blocked
@@ -927,18 +1087,34 @@ export function RoomWorkspace(
 		let previous = metadataRef.current;
 		let metadata = newestDocumentMetadata(previous, next);
 		metadataRef.current = metadata;
-		setMetadata(metadata);
+		// Every save the document makes moves its time, and the server says so (`session:channel`)
+		// every few keystrokes. Nothing shows the time: the copies of the metadata (this one, the
+		// host's and the sidebar's) only compare it to keep the newest. So a save renders nothing,
+		// here or there, but every copy still hears the time, or an older copy read in between could
+		// win there later.
+		let shown = !onlyTimeChanged(previous, metadata);
 		let currentRepository = repositoryRef.current;
-		rememberChannel(
-			userId,
-			{ id: room, title: metadata.title, slug: metadata.slug },
-			currentRepository,
-		);
+		if (shown) {
+			setMetadata(metadata);
+			if (metadata.slug !== previous.slug) {
+				// A new name names the document before the address changes to it: a page left the moment
+				// it has would otherwise never record it.
+				let named = documentPath(currentRepository.owner, currentRepository.name, metadata.slug);
+				cachedAt.current = named;
+				cache.at(named);
+			}
+			rememberChannel(
+				userId,
+				{ id: room, title: metadata.title, slug: metadata.slug },
+				currentRepository,
+			);
+		}
 		onDocumentChanged(room, metadata);
 		if (latestMetadataChanged.current) {
 			latestMetadataChanged.current(metadata);
 			return;
 		}
+		if (!shown) return;
 		let previousPath = documentPath(
 			currentRepository.owner,
 			currentRepository.name,
@@ -950,7 +1126,7 @@ export function RoomWorkspace(
 		if (location.pathname !== path) {
 			history.replaceState(history.state, "", `${path}${location.search}${location.hash}`);
 		}
-	}, [onDocumentChanged, room, userId]);
+	}, [cache, onDocumentChanged, room, userId]);
 
 	// Focus alone never routes: only new decisions or new prose re-evaluate the opening.
 	useEffect(() => {
@@ -1063,17 +1239,58 @@ export function RoomWorkspace(
 	}, []);
 	useSectionLinks({ area: documentArea, reveal: showDocument, room, root: contentsRoot });
 
+	// Opened from the Decisions inbox at one card (`?decision=<id>`): the Decisions view, at that
+	// card, once the document's decisions are read. A child has no Decisions view; its card is in
+	// its prose. The address is put back without the card, so a reload opens the document plainly.
+	// The link is read on each navigation while the route's document is this one, matched by its
+	// identity rather than its address, which canonicalizing, a rename or closing a child rewrite in
+	// place: so a link to a card of the document already open opens it too, and one to another
+	// document, which this one may still be drawn under while that one loads, is left to it.
+	let decisionLink = routeDocument?.id === room
+		? new URLSearchParams(location.search).get("decision") ?? undefined
+		: undefined;
+	let decisionsRead = useSyncExternalStore(
+		questions.subscribe,
+		questions.readinessSnapshot,
+		questions.readinessSnapshot,
+	) === "ready";
+	let decisionLinkShown = useRef<number | undefined>(undefined);
+	useEffect(() => {
+		if (!decisionLink || decisionLinkShown.current === navigationRevision || !decisionsRead) {
+			return;
+		}
+		// A root under an open child leaves the child's address to the child.
+		if (presentation.type === "parent-with-child") return;
+		decisionLinkShown.current = navigationRevision;
+		let url = new URL(location.href);
+		url.searchParams.delete("decision");
+		history.replaceState(history.state, "", `${url.pathname}${url.search}${url.hash}`);
+		if (presentation.type !== "child") {
+			showDecision(decisionLink);
+			return;
+		}
+		requestAnimationFrame(() => {
+			let card = documentArea.current?.querySelector<HTMLElement>(
+				`[data-plan-sidecar-questionnaire="${CSS.escape(decisionLink)}"]`,
+			);
+			card?.scrollIntoView({ block: "center" });
+		});
+	}, [decisionLink, decisionsRead, navigationRevision, presentation.type, showDecision]);
+
 	useEffect(() => {
 		setSourceDestination(undefined);
 	}, [room]);
+	// Marked for a moment once Chat shows the message, however many pages it read to reach it; one it
+	// never reaches (taken out) is let go in a while.
+	let [sourceShown, setSourceShown] = useState<number>();
 	useEffect(() => {
 		if (!sourceDestination) return;
 		let token = sourceDestination.token;
 		let timeout = window.setTimeout(() => {
 			setSourceDestination(current => current?.token === token ? undefined : current);
-		}, 3_000);
+		}, sourceShown === token ? 3_000 : 30_000);
 		return () => window.clearTimeout(timeout);
-	}, [sourceDestination]);
+	}, [sourceDestination, sourceShown]);
 
 	useEffect(() => {
 		let previous = priorConversation.current;
@@ -1102,10 +1319,12 @@ export function RoomWorkspace(
 		if (entry && question) showPlan(entry.id, question);
 	};
 
-	let setDesktopChatOpen = (open: boolean) => {
+	// Stable, so the callbacks built on it, which the document hands its decision cards, stay
+	// stable too: one that changed on every render drew every card again whenever the room rendered.
+	let setDesktopChatOpen = useCallback((open: boolean) => {
 		dispatch({ type: "set-desktop-chat", open });
 		if (!open) dispatch({ type: "set-chat", open: false });
-	};
+	}, [dispatch]);
 
 	let showSource = useCallback((destination: SourceDestination) => {
 		setSourceDestination({ ...destination, token: ++sourceToken.current });
@@ -1184,6 +1403,17 @@ export function RoomWorkspace(
 			throw new Error(JOB_RETRY_FAILED);
 		}
 	};
+	/**
+	 * Set the document's OS, as the composer's OS chip asks: the room hears it back, so the chip shows
+	 * what the server holds, and a refusal leaves it as it was.
+	 */
+	let chooseOs = (os: RunnerOs) => {
+		void fetch(`/api/documents/${encodeURIComponent(room)}/needs`, {
+			method: "PUT",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ os }),
+		}).catch(() => {});
+	};
 	let showCard = (link: CardLink) => {
 		let thread = conversation.state?.threads.find(item => item.id === link.threadId);
 		let entry = thread?.questionnaireId
@@ -1254,14 +1484,8 @@ export function RoomWorkspace(
 		requestAnimationFrame(() => researchLauncher.reveal());
 	};
 
-	useEffect(() => {
-		let editable = canEdit && !archivedAt;
-		latestCanEdit.current = editable;
-		latestCanManage.current = canManage;
-		setEffectiveCanEdit(editable);
-		setEffectiveCanManage(canManage);
-	}, [archivedAt, canEdit, canManage, room]);
-
+	// The host's copy of the metadata can be older than the room's own, which the socket keeps: the
+	// newer one is shown, and says whether the document is archived. A save moves only the time.
 	useEffect(() => {
 		let next: WorkspaceMetadata = {
 			archivedAt,
@@ -1272,10 +1496,19 @@ export function RoomWorkspace(
 			slug,
 			updatedAt,
 		};
-		next = newestDocumentMetadata(metadataRef.current, next);
+		let previous = metadataRef.current;
+		next = newestDocumentMetadata(previous, next);
 		metadataRef.current = next;
-		setMetadata(next);
+		if (!onlyTimeChanged(previous, next)) setMetadata(next);
 	}, [archivedAt, description, descriptionRevision, fullWidth, label, room, slug, updatedAt]);
+
+	useEffect(() => {
+		let editable = canEdit && !metadataRef.current.archivedAt;
+		latestCanEdit.current = editable;
+		latestCanManage.current = canManage;
+		setEffectiveCanEdit(editable);
+		setEffectiveCanManage(canManage);
+	}, [archivedAt, canEdit, canManage, room]);
 	// The switch moves when pressed; the server's answer, and every reader's, follow its broadcast.
 	let [widthChoice, setWidthChoice] = useState<{ room: string; full: boolean; request: number }>();
 	let widthRequests = useRef(0);
@@ -1313,11 +1546,11 @@ export function RoomWorkspace(
 		cardMeta.listen(undefined);
 		setOutage(undefined);
 		let plannerView: PlannerView = "unknown";
-		let socket = new Wire({
-			channelId: room,
+		let callbacks: WireCallbacks = {
 			onAuthenticationRequired: () => location.reload(),
 			onOutage: setOutage,
 			onDeleted: by => {
+				cache.refuse();
 				setDeleted(true);
 				onDocumentDeleted(room, by);
 			},
@@ -1325,11 +1558,20 @@ export function RoomWorkspace(
 				if (next === "connected") {
 					conversationStore.reset();
 					cardMeta.listen(undefined);
+					setConnectionGeneration(generation => generation + 1);
 				}
 				if (next === "reconnecting") plannerView = plannerConnectionLost(plannerView);
+				// Refused: this reader may no longer read the document, so its copy goes.
+				if (next === "denied") {
+					cache.refuse();
+					setRefusedRoom(room);
+				}
 				setStatus(next);
 			},
-		});
+		};
+		// The page may have opened this document's connection as it started; what arrived on it waits
+		// for the effect below.
+		let socket = adoptEarlyRoom(room, callbacks) ?? new Wire({ channelId: room, ...callbacks });
 		setWire(socket);
 
 		let off = [
@@ -1352,6 +1594,7 @@ export function RoomWorkspace(
 					transcription: frame.transcription,
 				});
 				setResearchExecution(frame.webResearch === true);
+				setRunner(state => state.wire === socket ? { ...state, current: false } : state);
 				updateMetadata(frame);
 				if (accessChanged) onRepositoryAccessChanged();
 			}),
@@ -1381,6 +1624,10 @@ export function RoomWorkspace(
 					heard: nextReading(),
 				});
 			}),
+			socket.on<Session.Runner>(
+				"session:runner",
+				frame => setRunner({ wire: socket, runner: frame, current: true }),
+			),
 			socket.on<ManagedAccess>("session:access", frame => {
 				latestCanEdit.current = frame.canEdit;
 				latestCanManage.current = frame.canManage;
@@ -1402,6 +1649,7 @@ export function RoomWorkspace(
 			setWire(undefined);
 		};
 	}, [
+		cache,
 		handle,
 		onDocumentDeleted,
 		onRepositoryAccessChanged,
@@ -1416,21 +1664,10 @@ export function RoomWorkspace(
 		updateMetadata,
 	]);
 
-	let workspaceArchivedAt = archivedAt ?? metadata.archivedAt;
+	let workspaceArchivedAt = metadata.archivedAt;
 	let workspaceCanEdit = effectiveCanEdit && !workspaceArchivedAt;
-	// The machine button is drawn in the title bar beside Build plan, and in a phone's top bar
-	// unless an open child has taken that bar over; only a person with a machine choice has one.
-	// A lost connection hides the button without changing where the Planner's state is told:
-	// the connection banner speaks for the connection meanwhile.
-	let machineSlot = ownsMachine && machineChoice.state && workspaceCanEdit
-		? machineChoice
-		: undefined;
 	let titleBuildShown = profile.implementation
 		&& (presentation.type !== "parent-with-child" || phone);
-	let hasMachineButton = !!machineSlot
-		&& (phone
-			? !(presentation.type === "parent-with-child" && planVisible)
-			: titleBuildShown);
 	let chatShowsBanner = profile.chat && workspacePresentation.chatVisible;
 	// A lost connection is drawn once, by the offline bar: over Chat's transcript while Chat is on
 	// screen, else at the top of the document; the Planner's state is spoken from the same place and
@@ -1442,34 +1679,27 @@ export function RoomWorkspace(
 		synced: planState.synced,
 		unsaved: planState.unsaved ?? false,
 		transcript: profile.chat ? transcriptFacts : NO_TRANSCRIPT,
-		planner: profile.chat ? plannerForBanner(plannerNote, hasMachineButton) : undefined,
-		// Only the machine's own word on this socket is a return; a status that is withheld, hidden
-		// by the machine button or from another socket is not.
-		plannerAttached: profile.chat && !midSwitch && attachment?.state === "attached",
+		// With a pool, a Planner that runs nowhere is one whose runner was released, idle: its next turn
+		// takes another, so there is nothing to tell.
+		planner: profile.chat
+			? plannerForBanner(
+				spokenPlanner(plannerNote, session.status),
+				runner.wire === wire && !!runner.runner,
+			)
+			: undefined,
+		// Only the machine's own word on this socket is a return; a status that is withheld or from
+		// another socket is not.
+		plannerAttached: profile.chat && attachment?.state === "attached",
 		lostEdits: planState.lost ?? 0,
 		plannerHeld: plannerWithheldNow,
-		plannerMove: machineChoice.moves,
 		reconnect: () => wire?.reconnect(),
 	});
-	// Only the viewer's own machine is told to run something; another's owner is asked to.
-	let ownMachine = !!attachment && "login" in attachment
-		&& attachment.login.toLowerCase() === handle.toLowerCase();
-	// The menu lists the machines and Add machine already, so no machine at all needs no steps there.
-	let menuFix = plannerNote?.kind === "none"
-		? undefined
-		: machineFix(plannerNote, { mine: ownMachine, choose: hasMachineButton, place: "menu" });
-	let noteFix = machineFix(plannerNote, {
-		mine: ownMachine,
-		choose: hasMachineButton,
-		place: "note",
-	});
+	let noteFix = machineFix(plannerNote);
 	// Where the Planner is, for the composer's model pill to wait for its models or say why it can't:
 	// read from the room's word alone, so it holds before the machine is named, and says nothing
 	// before the room's first word.
 	let plannerPlace: PlannerPlace | undefined = !agent
 		? undefined
-		: midSwitch
-		? "starting"
 		: !attachment
 		? undefined
 		: attachment.state === "attached"
@@ -1481,10 +1711,7 @@ export function RoomWorkspace(
 		: attachment.state === "disconnected"
 		? "away"
 		: "none";
-	// Mid-switch the old machine's attachment is not chopin's state: it is connecting to the new one.
-	let presence = agent
-		? plannerPresence(midSwitch ? undefined : attachment, plannerNote)
-		: undefined;
+	let presence = agent ? plannerPresence(attachment, plannerNote) : undefined;
 	useTitlingReport({
 		wire: workspaceCanEdit ? wire : undefined,
 		room,
@@ -1504,7 +1731,13 @@ export function RoomWorkspace(
 		if (opensEditing({ empty: planState.empty })) setEditing(true);
 	}, [arrived, planState.synced, planState.empty]);
 	// A failed open says so instead; the lines would otherwise pulse beside it indefinitely.
-	let loading = !arrived && !planState.failed;
+	// A copy kept from an earlier visit is the document, readable, while the server is asked.
+	let loading = !arrived && !planState.failed && !planState.restored;
+	// The first screen drawn from that copy stands in until the editor shows it, in the same frame.
+	useLayoutEffect(() => {
+		if (!loading) hideFirstScreen(room);
+	}, [loading, room]);
+	useEffect(() => () => hideFirstScreen(room), [room]);
 	// A child on a phone borrows its parent's tab bar (see child-phone-chrome.ts).
 	let childChrome = useContext(ChildPhoneChromeContext);
 	// Where this room's title goes when it is an open child, and where its own child's goes.
@@ -1577,6 +1810,9 @@ export function RoomWorkspace(
 		}),
 		[formatDock, planVisible, reportChildEdit],
 	);
+	// Last of this room's effects, and after its children's, so a connection opened as the page
+	// started hands what arrived on it to every listener it has by then, in order.
+	useEffect(() => wire?.release(), [wire]);
 	let investigationsEditable = !!workspaceCanEdit && shownConnected;
 	// Read through a ref so the editor keeps one stable set of resources while people come and go.
 	let pageRequest = useRef(0);
@@ -1609,10 +1845,10 @@ export function RoomWorkspace(
 				await experiments.action("", "", { id, brief });
 				await experiments.action(id, "run", {});
 			},
-			spikeUnavailable: () =>
-				summarizeMachines(machineStore.snapshot().machines ?? []).connected > 0
-					? undefined
-					: "No paired machine is online",
+			spikeUnavailable: () => {
+				let live = livePool.snapshot();
+				return live.loaded && !live.pool ? "This Chopin server has no pool" : undefined;
+			},
 			people,
 			openPage: async questionnaireId => {
 				let { presentation, wire } = exploreState.current;
@@ -1629,7 +1865,7 @@ export function RoomWorkspace(
 				latestSelectDestination.current("plan");
 				presentation.onChildOpen?.(reply.childId);
 			},
-			subscribe: listener => machineStore.watch(listener),
+			subscribe: listener => livePool.watch(listener),
 		};
 	}, [experiments, profile.research, research, workspaceCanEdit]);
 	let investigations = useMemo<InvestigationResources>(() => ({
@@ -1640,6 +1876,7 @@ export function RoomWorkspace(
 			<InvestigationReference
 				store={experiments}
 				id={id}
+				placement={placement}
 				userId={userId}
 				canEdit={investigationsEditable}
 				locked={implementation.locked}
@@ -1664,6 +1901,7 @@ export function RoomWorkspace(
 		implementation.locked,
 		onResearchChildOpen,
 		room,
+		placement,
 	]);
 	let experimentResources = useMemo<ExperimentResources>(() => ({
 		subscribe: experiments.subscribe,
@@ -1763,9 +2001,7 @@ export function RoomWorkspace(
 		threadState.threads.filter(item => item.thread.status === "accepted" && !item.applied).length;
 	// The threads a phone's list of comments can show: open, with a passage left to stand on.
 	let openComments =
-		threadState.threads.filter(item =>
-			item.thread.status === "open" && !item.orphaned && !item.drifted
-		).length;
+		threadState.threads.filter(item => item.thread.status === "open" && !item.drifted).length;
 
 	// A connection that outlasts a blip is said once, at the top of the document's content, where
 	// Chat is not on screen to say it at its composer.
@@ -1777,10 +2013,13 @@ export function RoomWorkspace(
 			{!!planState.lost && planState.lost !== lostSeen && (
 				<LostEditsNotice onDismiss={() => setLostSeen(planState.lost ?? 0)} />
 			)}
+			{planState.paused && <SavingPausedNotice />}
 			{/* Apart from PlanStatus, which would announce its end as "Reconnected". */}
 			{planState.refused && <UndoRefusedNotice reason={planState.refused.reason} />}
+			{planState.tooLarge && <PasteTooLargeNotice />}
 			<span aria-atomic="true" aria-live="polite" className="sr-only" role="status">
 				{planState.refused && `Can't undo. ${UNDO_REFUSALS[planState.refused.reason]}`}
+				{planState.tooLarge && `Can't paste. ${PASTE_TOO_LARGE}`}
 			</span>
 			<PlanStatus
 				connection={status === "deleted" ? "closed" : treatAsConnected ? undefined : status}
@@ -1792,6 +2031,7 @@ export function RoomWorkspace(
 	let plan = (
 		<GitHubReferencesProvider value={githubReferences}>
 			<PlanEditor
+				cache={cache}
 				experiments={experimentResources}
 				investigations={profile.research ? investigations : undefined}
 				cardMeta={cardMeta}
@@ -1804,7 +2044,11 @@ export function RoomWorkspace(
 				commentPlanner={agent && !plannerDetached}
 				commentPresentation={mode === "split" ? "popover" : "sheet"}
 				connection={status === "deleted" ? "closed" : status}
-				key={workspaceArchivedAt ? "archived" : "active"}
+				connectionGeneration={connectionGeneration}
+				// A copy shown before a refusal goes with it: the editor is built again, without it.
+				key={`${workspaceArchivedAt ? "archived" : "active"}${
+					refusedRoom === room && !arrived ? ":refused" : ""
+				}`}
 				disclosureMotion={motionContract("collapse")}
 				editMode={editMode}
 				formatDock={docked ? childRoom ? childChrome?.formatDock : formatDock : undefined}
@@ -1899,11 +2143,6 @@ export function RoomWorkspace(
 			)}
 		</div>
 	);
-	// It goes with a lost connection, but not while a restart is quiet: the page says nothing then,
-	// and a button that came and went would be something.
-	let machinePicker = status === "connected" || (!!wire?.restarting && treatAsConnected)
-		? machineSlot
-		: undefined;
 	// Who may delete it for good: its creator while they can write, or a repository admin. A child
 	// goes with its parent and has no Delete of its own.
 	let canDelete = effectiveCanManage && !!createdBy
@@ -2068,9 +2307,6 @@ export function RoomWorkspace(
 				blockers={namedBuildBlockers}
 				onBlockerSelect={showNamedBuildBlocker}
 				build={build}
-				documentURL={new URL(documentPath(repository.owner, repository.name, slug), location.origin)
-					.href}
-				machineOffline={offlineChoice(machineChoice.state)}
 				canEdit={!!workspaceCanEdit && shownConnected}
 				compact={mode !== "split"}
 				hot={buildHover === "tab"}
@@ -2081,17 +2317,22 @@ export function RoomWorkspace(
 				tabReady={build.tabReady}
 			/>
 		);
-	// The machine button sits just left of Build plan or the decisions capsule, whichever shows. A
-	// phone's is in its top bar instead.
+	// A draft plan says so beside Build plan, with a member's Mark ready; a ready one only while
+	// nothing is built yet. A phone reads it in Build.
+	let planMark = build.snapshot?.planState;
+	let planLook = planMark && build.snapshot && !phone
+		? planStateLook(
+			planMark,
+			build.snapshot.planRevision,
+			Date.now(),
+			!!workspaceCanEdit && shownConnected,
+		)
+		: undefined;
+	let planHeader = planLook && (planLook.state === "draft" || build.look.kind === "plan")
+		&& <PlanStateHeader look={planLook} onAction={planChange.request} />;
 	let titleBuild = buildSlot && (
 		<>
-			{!phone && machinePicker && (
-				<MachineButton
-					choice={machinePicker}
-					fix={menuFix}
-					planner={plannerNote}
-				/>
-			)}
+			{planHeader}
 			{buildSlot}
 		</>
 	);
@@ -2127,13 +2368,38 @@ export function RoomWorkspace(
 								// Only while Chat is on screen: off screen it is still mounted, and the document draws
 								// the offline bar at its top, so a second one in hidden Chat would be a second bar.
 								banner={chatShowsBanner ? banner : undefined}
-								machine={{
-									presence,
-									fix: noteFix,
-									...(hasMachineButton ? { choose: openMachinePicker } : {}),
-								}}
+								machine={{ presence, fix: noteFix }}
+								session={agent && session.status
+									? {
+										status: session.status,
+										retryDisabled: session.retryDisabled,
+										...(session.retry
+											? {
+												onRetry: () => {
+													askMachine("retry");
+													session.retry!();
+												},
+											}
+											: {}),
+										onRefused: session.refused,
+									}
+									: agent
+									? { onRefused: session.refused }
+									: undefined}
 								plannerPlace={plannerPlace}
+								runner={runner.wire === wire && runner.runner
+									? {
+										os: runner.runner.os,
+										fixed: !!runner.runner.fixed,
+										phase: livePhase,
+										asked,
+										onChooseOs: chooseOs,
+										onNewDocument: os => requestNewDocument({ repositoryId: repository.id, os }),
+									}
+									: undefined}
 								onTranscript={setTranscriptFacts}
+								onAsk={askChat}
+								onAskEnded={endChatAsk}
 								focus={presentation.type === "parent-with-child" ? presentation.childId : undefined}
 								onOpenChild={presentation.onChildOpen}
 								connected={status === "connected"}
@@ -2149,6 +2415,7 @@ export function RoomWorkspace(
 									? "You have read-only access to this document."
 									: undefined}
 								build={runningBuild}
+								placement={placement}
 								onShowBuild={() => selectDestination("build")}
 								onResearch={researchEnabled ? startResearch : undefined}
 								onShowResearch={showResearchDraft}
@@ -2160,6 +2427,7 @@ export function RoomWorkspace(
 								onRetryAnalysis={retryAnalysis}
 								onRetryJob={retryJob}
 								sourceDestination={sourceDestination}
+								onSourceShown={setSourceShown}
 								researchOffers={researchEnabled && conversation.enabled
 									? {
 										links: researchLinks.links,
@@ -2221,9 +2489,6 @@ export function RoomWorkspace(
 										editing={titleEdit}
 										editingDocument={!childOpen && !!barEdit?.editing}
 										label={metadata.title}
-										machine={machinePicker}
-										planner={plannerNote}
-										fix={menuFix}
 										members={members}
 										onAction={action => onDocumentAction(room, action)}
 										onComments={() => {
@@ -2254,7 +2519,7 @@ export function RoomWorkspace(
 											channelId={room}
 											key={`${room}:${viewedVersion.id}`}
 											onBack={() => setViewedVersion(undefined)}
-											{...(effectiveCanEdit && !archivedAt
+											{...(effectiveCanEdit && !metadata.archivedAt
 												? {
 													onRestored: () => {
 														setViewedVersion(undefined);
@@ -2338,8 +2603,16 @@ export function RoomWorkspace(
 							<BuildView
 								active={workspacePresentation.documentVisible && view === "build"}
 								build={build}
+								placement={placement}
+								runner={{
+									phase: livePhase,
+									connected: status === "connected",
+									...(build.requested ? { requested: build.requested } : {}),
+								}}
 								canEdit={!!workspaceCanEdit && shownConnected}
 								comments={acceptedComments}
+								onPlanAction={planChange.request}
+								onPlanExplain={phone ? explainBuild : undefined}
 								onShowDocument={() => selectDestination("plan")}
 								room={room}
 								userId={userId}
@@ -2379,6 +2652,7 @@ export function RoomWorkspace(
 						unanswered={unanswered}
 						view={view}
 					/>
+					{planChange.dialog}
 				</ChildTitleContext.Provider>
 			</ChildPhoneChromeContext.Provider>
 		</DecisionContexts>,

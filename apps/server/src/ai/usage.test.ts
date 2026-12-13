@@ -13,6 +13,7 @@ import { aiProxy } from "./proxy";
 import { githubSignIn, registerAiRoutes } from "./routes";
 import { AiUsage } from "./usage";
 import { sentRequestsContract } from "./usage-contract";
+import { storedMachineMay } from "../testing/machine-may";
 
 import type { AiProviderGrant } from "@chopin/protocol/ai-credentials";
 import type { AiUsageSummary } from "@chopin/protocol/ai-usage";
@@ -111,12 +112,8 @@ async function setup(
 		admission: new Admission(config, github, () => now.getTime()),
 		sessions,
 		machines: new Machines(storage, clock, {
-			origin: ORIGIN,
-			clientId: "client-id",
 			key: new Uint8Array(32).fill(9),
-			refresh: async () => grant("ghu_machine"),
 		}),
-		pairings: {},
 		clock,
 	};
 	let next = 0;
@@ -129,6 +126,7 @@ async function setup(
 	let held = lease;
 	let credentials = new AiCredentials({
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		key: config.encryptionKey,
 		origin: ORIGIN,
 		clock,
@@ -389,12 +387,12 @@ describe("AI usage", () => {
 			expect(answered.status).toBe(200);
 			await answered.text();
 			let [ended] = await world.settled(world.usage.ids);
-			expect(ended).toMatchObject({
+			expect(ended).toEqual(expect.objectContaining({
 				outcome: "ok",
 				status: 200,
-				tokens: { input: 123, output: 9 },
+				tokens: expect.objectContaining({ input: 123, output: 9 }),
 				completedAt: world.clock(),
-			});
+			}));
 			expect(tries).toBe(3);
 			expect(waits).toEqual([1, 2]);
 

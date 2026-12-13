@@ -1,6 +1,7 @@
 import { AI_LAUNCH_HEADER, AI_PROXY_PATH, isAiProvider } from "@chopin/protocol/ai-credentials";
 
-import { COPILOT_MODEL_API } from "./copilot";
+import { CredentialKeyUnavailable } from "../auth/sealing";
+import { COPILOT_MODEL_API, copilotRefusal } from "./copilot";
 import { modelCatalog } from "./model-catalog";
 
 import type { AiProvider } from "@chopin/protocol/ai-credentials";
@@ -128,12 +129,12 @@ const ROUTES: Record<AiProvider, Array<{ methods: readonly string[]; path: RegEx
 		{ methods: ["GET"], path: /^\/models$/ },
 		{ methods: ["POST"], path: new RegExp(`^/models/${SEGMENT}/policy$`) },
 		{ methods: ["POST"], path: /^\/(?:chat\/completions|responses|embeddings)$/ },
-		{ methods: ["POST"], path: /^\/v1\/(?:messages(?:\/count_tokens)?|systemone)$/ },
+		{ methods: ["POST"], path: /^\/v1\/(?:messages(?:\/count_tokens)?|systemone|decisions)$/ },
 	],
 	openai: [
 		{ methods: ["GET"], path: new RegExp(`^/v1/models(?:/${SEGMENT})?$`) },
 		{ methods: ["GET", "POST"], path: new RegExp(`^/v1/responses(?:/${SEGMENT}){0,2}$`) },
-		{ methods: ["POST"], path: /^\/v1\/(?:chat\/completions|completions|embeddings)$/ },
+		{ methods: ["POST"], path: /^\/v1\/(?:chat\/completions|completions|embeddings|decisions)$/ },
 	],
 	anthropic: [
 		{ methods: ["GET"], path: new RegExp(`^/v1/models(?:/${SEGMENT})?$`) },
@@ -263,7 +264,8 @@ const REFUSALS: Record<AiRefusal, { status: number; message: string }> = {
 	},
 	"copilot-unavailable": {
 		status: 502,
-		message: "GitHub can't give a Copilot token now. Try again in a moment.",
+		message:
+			"Chopin couldn't check your Copilot access with GitHub Copilot now. Try again in a moment.",
 	},
 	"sign-in-ended": {
 		status: 403,
@@ -285,6 +287,11 @@ const REFUSALS: Record<AiRefusal, { status: number; message: string }> = {
 	"catalog-only": {
 		status: 403,
 		message: "This launch only lists models. Send model requests on a session's own launch.",
+	},
+	"account-changed": {
+		status: 410,
+		message:
+			"This launch lists the models of an account connected in Chopin before it was replaced or removed. List them through the next catalog launch.",
 	},
 };
 
@@ -311,6 +318,20 @@ export type AiProxyOptions = {
 	 */
 	usage?: AiUsage;
 };
+
+/**
+ * The answer when an account's credentials can't be read now, because Key Vault isn't answering:
+ * they may well be good, so the request is to be sent again, not taken as refused. Rethrows anything
+ * else.
+ */
+function unreadable(err: unknown): Response {
+	if (!(err instanceof CredentialKeyUnavailable)) throw err;
+	return failure(
+		503,
+		"Chopin can't read this account's credentials now, so the request wasn't sent. Send it again in a moment.",
+		"credential-unavailable",
+	);
+}
 
 function failure(status: number, message: string, code: string): Response {
 	return Response.json({ error: { message, type: "chopin_proxy", code } }, {
@@ -596,7 +617,8 @@ function scrubbed(body: ReadableStream<Uint8Array>, secret: string): ReadableStr
  * code, never its reason phrase, and only allow-listed headers; a credential the provider echoes
  * is taken out of them and the body, a body the proxy can't decode is refused, and so is an answer
  * a header Chopin adds would carry the credential in. A 401 that says the key itself is invalid
- * marks that key so no later launch is given it. `/api/v1/ai/models.dev/api.json` serves the
+ * marks that key so no later launch is given it, and Copilot refusing a GitHub token or its account
+ * has its answer about that token asked again. `/api/v1/ai/models.dev/api.json` serves the
  * public model catalog, held for ten minutes, to a request carrying a live launch's credential
  * alone, and is fetched with no credential, so a placeholder in its query or another header, and a
  * query field that can't be decoded, is refused.
@@ -702,7 +724,12 @@ export function aiProxy(options: AiProxyOptions) {
 		if (standInDropped(request, dropped)) return droppedStandIn();
 		let launchToken = request.headers.get(AI_LAUNCH_HEADER)?.trim() || undefined;
 		let listing = request.method === "GET" && LISTS[provider].test(path);
-		let checked = await options.credentials.authorize(key, provider, launchToken, listing);
+		let checked: Awaited<ReturnType<typeof options.credentials.authorize>>;
+		try {
+			checked = await options.credentials.authorize(key, provider, launchToken, listing);
+		} catch (err) {
+			return unreadable(err);
+		}
 		if ("refused" in checked) return refused(checked.refused);
 		let body = request.method === "GET" ? undefined : await boundedBody(request);
 		if (body === undefined && request.method !== "GET") {
@@ -755,8 +782,10 @@ export function aiProxy(options: AiProxyOptions) {
 		}, request.signal).catch((err: unknown) => {
 			// A final check that failed before the transport took the request sent nothing.
 			if (!taken) attempt?.unsent("unchecked");
+			if (!taken) return unreadable(err);
 			throw err;
 		});
+		if (handed instanceof Response) return handed;
 		if ("refused" in handed) {
 			attempt?.unsent(handed.refused);
 			return refused(handed.refused);
@@ -782,6 +811,10 @@ export function aiProxy(options: AiProxyOptions) {
 				`${provider} answered in an encoding Chopin can't read to take the key out of.`,
 				"upstream-encoding",
 			);
+		}
+		// Copilot refusing the token or the account has its answer about the token asked again.
+		if (provider === "github-copilot" && copilotRefusal(upstream)) {
+			options.credentials.copilotRefused(secret, upstream.status);
 		}
 		let refusal = KEY_REFUSED[provider];
 		if (upstream.status === 401 && refusal) {

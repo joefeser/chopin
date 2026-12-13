@@ -5,8 +5,15 @@ import { lazy, Suspense, useEffect, useState } from "react";
 
 import * as Api from "./api";
 import { actorResolutionNeeded } from "./active-actor";
+import { withEarlyRoom } from "./early-start";
 import { HostedApp, HostedFailure, HostedLoading, hostedRoute } from "./hosted";
 import { clearRepositoryCache } from "./repository-cache";
+
+// A document this reader opened before draws its first screen from this browser's copy at once.
+let firstScreen = hostedRoute(location.pathname).page === "document"
+	? import("./first-screen")
+	: undefined;
+void firstScreen?.then(screen => screen.begin(location.pathname), () => {});
 
 let loadHostedLogin = () => import("./hosted-login");
 let HostedLogin = lazy(() => loadHostedLogin().then(module => ({ default: module.HostedLogin })));
@@ -25,12 +32,16 @@ export function App() {
 		// a second round trip; it stays out of the initial bundle.
 		void loadHostedLogin().catch(() => {});
 		Api.session().then(value => {
+			let user = value.user;
 			// The picture GitHub's API returned at sign-in is every face for this person's.
-			if (value.user) {
-				rememberAvatars([{ login: value.user.login, avatarUrl: value.user.avatarUrl }]);
-			}
+			if (user) {
+				rememberAvatars([{ login: user.login, avatarUrl: user.avatarUrl }]);
+				withEarlyRoom(early => early.signedIn(user.id));
+			} else withEarlyRoom(early => early.dropEarlyRoom());
+			void firstScreen?.then(screen => screen.signedIn(user?.id), () => {});
 			if (active) setSession(value);
 		}, reason => {
+			withEarlyRoom(early => early.dropEarlyRoom());
 			if (active) setError(reason);
 		});
 		return () => {
@@ -85,14 +96,24 @@ export function App() {
 			<Suspense fallback={<HostedLoading />}>
 				{session.auth === "local"
 					? <LocalLogin />
-					: <HostedLogin offline={session.auth === "offline"} />}
+					: (
+						<HostedLogin
+							offline={session.auth === "offline"}
+							{...(session.signInAgain ? { signInAgain: session.signInAgain } : {})}
+						/>
+					)}
 			</Suspense>
 		);
 	}
-	// Signed in, /machines is a page inside the navigation like any other (hosted.tsx).
+	// Signed in, /runners is a page inside the navigation like any other (hosted.tsx).
 	return (
 		<FacePhotos.Provider value={session.auth !== "offline"}>
-			<HostedApp agent={session.agent} user={session.user} />
+			<HostedApp
+				agent={session.agent}
+				connectedApps={!session.auth}
+				signOutEverywhere={!session.auth}
+				user={session.user}
+			/>
 		</FacePhotos.Provider>
 	);
 }

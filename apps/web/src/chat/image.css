@@ -11,6 +11,13 @@
 
 .chat-image {
 	--image-edge: var(--color-button-outline-edge);
+	/* The frame's width, which the caption under it shares. */
+	--chat-image-stage-size: min(100%, calc(var(--image-box, 360px) + var(--edge-width) * 2));
+	/*
+	 * The width the frame and its caption are centred in: the frame's, or a short line's where the
+	 * frame is narrower than one, so a caption under the smallest picture is still a readable line.
+	 */
+	--chat-image-track: max(var(--chat-image-stage-size), min(100%, 10rem));
 	position: relative;
 	display: flex;
 	flex-direction: column;
@@ -21,23 +28,29 @@
 
 /*
  * An image of a known shape is drawn at it, inside Slack's 480 by 360 and never larger than it is.
- * Only the frame takes its size, so the name above and the caption below keep the message's width.
+ * Only the frame takes its size, so the name above keeps the message's width; the caption below is
+ * centred under the frame.
  */
 /* The stage is the image's own box: its frame, and its toolbar over it. */
 .chat-image-stage {
 	position: relative;
 	container: chat-image / inline-size;
-	inline-size: min(100%, calc(360px + var(--edge-width) * 2));
+	inline-size: var(--chat-image-stage-size);
 	max-inline-size: 100%;
+	margin-inline-start: var(--chat-image-frame-offset, 0px);
 }
 
-.chat-image[data-sized] .chat-image-stage {
-	inline-size: min(100%, calc(var(--image-box, 360px) + var(--edge-width) * 2));
+/* A frame narrower than its caption's line is centred over that line. */
+.chat-image:has(> .chat-image-text) {
+	--chat-image-frame-offset: calc((var(--chat-image-track) - var(--chat-image-stage-size)) / 2);
 }
 
 /* A placeholder is never too small to say what happened, however small the image was. */
-.chat-image[data-load="broken"] .chat-image-stage {
-	min-inline-size: min(100%, 160px);
+.chat-image[data-load="broken"] {
+	--chat-image-stage-size: max(
+		min(100%, 160px),
+		min(100%, calc(var(--image-box, 360px) + var(--edge-width) * 2))
+	);
 }
 
 .chat-image[data-load="broken"] [data-slot="image-preview"] {
@@ -158,13 +171,49 @@
 	visibility: hidden;
 }
 
-/* An image narrower than its toolbar keeps the toolbar beside it, so it never covers the picture. */
-@container chat-image (max-width: 160px) {
-	.chat-image-actions-slot {
-		inset-block-start: 0;
-		inset-inline-start: calc(100% + var(--spacing) * 2);
-		inset-inline-end: auto;
-	}
+/*
+ * Where the toolbar fits is read from what is drawn (`useToolbarPlace` in `image.tsx`). Beside a
+ * small frame with no caption, where the message has room, it stands beside the picture rather than
+ * over it.
+ */
+.chat-image[data-toolbar="beside"] .chat-image-actions-slot {
+	inset-block-start: 0;
+	inset-inline-start: calc(100% + var(--chat-image-toolbar-gap, var(--spacing) * 2));
+	inset-inline-end: auto;
+}
+
+/*
+ * Anywhere else it fits on neither the picture nor beside it (a small captioned picture, a narrow
+ * message, large text), it takes a row of its own under the picture and its caption: centred on a
+ * captioned one, wrapping within the message, so it covers nothing and every action stays in reach.
+ * The frame then stands in the picture's row by itself.
+ */
+.chat-image[data-toolbar="row"] .chat-image-stage {
+	display: contents;
+}
+
+.chat-image[data-toolbar="row"] .chat-image-frame {
+	inline-size: var(--chat-image-stage-size);
+	margin-inline-start: var(--chat-image-frame-offset, 0px);
+}
+
+.chat-image[data-toolbar="row"] .chat-image-actions-slot {
+	position: static;
+	order: 1;
+	display: flex;
+	justify-content: start;
+	inline-size: 100%;
+	margin-block-start: var(--spacing);
+}
+
+.chat-image[data-toolbar="row"]:has(> .chat-image-text) .chat-image-actions-slot {
+	justify-content: center;
+	inline-size: var(--chat-image-track);
+}
+
+.chat-image[data-toolbar="row"] [data-slot="image-actions"] {
+	flex-wrap: wrap;
+	max-inline-size: 100%;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -192,12 +241,15 @@
 	color: var(--color-text-secondary);
 }
 
+/*
+ * The caption (the shared `caption` utility) is centred under the frame: no wider than the frame or
+ * the caption's measure, and never narrower than a short line, however small the image.
+ */
 .chat-image-text {
-	margin-block-start: calc(var(--spacing) * 1.5);
-	overflow-wrap: anywhere;
-	color: var(--color-text-tertiary);
-	font-size: var(--text-xs);
-	line-height: var(--text-xs--line-height);
+	--chat-image-caption-size: min(var(--chat-image-track), var(--caption-measure));
+	inline-size: var(--chat-image-caption-size);
+	margin-block-start: calc(var(--spacing) * 2);
+	margin-inline: calc((var(--chat-image-track) - var(--chat-image-caption-size)) / 2) 0;
 }
 
 /* Several images: Slack's grid of two, three (one tall beside two) or four, 4px apart. */

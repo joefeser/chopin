@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import * as Question from "@chopin/question";
+import type { Question as Wire } from "@chopin/protocol";
 
 import { serverInstruction } from "../chat/server-instruction";
 import * as Chat from "../chat/service";
@@ -7,8 +8,9 @@ import * as Room from "../plan/room";
 import * as Service from "../plan/service";
 import * as Rooms from "../rooms";
 import { openPlan } from "../testing/plan";
+import { harness } from "../chat/job-harness.test-fixtures";
 
-import { answerInstruction, answerTurns } from "./answer-turns";
+import { answerInstruction, answerTurns, SAVER_TTL_MS } from "./answer-turns";
 import * as Questions from "./service";
 import * as Store from "./store";
 import { member } from "./text-response.test-fixtures";
@@ -17,6 +19,7 @@ import type { Instruction, ServerInstructionDeps } from "../chat/server-instruct
 import type { Config } from "../config";
 import type { Plan } from "../plan/service";
 import type { DecisionAnswerStore } from "../storage/port";
+import type { Saver } from "./answer-turns";
 
 let plans: Plan[] = [];
 let cleanups: Array<() => void> = [];
@@ -34,12 +37,17 @@ const SOURCE = "# Login plan\n\n## Strip rule\n\nA short password has a strip no
 
 async function opened() {
 	let told: Array<[string, number]> = [];
+	/** Who each Save reported as its saver, in the order `told` heard them. */
+	let savers: Saver[] = [];
+	/** What each Save's reply told its page: whether the Planner acts on it in a turn of its own. */
+	let turns: Array<[string, boolean | undefined]> = [];
 	// `restart` replaces `plan`, so every helper reads it from here.
-	let context = { ...await openPlan(SOURCE), told };
+	let context = { ...await openPlan(SOURCE), told, savers, turns };
 	plans.push(context.plan);
 	/** Select an option, or write an answer, then Save it as `handle`. */
 	async function save(id: string, answer: { option: number } | { text: string }, handle = "ana") {
 		let actor = member(handle);
+		Object.assign(actor.ws.data, { principalId: `U_${handle}`, sessionId: `session-${handle}` });
 		let entry = Store.get(context.plan.questions, id)!;
 		let question = entry.definition.questions[0]!;
 		let fork = entry.model.fork() as Question.Model;
@@ -66,9 +74,14 @@ async function opened() {
 				revision: Store.get(context.plan.questions, id)!.revision,
 			},
 			undefined,
-			(answered, generation) => told.push([answered, generation]),
+			(answered, generation, saver) => {
+				told.push([answered, generation]);
+				savers.push(saver);
+			},
 		);
-		expect(actor.frames.at(-1)).toMatchObject({ kind: "question:submit", ok: true });
+		let reply = actor.frames.at(-1) as Wire.Submit.Reply;
+		expect(reply).toMatchObject({ kind: "question:submit", ok: true });
+		turns.push([id, reply.ok ? reply.plannerTurn : undefined]);
 	}
 	return Object.assign(context, { save });
 }
@@ -108,6 +121,39 @@ test("saving a decision the Planner left open hands its answer to the Planner on
 	await context.save(written, { text: "Keep it running." });
 
 	expect(context.told).toEqual([[choice, 1], [written, 1]]);
+	// Each Save's reply tells the page the Planner acts on it in a turn of its own.
+	expect(context.turns).toEqual([[choice, true], [written, true]]);
+});
+
+test("a browser's Save reports the person whose socket saved it", async () => {
+	let context = await opened();
+	let id = await captured(context);
+
+	await context.save(id, { option: 0 }, "lee");
+
+	expect(context.told).toEqual([[id, 1]]);
+	expect(context.savers).toEqual([{
+		userId: "U_lee",
+		handle: "lee",
+		claimantSessionId: "session-lee",
+	}]);
+});
+
+test("an agent's answer, through `/mcp` or `orchestrate`, reports no saver", async () => {
+	let context = await opened();
+	let id = await captured(context);
+	let reported: unknown[][] = [];
+	let question = Store.get(context.plan.questions, id)!.definition.questions[0]!;
+
+	let answered = await Questions.answerDecision(context.plan, context.server, context.plan.id, {
+		decisionId: id,
+		revision: Store.get(context.plan.questions, id)!.revision,
+		resolver: "lee",
+		optionIds: [question.options[0]!.id],
+	}, { onPlannerAnswer: (...args: unknown[]) => reported.push(args) });
+
+	expect(answered).toMatchObject({ ok: true });
+	expect(reported).toEqual([[id, 1]]);
 });
 
 test("an answer a turn or a workflow is waiting for reaches it directly and starts no turn", async () => {
@@ -159,6 +205,9 @@ test("an answer a turn or a workflow is waiting for reaches it directly and star
 	expect((await blocking)[0]).toMatchObject({ status: "answered", resolver: "ana" });
 	expect((await workflow)[0]).toMatchObject({ status: "answered", resolver: "ana" });
 	expect(context.told).toEqual([]);
+	// Nor does a Save's reply say a turn of its own acts on it: a waiting turn reads it, or a person
+	// asked the card.
+	expect(context.turns).toEqual([[asked, false], [hosted, false], [human, false]]);
 });
 
 /**
@@ -544,4 +593,248 @@ test("the same answer reported twice at once still starts a single turn", async 
 	await answers.pending(context.plan.id);
 
 	expect(turns()).toHaveLength(1);
+});
+
+const ANA = { userId: "U_ana", handle: "ana", claimantSessionId: "session-ana" };
+const LEE = { userId: "U_lee", handle: "lee", claimantSessionId: "session-lee" };
+
+/** The turns `answerTurns` starts, composed over the document as it is then; `false` keeps them. */
+function composing(context: { plan: Plan }, accept = true) {
+	let started: Instruction[] = [];
+	return {
+		started,
+		start: async (_channelId: string, compose: (plan: Plan) => Instruction | undefined) => {
+			let instruction = compose(context.plan);
+			if (instruction && accept) started.push(instruction);
+			return accept;
+		},
+	};
+}
+
+/** A clock a second later on each read, so answers are saved in the order they are reported. */
+function ticking() {
+	let at = Date.parse("2026-11-30T09:00:00.000Z");
+	return () => new Date(at += 1_000);
+}
+
+test("a turn carrying a person's Save is that person's request, while their answer stands", async () => {
+	let context = await opened();
+	let id = await captured(context);
+	let turns = composing(context);
+	let answers = answerTurns({ store: context.storage.decisionAnswers, ...turns, window: WINDOW });
+	cleanups.push(() => answers.close());
+
+	await context.save(id, { option: 0 });
+	await answers.answered(context.plan.id, id, 1, ANA);
+	await answers.pending(context.plan.id);
+
+	let requester = turns.started[0]?.about?.requester;
+	expect(requester).toMatchObject(ANA);
+	expect(requester?.stands()).toBe(true);
+	await Questions.reopen(context.plan, context.server, context.plan.id, member().ws, {
+		kind: "question:reopen",
+		ts: 0,
+		rid: "reopen",
+		id,
+	});
+	expect(requester?.stands()).toBe(false);
+});
+
+test("an answer an agent gave, or one handed over after a restart, makes the turn no one's request", async () => {
+	let context = await opened();
+	let agents = await captured(context, "Agent's?");
+	let waited = await captured(context, "Waited?");
+	// No Planner yet: the person's answer waits in storage.
+	let before = composing(context, false);
+	let answers = answerTurns({ store: context.storage.decisionAnswers, ...before, window: WINDOW });
+	await context.save(waited, { option: 0 });
+	await answers.answered(context.plan.id, waited, 1, ANA);
+	await answers.pending(context.plan.id);
+	answers.close();
+
+	let after = composing(context);
+	let restarted = answerTurns({ store: context.storage.decisionAnswers, ...after, window: WINDOW });
+	cleanups.push(() => restarted.close());
+	await restarted.pending(context.plan.id);
+	// Ana saved it, then reopened it, and an agent saved it again through `/mcp` or another
+	// document's `orchestrate`, which name no saver, before any turn took her answer.
+	await context.save(agents, { option: 0 });
+	await restarted.answered(context.plan.id, agents, 1, ANA);
+	await Questions.reopen(context.plan, context.server, context.plan.id, member().ws, {
+		kind: "question:reopen",
+		ts: 0,
+		rid: "reopen",
+		id: agents,
+	});
+	await context.save(agents, { option: 1 }, "lee");
+	await restarted.answered(context.plan.id, agents, 2);
+	await restarted.pending(context.plan.id);
+
+	expect(after.started.map(turn => turn.said)).toEqual([
+		'@ana answered "Waited?"',
+		'@lee answered "Agent\'s?"',
+	]);
+	expect(after.started.map(turn => turn.about?.requester)).toEqual([undefined, undefined]);
+});
+
+test("an agent's answer, as another document's orchestration gives it, is handed over in a turn its later instruction never stops", async () => {
+	let context = await opened();
+	let id = await captured(context);
+	let question = Store.get(context.plan.questions, id)!.definition.questions[0]!;
+	expect(
+		await Questions.answerDecision(context.plan, context.server, context.plan.id, {
+			decisionId: id,
+			revision: Store.get(context.plan.questions, id)!.revision,
+			resolver: "lee",
+			optionIds: [question.options[0]!.id],
+		}),
+	).toMatchObject({ ok: true });
+	let turns = composing(context);
+	let answers = answerTurns({ store: context.storage.decisionAnswers, ...turns, window: WINDOW });
+	cleanups.push(() => answers.close());
+	await answers.answered(context.plan.id, id, 1);
+	await answers.pending(context.plan.id);
+	let turn = turns.started[0]!;
+	expect(turn.about).toMatchObject({ answered: "lee" });
+	expect(turn.about?.requester).toBeUndefined();
+
+	// The document's Chat runs the turn; the orchestrating document then instructs it.
+	let h = harness(true, []);
+	await Chat.instruct(h.context, turn.handle, turn.text, turn.said, turn.about);
+	await until(() => h.prompts.length === 1);
+	let placed: Chat.Placed | undefined;
+	expect(
+		await Chat.invoke(
+			h.context,
+			{ id: "U_bo", login: "bo" },
+			"Add rate limiting.",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				entryId: crypto.randomUUID(),
+				orchestrated: { source: "doc:root", from: "Whole app", interrupt: where => placed = where },
+			},
+		),
+	).toBeUndefined();
+	expect(placed).toEqual({ kind: "queued", behind: "lee" });
+	await Bun.sleep(10);
+	expect(h.aborts()).toBe(0);
+	h.emit("session.idle");
+	await until(() => h.prompts.length === 2);
+	expect(h.prompts[1]).toBe("@bo: Add rate limiting.");
+	h.emit("session.idle");
+	await until(() => !h.chat.busy);
+	await h.close();
+});
+
+test("a turn carrying only people's Saves is the request of the earliest of them to save, alone", async () => {
+	let context = await opened();
+	let ids = [await captured(context, "First?"), await captured(context, "Second?")];
+	let turns = composing(context);
+	let answers = answerTurns({
+		store: context.storage.decisionAnswers,
+		...turns,
+		window: WINDOW,
+		now: ticking(),
+	});
+	cleanups.push(() => answers.close());
+
+	await context.save(ids[0]!, { option: 0 }, "lee");
+	await answers.answered(context.plan.id, ids[0]!, 1, LEE);
+	await context.save(ids[1]!, { option: 1 });
+	await answers.answered(context.plan.id, ids[1]!, 1, ANA);
+	await answers.pending(context.plan.id);
+
+	expect(turns.started).toHaveLength(1);
+	expect(turns.started[0]!.said).toBe("@lee and @ana answered 2 decisions");
+	expect(turns.started[0]!.about?.requester).toMatchObject(LEE);
+});
+
+test("a turn carrying an agent's answer beside people's Saves acts for no one", async () => {
+	let context = await opened();
+	let ids = [
+		await captured(context, "First?"),
+		await captured(context, "Second?"),
+		await captured(context, "Third?"),
+	];
+	let turns = composing(context);
+	let answers = answerTurns({
+		store: context.storage.decisionAnswers,
+		...turns,
+		window: WINDOW,
+		now: ticking(),
+	});
+	cleanups.push(() => answers.close());
+
+	// Lee saved first, then an agent answered as bo through `/mcp`, then ana saved.
+	await context.save(ids[0]!, { option: 0 }, "lee");
+	await answers.answered(context.plan.id, ids[0]!, 1, LEE);
+	await context.save(ids[1]!, { option: 0 }, "bo");
+	await answers.answered(context.plan.id, ids[1]!, 1);
+	await context.save(ids[2]!, { option: 1 });
+	await answers.answered(context.plan.id, ids[2]!, 1, ANA);
+	await answers.pending(context.plan.id);
+
+	expect(turns.started).toHaveLength(1);
+	expect(turns.started[0]!.said).toBe("@lee, @bo and @ana answered 3 decisions");
+	expect(turns.started[0]!.about?.requester).toBeUndefined();
+});
+
+test("a Save whose delivery found no Planner never acts for its saver once one comes", async () => {
+	let context = await opened();
+	let id = await captured(context);
+	let planner = { here: false };
+	let started: Instruction[] = [];
+	let answers = answerTurns({
+		store: context.storage.decisionAnswers,
+		start: async (_channelId, compose) => {
+			let instruction = compose(context.plan);
+			if (planner.here && instruction) started.push(instruction);
+			return planner.here;
+		},
+		window: WINDOW,
+	});
+	cleanups.push(() => answers.close());
+
+	await context.save(id, { option: 0 });
+	await answers.answered(context.plan.id, id, 1, ANA);
+	await answers.pending(context.plan.id);
+	expect(started).toEqual([]);
+	// A Planner attaches, within the answer window.
+	planner.here = true;
+	await answers.pending(context.plan.id);
+
+	expect(started).toHaveLength(1);
+	expect(started[0]!.about?.requester).toBeUndefined();
+});
+
+test("a Save made longer ago than SAVER_TTL_MS acts for no one; one just within it still does", async () => {
+	let context = await opened();
+	let [late, timely] = [await captured(context, "Late?"), await captured(context, "Timely?")];
+	let clock = { at: Date.parse("2026-11-30T09:00:00.000Z") };
+	let turns = composing(context);
+	let answers = answerTurns({
+		store: context.storage.decisionAnswers,
+		...turns,
+		window: WINDOW,
+		now: () => new Date(clock.at),
+	});
+	cleanups.push(() => answers.close());
+
+	await context.save(late, { option: 0 });
+	await answers.answered(context.plan.id, late, 1, ANA);
+	// Behind a long Planner turn, say.
+	clock.at += SAVER_TTL_MS + 1;
+	await answers.pending(context.plan.id);
+	await context.save(timely, { option: 0 });
+	await answers.answered(context.plan.id, timely, 1, ANA);
+	clock.at += SAVER_TTL_MS;
+	await answers.pending(context.plan.id);
+
+	expect(turns.started.map(turn => turn.about?.requester)).toEqual([
+		undefined,
+		expect.objectContaining(ANA),
+	]);
 });

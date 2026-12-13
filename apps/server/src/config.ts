@@ -11,7 +11,14 @@ import { delimiter, join } from "node:path";
 
 import { loadAuth } from "./auth/config";
 import { machineStoreConfig } from "./machine-store/config";
-import { setupAgents } from "./setup-agents";
+import { snapshotStoreConfig } from "./snapshot-store/store";
+import { type SnapshotKeyWrapper, snapshotKeyWrapper } from "./snapshot-store/data-keys";
+import type { SnapshotStoreConfig } from "./snapshot-store/store";
+import { CAPABILITY_LABEL } from "@chopin/protocol/connector";
+import { POOL_DEFAULT_NEEDS } from "./experiments/needs";
+import { POOL_CONNECTIONS_MAX } from "./experiments/connections";
+import { POOL_RUNNER_RELEASE_MINUTES } from "./experiments/runner-machine";
+import type { Caps } from "./experiments/fair-share";
 import { DEFAULT_COPILOT_MODEL } from "./harness/copilot-sdk/model";
 import {
 	DEFAULT_STORED_IMAGE_BYTES,
@@ -19,7 +26,6 @@ import {
 	MIN_STORED_IMAGE_BYTES,
 } from "./images/format";
 
-import type { SetupAgent } from "@chopin/protocol/agents";
 import type { AttachmentLimits } from "@chopin/protocol/attachment";
 import type { AuthConfig } from "./auth/config";
 import type { MachineStoreConfig } from "./machine-store/config";
@@ -97,24 +103,37 @@ export type Config = {
 	 */
 	decisionsModel?: string;
 	decisionsTimeoutMs?: number;
-	/** The chopin release `chopin update` installs from this server, and a refusal names. */
+	/** The chopin release a refusal names for a pool machine's image, and `/api/connector/version` answers. */
 	connectorVersion?: string;
-	/** Keep a finished build's document as the source for later rebuilds. */
-	liveBuild?: boolean;
 	/**
 	 * CHOPIN_BUILD_RESUME_MS: how long after it starts the server waits for a machine to come back
 	 * and carry on with a build it was running before the restart. Ten minutes by default.
 	 */
 	buildResumeMs: number;
-	/** CHOPIN_SETUP_AGENTS: setups the Machines page offers before the built-in agents. */
-	setupAgents: SetupAgent[];
-	/** Let the editor's local agent prototype uncertain passages before the first build. */
-	liveSpikes?: boolean;
 	/**
-	 * LIVE_SPIKES_REGEX_JUDGE=on: without a decisions model, judge passages by explicit
-	 * uncertainty words. Off by default, so a deployment without one starts no spikes.
+	 * POOL_PLANNERS_PER_USER and POOL_RUNS_PER_USER: how many Planners, and builds and
+	 * investigations together, one person may run at once from the line, on any machine. Unset: no
+	 * cap.
 	 */
-	liveSpikesRegexJudge?: boolean;
+	caps: Caps;
+	/**
+	 * POOL_DEFAULT_NEEDS: capability labels, separated by commas, a pool launch needs of a kind its
+	 * document names none of (`os:linux` by default): a launch goes to a Windows pool machine only
+	 * when its document needs `os:windows`.
+	 */
+	poolDefaultNeeds: string[];
+	/**
+	 * POOL_RUNNER_RELEASE_MINUTES: how long a pool runner of any OS stays with nothing of its document
+	 * to do before it is released, in whole minutes from 5 to 120, the range of a Devin session's
+	 * sleep timeout. Unset, each OS keeps its own when snapshot images are on (`POOL_RUNNER_RELEASE_MS`:
+	 * 5 minutes for Linux, 30 for Windows), and 30 minutes for every OS while snapshot images are off.
+	 */
+	poolRunnerReleaseMs: number | undefined;
+	/**
+	 * POOL_CONNECTIONS_MAX: how many live pool connections one server process takes at once, a whole
+	 * number from 32 to 100000; 4096 by default. A pool machine holds at most 4 of them.
+	 */
+	poolConnectionsMax: number;
 	/**
 	 * EXTERNAL_COORDINATION=on: the MCP coordination tools (reading decision
 	 * snapshots, recording external answers) exist at all. Requires a
@@ -146,6 +165,13 @@ export type Config = {
 	/** Durable service storage. */
 	storage: StorageConfig;
 	machineStore?: MachineStoreConfig;
+	/** Where pool Planners keep their saved files (`SNAPSHOT_STORE_URL`). */
+	snapshotStore?: SnapshotStoreConfig;
+	/**
+	 * What wraps documents' snapshot data keys, and turns snapshot encryption on where set:
+	 * SNAPSHOT_KEY_VAULT_KEY's Key Vault key, or SNAPSHOT_KEY_FILE's secret.
+	 */
+	snapshotKeys?: SnapshotKeyWrapper;
 	/** GitHub identity and short-lived OAuth attempt encryption. */
 	auth: AuthConfig;
 };
@@ -300,6 +326,33 @@ function handover(): Handover {
 	};
 }
 
+/** Capability labels separated by commas, or `fallback` when unset. */
+function labels(name: string, fallback: string[]): string[] {
+	let raw = process.env[name];
+	if (raw === undefined) return fallback;
+	let values = raw.split(",").map(value => value.trim()).filter(Boolean);
+	if (values.some(value => !CAPABILITY_LABEL.test(value))) {
+		throw new Error(`${name} must be capability labels separated by commas, such as os:linux`);
+	}
+	return values;
+}
+
+/** A cap from a whole number from 1 to 100 in `name`, as `key`; none when unset. */
+function counted<K extends keyof Caps>(name: string, key: K): Caps {
+	let raw = process.env[name];
+	if (raw === undefined) return {};
+	return { [key]: count(name, raw) };
+}
+
+/** A whole number from 1 to 100, as `name` says it. */
+function count(name: string, raw: string): number {
+	let value = Number(raw);
+	if (!/^\d+$/.test(raw) || value < 1 || value > 100) {
+		throw new Error(`${name} must be a whole number from 1 to 100`);
+	}
+	return value;
+}
+
 /** A duration setting, in whole milliseconds from 1 second to `max`, 10 minutes by default. */
 function milliseconds(name: string, fallback: number, max = 600_000): number {
 	let raw = process.env[name];
@@ -309,6 +362,34 @@ function milliseconds(name: string, fallback: number, max = 600_000): number {
 		throw new Error(`${name} must be an integer between 1000 and ${max} milliseconds`);
 	}
 	return value;
+}
+
+/**
+ * POOL_RUNNER_RELEASE_MINUTES, in milliseconds: whole minutes in `POOL_RUNNER_RELEASE_MINUTES`'s
+ * range (runner-machine.ts), or none, so each OS keeps its own.
+ */
+function poolRunnerReleaseMs(): number | undefined {
+	let raw = process.env.POOL_RUNNER_RELEASE_MINUTES;
+	if (raw === undefined) return undefined;
+	let minutes = Number(raw);
+	let { least, most } = POOL_RUNNER_RELEASE_MINUTES;
+	if (!/^\d+$/.test(raw) || minutes < least || minutes > most) {
+		throw new Error(
+			`POOL_RUNNER_RELEASE_MINUTES must be a whole number of minutes from ${least} to ${most}`,
+		);
+	}
+	return minutes * 60_000;
+}
+
+/** POOL_CONNECTIONS_MAX: a whole number from 32 to 100000, `POOL_CONNECTIONS_MAX` (4096) by default. */
+function poolConnectionsMax(): number {
+	let raw = process.env.POOL_CONNECTIONS_MAX;
+	if (raw === undefined) return POOL_CONNECTIONS_MAX;
+	let most = Number(raw);
+	if (!/^\d+$/.test(raw) || most < 32 || most > 100_000) {
+		throw new Error("POOL_CONNECTIONS_MAX must be a whole number from 32 to 100000");
+	}
+	return most;
 }
 
 /** RESEARCH_EVIDENCE_TIMEOUT_MS: whole milliseconds, 2 minutes to 30 minutes, 10 minutes by default. */
@@ -340,7 +421,8 @@ function imageMaxBytes(): number {
 	return value;
 }
 
-function storage(): StorageConfig {
+/** Durable storage's settings (`STORAGE_DRIVER`, `DATABASE_URL`), all that migrations read. */
+export function storageConfig(): StorageConfig {
 	let driver = process.env.STORAGE_DRIVER || "postgres";
 	if (driver === "sqlite") {
 		let path = process.env.SQLITE_PATH;
@@ -378,6 +460,40 @@ function connectorVersion() {
 	return version;
 }
 
+/**
+ * Where pool Planners save their files (`SNAPSHOT_STORE_URL`), or nowhere: a setting Chopin can't use
+ * turns snapshots off with one log line saying why, and Chopin starts all the same.
+ */
+function snapshotStore(): { snapshotStore?: SnapshotStoreConfig } {
+	try {
+		let store = snapshotStoreConfig(process.env);
+		return store ? { snapshotStore: store } : {};
+	} catch (error) {
+		console.error(`chopin: snapshots are off: ${(error as Error).message}`);
+		return {};
+	}
+}
+
+/**
+ * What wraps documents' snapshot data keys (`snapshotKeyWrapper`), which turns snapshot encryption on: a
+ * setting Chopin can't use stops it starting, as Planners' saved files would otherwise be kept
+ * without the encryption it was asked for.
+ */
+function snapshotKeys(
+	store: SnapshotStoreConfig | undefined,
+): { snapshotKeys?: SnapshotKeyWrapper } {
+	let wrapper = snapshotKeyWrapper(process.env);
+	if (!wrapper) return {};
+	// A store Chopin can't use turns snapshots off and Chopin starts all the same, but not where a key
+	// asked for encryption: that deployment would run with none of what it asked for.
+	if (process.env.SNAPSHOT_IMAGES !== "on" || !store) {
+		throw new Error(
+			"SNAPSHOT_KEY_VAULT_KEY or SNAPSHOT_KEY_FILE turns snapshot encryption on, which needs SNAPSHOT_IMAGES=on and a SNAPSHOT_STORE_URL Chopin can use: set them, or unset the key",
+		);
+	}
+	return { snapshotKeys: wrapper };
+}
+
 export function load(): Config {
 	let agent = process.env.AGENT !== "off";
 	let backgroundJobs = process.env.BACKGROUND_JOBS !== "off";
@@ -393,9 +509,6 @@ export function load(): Config {
 		15_000,
 		60_000,
 	);
-	let liveBuild = process.env.LIVE_BUILD === "on";
-	let liveSpikes = process.env.LIVE_SPIKES === "on";
-	let liveSpikesRegexJudge = liveSpikes && process.env.LIVE_SPIKES_REGEX_JUDGE === "on";
 	let externalCoordination = process.env.EXTERNAL_COORDINATION === "on";
 	let coordinationScriptedDrafts = process.env.COORDINATION_SCRIPTED_DRAFTS === "on";
 	if (coordinationScriptedDrafts && !externalCoordination) {
@@ -479,6 +592,7 @@ export function load(): Config {
 		}
 	}
 	let serverPort = port();
+	let store = snapshotStore();
 	return {
 		...selection,
 		port: serverPort,
@@ -501,20 +615,25 @@ export function load(): Config {
 		decisionsModel,
 		decisionsTimeoutMs,
 		connectorVersion: connectorVersion(),
-		liveBuild,
 		buildResumeMs: milliseconds("CHOPIN_BUILD_RESUME_MS", 600_000, 3_600_000),
-		setupAgents: setupAgents(process.env.CHOPIN_SETUP_AGENTS),
-		liveSpikes,
-		liveSpikesRegexJudge,
 		...(externalCoordination
 			? { externalCoordination: true as const, coordinationApprovers }
 			: {}),
 		...(coordinationScriptedDrafts ? { coordinationScriptedDrafts: true as const } : {}),
+		caps: {
+			...counted("POOL_PLANNERS_PER_USER", "planners"),
+			...counted("POOL_RUNS_PER_USER", "runs"),
+		},
+		poolDefaultNeeds: labels("POOL_DEFAULT_NEEDS", POOL_DEFAULT_NEEDS),
+		poolRunnerReleaseMs: poolRunnerReleaseMs(),
+		poolConnectionsMax: poolConnectionsMax(),
 		devClient: process.env.DEV_CLIENT || undefined,
 		clientDir: process.env.CLIENT_DIR || undefined,
 		handover: handover(),
-		storage: storage(),
+		storage: storageConfig(),
 		machineStore: machineStoreConfig(process.env),
+		...store,
+		...snapshotKeys(store.snapshotStore),
 		auth: loadAuth(serverPort, selection.host),
 	};
 }
@@ -529,12 +648,13 @@ export function load(): Config {
 export function describe(config: Config): string {
 	let users = config.auth.allowedUsers?.size ?? 0;
 	let organizations = config.auth.allowedOrganizations?.size ?? 0;
+	let teams = config.auth.allowedTeams?.length ?? 0;
 	let admission = config.auth.offline
 		? "auth: offline local principals (no GitHub)"
-		: users || organizations
+		: users || organizations || teams
 		? `auth: github${
 			config.auth.local ? " local device flow" : ""
-		} (restricted: ${users} users, ${organizations} organizations)`
+		} (restricted: ${users} users, ${organizations} organizations, ${teams} teams)`
 		: `auth: github${config.auth.local ? " local device flow" : ""} (unrestricted)`;
 	let parts = [
 		config.devClient ? `client: vite (${config.devClient})` : "client: built",
@@ -556,13 +676,21 @@ export function describe(config: Config): string {
 		config.conversationPlan
 			? `conversation plan: ${config.decisionsModel}`
 			: "conversation plan: off",
-		config.liveBuild ? "live build: on" : "live build: off",
-		config.liveSpikes ? "live spikes: on" : "live spikes: off",
 		admission,
 		`storage: ${config.storage.driver}`,
 		config.machineStore
 			? `machine store: ${new URL(config.machineStore.url).host}`
 			: "machine store: off",
+		config.snapshotStore
+			? `snapshot store: ${config.snapshotStore.url} (${
+				config.snapshotStore.clientId
+					? `managed identity ${config.snapshotStore.clientId}`
+					: "this VM's managed identity"
+			})`
+			: "snapshot store: off",
+		config.auth.gitProxy ? "git proxy: on" : "git proxy: off",
+		config.auth.gitRelayOff ? "git relay: off (GIT_RELAY=off)" : "git relay: on",
+		config.auth.gitProxyPush ? "git proxy pushes: on" : "git proxy pushes: off",
 	];
 	// One setting per line, so the log never needs a separator glyph.
 	return [`chopin http://${config.host}:${config.port}`, ...parts.map(part => `  ${part}`)]

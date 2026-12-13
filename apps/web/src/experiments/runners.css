@@ -1,0 +1,301 @@
+/* /runners: the server's runners, as everyone reads them and an operator sizes them. */
+
+/* Inside the navigation, the page fills the workspace and scrolls on its own. */
+.runners-page {
+	position: absolute;
+	inset: 0;
+	display: flex;
+	flex-direction: column;
+	overflow-y: auto;
+	background: var(--color-ground);
+	container: runners-page / inline-size;
+}
+
+.runners-main {
+	display: flex;
+	width: 100%;
+	max-width: 52rem;
+	flex: 1;
+	flex-direction: column;
+	gap: calc(var(--spacing) * 8);
+	margin-inline: auto;
+	padding: calc(var(--spacing) * 12 + env(safe-area-inset-top)) calc(var(--spacing) * 6)
+		calc(var(--spacing) * 20 + env(safe-area-inset-bottom));
+}
+
+/* Where the title could meet the floating Show sidebar button, it starts below it. */
+@container runners-page (width < 56rem) {
+	.navigation-content[data-project-sidebar-trigger] .runners-main {
+		padding-top: calc(var(--spacing) * 14 + env(safe-area-inset-top));
+	}
+}
+
+/* The title, and the line under it. */
+.runners-heading {
+	display: flex;
+	flex-direction: column;
+	gap: calc(var(--spacing) * 4);
+}
+
+.runners-title {
+	text-wrap: balance;
+}
+
+/* As wide as the pool's card under it, so the line and the card end together. */
+.runners-description {
+	max-width: 40rem;
+	text-wrap: pretty;
+}
+
+.runners-link {
+	color: var(--color-brand-ink);
+	text-decoration-line: underline;
+	text-decoration-color: color-mix(in oklch, var(--color-brand-ink) 35%, transparent);
+	text-underline-offset: 0.2em;
+
+	&:hover {
+		text-decoration-color: currentColor;
+	}
+}
+
+/*
+ * The server's pool: a size for each system's runners, one system at a time on a segmented
+ * control, that system's runners in one card, and Save beneath it for an operator.
+ */
+.runner-size {
+	display: grid;
+	gap: calc(var(--spacing) * 3);
+	max-width: 40rem;
+}
+
+/*
+ * The system switch: a segmented control on the inset ground, the chosen system lifted onto the
+ * page surface with the resting shadow, as a native segmented control draws its selection.
+ */
+.runner-os-switch {
+	display: inline-flex;
+	justify-self: start;
+	align-items: center;
+	gap: calc(var(--spacing) * 0.5);
+	padding: calc(var(--spacing) * 0.5);
+	border-radius: var(--radius-lg);
+	background: var(--color-inset);
+}
+
+.runner-os-option {
+	gap: calc(var(--spacing) * 1.5);
+	min-width: calc(var(--spacing) * 28);
+	justify-content: center;
+	border-radius: var(--radius-md);
+	color: var(--color-text-secondary);
+	transition:
+		background-color var(--duration-fast) var(--ease-out),
+		box-shadow var(--duration-fast) var(--ease-out),
+		color var(--duration-fast) var(--ease-out);
+}
+
+.runner-os-option:hover:not([data-chosen]) {
+	color: var(--color-text-primary);
+}
+
+.runner-os-option[data-chosen] {
+	background: var(--color-page);
+	box-shadow: var(--shadow-resting);
+	font-weight: 500;
+	color: var(--color-text-primary);
+}
+
+.runner-os-switch svg {
+	flex: none;
+}
+
+/* A system whose size moved and is not saved yet. */
+.runner-os-edited {
+	width: calc(var(--spacing) * 1.5);
+	height: calc(var(--spacing) * 1.5);
+	border-radius: var(--radius-full);
+	background: var(--color-brand);
+}
+
+/*
+ * One size for every runner, set as Docker Desktop sets its resources: the shared slider, its value
+ * at the row's end, and GitHub's runner sizes as the stops it snaps to, evenly spaced so the small
+ * sizes, which are the ones people choose between, get as much room as the large.
+ */
+.runner-size-card {
+	display: grid;
+	gap: calc(var(--spacing) * 4);
+	padding: calc(var(--spacing) * 5);
+	border: var(--edge-width) solid var(--color-edge);
+	border-radius: var(--radius-xl);
+	background: var(--color-page);
+}
+
+/* The label and the figures share a row; where both don't fit, the figures go under the label. */
+.runner-size-top {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: calc(var(--spacing) * 2) calc(var(--spacing) * 4);
+}
+
+.runner-size-label {
+	font-size: var(--text-sm);
+	font-weight: 500;
+	color: var(--color-text-primary);
+}
+
+/* Its vCPUs and memory, the numbers large, their units beside them in quieter ink. */
+.runner-size-readout {
+	display: inline-flex;
+	align-items: baseline;
+	gap: calc(var(--spacing) * 5);
+	font-size: var(--text-sm);
+	color: var(--color-text-secondary);
+}
+
+.runner-size-number {
+	font-size: var(--text-2xl);
+	line-height: 1;
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+	letter-spacing: -0.02em;
+	color: var(--color-text-primary);
+}
+
+/* Where connected VMs were made at another size than new ones get, said quietly under the figures. */
+.runner-size-note {
+	margin: 0;
+	font-size: var(--text-sm);
+	color: var(--color-text-secondary);
+}
+
+/* The slider's own track, with a stop drawn at each size and the sizes under them. */
+.runner-size-scale {
+	position: relative;
+	display: grid;
+	gap: calc(var(--spacing) * 2);
+}
+
+.runner-size-scale .cv-slider-track {
+	height: calc(var(--spacing) * 1.5);
+}
+
+/* The thumb in petrol, ringed in a wash that widens under the pointer and while it is dragged. */
+.runner-size-scale .cv-slider-thumb {
+	z-index: 2;
+	width: calc(var(--spacing) * 5);
+	height: calc(var(--spacing) * 5);
+	border-color: var(--color-brand);
+
+	&::before {
+		--runner-wash: calc(var(--spacing) * 1);
+		position: absolute;
+		inset: calc(-1 * (var(--runner-wash) + var(--edge-width)));
+		border-width: var(--runner-wash);
+		border-style: solid;
+		border-color: var(--color-brand-wash);
+		border-radius: var(--radius-full);
+		content: "";
+		pointer-events: none;
+	}
+
+	&:hover::before,
+	&[data-dragging]::before {
+		--runner-wash: calc(var(--spacing) * 1.5);
+	}
+}
+
+.runner-size-scale .cv-slider[data-disabled] .cv-slider-thumb {
+	border-color: var(--color-control-edge);
+
+	&::before {
+		content: none;
+	}
+}
+
+.runner-size-stops,
+.runner-size-ticks {
+	display: flex;
+	justify-content: space-between;
+	pointer-events: none;
+}
+
+.runner-size-stops {
+	position: absolute;
+	z-index: 1;
+	inset-inline: 0;
+	top: calc(var(--spacing) * 2.5 - var(--spacing) * 0.375);
+	padding-inline: calc(var(--spacing) * 2.5 - var(--spacing) * 0.375);
+}
+
+.runner-size-stop {
+	width: calc(var(--spacing) * 0.75);
+	height: calc(var(--spacing) * 0.75);
+	border-radius: var(--radius-full);
+	background: var(--color-gray-400);
+}
+
+.runner-size-stop[data-on] {
+	background: color-mix(in oklch, var(--color-page) 70%, var(--color-brand));
+}
+
+/* Each size under its stop; the chosen one in primary ink. */
+.runner-size-tick {
+	flex: 0 0 calc(var(--spacing) * 5);
+	text-align: center;
+	font-size: var(--text-xs);
+	font-variant-numeric: tabular-nums;
+	color: var(--color-text-tertiary);
+	transition: color var(--duration-fast) var(--ease-out);
+}
+
+.runner-size-tick[data-chosen] {
+	font-weight: 600;
+	color: var(--color-text-primary);
+}
+
+.runner-size-counts {
+	display: flex;
+	gap: calc(var(--spacing) * 8);
+	margin: 0;
+	padding-block-start: calc(var(--spacing) * 4);
+	border-block-start: var(--edge-width) solid var(--color-edge);
+}
+
+.runner-size-counts > div {
+	display: grid;
+	gap: calc(var(--spacing) * 0.5);
+}
+
+.runner-size-counts dt {
+	font-size: var(--text-xs);
+	color: var(--color-text-secondary);
+}
+
+.runner-size-counts dd {
+	margin: 0;
+	font-size: var(--text-base);
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+	color: var(--color-text-primary);
+}
+
+.runner-size-foot {
+	display: flex;
+	justify-content: flex-end;
+}
+
+@media (max-width: 40rem) {
+	.runners-main {
+		gap: calc(var(--spacing) * 6);
+		padding-inline: calc(var(--spacing) * 4);
+		padding-bottom: calc(var(--spacing) * 16 + env(safe-area-inset-bottom));
+	}
+
+	.runners-title {
+		flex-direction: column;
+		align-items: stretch;
+	}
+}

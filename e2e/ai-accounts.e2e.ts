@@ -15,7 +15,7 @@ function person(prefix = "ai") {
 	return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
 }
 
-async function copilotAccess(handle: string, access: "none" | "unknown" | "access" | "refused") {
+async function copilotAccess(handle: string, access: "none" | "unknown" | "access") {
 	let gates = join(tmpdir(), "chopin-e2e-copilot");
 	await mkdir(gates, { recursive: true });
 	await writeFile(join(gates, handle), access);
@@ -71,14 +71,14 @@ async function open(page: Page, handle: string, baseURL: string) {
 	await expect(page.getByRole("heading", { name: "AI accounts", level: 1 })).toBeVisible();
 }
 
-test("AI accounts sits in the sidebar directly under Machines and opens its page", async ({ baseURL, page }) => {
+test("AI accounts sits in the sidebar directly under Runners and opens its page", async ({ baseURL, page }) => {
 	await authenticate(page, person(), baseURL!);
-	await page.goto("/machines");
+	await page.goto("/runners");
 	let entry = sidebar(page).getByRole("link", { name: "AI accounts", exact: true });
 	await expect(entry).toBeVisible();
 	expect(
 		await entry.evaluate(element =>
-			element.previousElementSibling?.getAttribute("aria-label")?.startsWith("Machines")
+			element.previousElementSibling?.textContent?.trim() === "Runners"
 		),
 	).toBe(true);
 	await expect(entry).not.toHaveAttribute("aria-current", "page");
@@ -123,7 +123,7 @@ test("GitHub Copilot through a sign-in with a seat is connected, takes a token i
 	await expect(more(copilot)).toBeFocused();
 });
 
-test("a token GitHub refuses for Copilot is said under the field and leaves the sign-in in place", async ({ baseURL, page }) => {
+test("a token Copilot refuses is said under the field and leaves the sign-in in place", async ({ baseURL, page }) => {
 	await open(page, person(), baseURL!);
 	let copilot = row(page, "GitHub Copilot");
 	await expectConnected(copilot, "Your GitHub sign-in");
@@ -132,7 +132,7 @@ test("a token GitHub refuses for Copilot is said under the field and leaves the 
 	let field = dialog.getByLabel("GitHub token");
 	await field.fill("gho_e2e_refused_token_dead");
 	await dialog.getByRole("button", { name: "Use token" }).click();
-	let refusal = "GitHub refused this token for Copilot. Check it and try again.";
+	let refusal = "GitHub Copilot refused this token. Check it and try again.";
 	await expect(dialog.getByRole("alert")).toHaveText(refusal);
 	await expect(field).toHaveAttribute("aria-invalid", "true");
 	await expect(field).toHaveAccessibleDescription(new RegExp(`Copilot Requests.*${refusal}`));
@@ -176,20 +176,6 @@ test("without a seat, Copilot says so, links to Copilot, and takes a token inste
 		await expect(copilot.getByText("No Copilot access", { exact: true })).toBeVisible();
 		await expect(copilot.getByText("Token ending c0de")).toHaveCount(0);
 		await expect(more(copilot)).toBeFocused();
-	} finally {
-		await forgetCopilotAccess(handle);
-	}
-});
-
-test("a seat-holder whose sign-in GitHub won't exchange is connected through Copilot's own API, never told there is no subscription", async ({ baseURL, page }) => {
-	let handle = person();
-	await copilotAccess(handle, "refused");
-	try {
-		await open(page, handle, baseURL!);
-		let copilot = row(page, "GitHub Copilot");
-		await expectConnected(copilot, "Your GitHub sign-in");
-		await expect(copilot).not.toContainText("subscription");
-		await expectMenu(page, copilot, ["Use a token instead"]);
 	} finally {
 		await forgetCopilotAccess(handle);
 	}
@@ -365,7 +351,7 @@ test("opening the page checks Copilot once, and again each time it is opened in 
 			if (isCheck(request)) checks++;
 		});
 		await authenticate(page, handle, baseURL!);
-		await page.goto("/machines");
+		await page.goto("/runners");
 		let entry = sidebar(page).getByRole("link", { name: "AI accounts", exact: true });
 		let copilot = row(page, "GitHub Copilot");
 
@@ -377,7 +363,7 @@ test("opening the page checks Copilot once, and again each time it is opened in 
 
 		await page.evaluate(() => Object.assign(window, { stillThisPage: true }));
 		await page.goBack();
-		await expect(page).toHaveURL(/\/machines$/);
+		await expect(page).toHaveURL(/\/runners$/);
 		answered = page.waitForResponse(response => isCheck(response.request()));
 		await entry.click();
 		await (await answered).finished();
@@ -394,7 +380,7 @@ test("a seat lost between two visits shows on the second, the earlier answer sta
 	await copilotAccess(handle, "access");
 	try {
 		await authenticate(page, handle, baseURL!);
-		await page.goto("/machines");
+		await page.goto("/runners");
 		let entry = sidebar(page).getByRole("link", { name: "AI accounts", exact: true });
 		let copilot = row(page, "GitHub Copilot");
 		let answered = page.waitForResponse(response => isCheck(response.request()));
@@ -403,7 +389,7 @@ test("a seat lost between two visits shows on the second, the earlier answer sta
 		await expectConnected(copilot, "Your GitHub sign-in");
 
 		await page.goBack();
-		await expect(page).toHaveURL(/\/machines$/);
+		await expect(page).toHaveURL(/\/runners$/);
 		await copilotAccess(handle, "none");
 		let check = await holdCheck(page);
 		await entry.click();

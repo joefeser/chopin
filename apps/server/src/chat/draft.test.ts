@@ -54,11 +54,7 @@ async function setup() {
 		sessions,
 		clock: () => new Date(),
 		admission: new Admission(authConfig, github),
-		machines: new Machines(storage, () => new Date(), {
-			origin: "https://chopin.test",
-			clientId: "test",
-		}),
-		pairings: {},
+		machines: new Machines(storage, () => new Date(), {}),
 	};
 	let channel = await storage.channels.create({
 		id: crypto.randomUUID(),
@@ -172,6 +168,324 @@ test("a task draft runs a Planner turn with no member message and says who asked
 	expect(retry).toMatchObject({ ok: true, existing: false });
 });
 
+test("a task draft whose turn fails tells whoever waits on it what Chat said", async () => {
+	let { context } = await setup();
+	context.openPlannerSession = async () => ({
+		ok: true,
+		value: {
+			async stream() {
+				throw new Error("The model is out of reach.");
+			},
+			destroy: async () => {},
+		},
+	});
+	let told = Promise.withResolvers<string | undefined>();
+	let result = await Chat.draftTasks(
+		context,
+		"ana",
+		3,
+		"Prepare the tasks.",
+		"@ana asked.",
+		failure => told.resolve(failure),
+	);
+	expect(result).toMatchObject({ ok: true });
+	let failure = await told.promise;
+	expect(failure).toBeDefined();
+	// The same words as the failure line Chat shows.
+	expect(context.chat.entries.at(-1)?.text).toBe(failure);
+});
+
+test("a task draft whose turn finishes tells whoever waits on it nothing went wrong", async () => {
+	let { context, releases, turnOpened } = await setup();
+	let started = turnOpened();
+	let told = Promise.withResolvers<string | undefined>();
+	await Chat.draftTasks(
+		context,
+		"ana",
+		3,
+		"Prepare.",
+		"@ana asked.",
+		failure => told.resolve(failure),
+	);
+	await started;
+	releases[0]!();
+	expect(await told.promise).toBeUndefined();
+});
+
+test("the server stops a draft turn that hangs, saying why", async () => {
+	let { context, events } = await setup();
+	// Not while nothing runs.
+	expect(Chat.stopDraft(context, "any-draft", "silent")).toBe(false);
+	// A turn that never answers, until it is stopped.
+	let opened = Promise.withResolvers<void>();
+	context.openPlannerSession = async () => ({
+		ok: true,
+		value: {
+			async stream(_prompt, signal) {
+				let stopped = new Promise((_resolve, reject) =>
+					signal?.addEventListener("abort", () => reject(new Error("aborted")))
+				);
+				stopped.catch(() => {});
+				opened.resolve();
+				return {
+					fullStream: (async function*() {
+						await stopped;
+						yield { type: "finish" };
+					})(),
+				} as never;
+			},
+			destroy: async () => {},
+		},
+	});
+	let told = Promise.withResolvers<string | undefined>();
+	let result = await Chat.draftTasks(
+		context,
+		"ana",
+		3,
+		"Prepare.",
+		"@ana asked.",
+		failure => told.resolve(failure),
+	);
+	let draftId = result.ok ? result.draft.id : "";
+	await opened.promise;
+	let cause = "Chopin stopped this draft: it produced nothing for 10 minutes";
+	// Another draft's id stops nothing.
+	expect(Chat.stopDraft(context, "another-draft", cause)).toBe(false);
+	expect(Chat.stopDraft(context, draftId, cause)).toBe(true);
+	await context.chat.running;
+	expect(drafting(events)).toEqual(["running", "ended"]);
+	expect(context.chat.busy).toBe(false);
+	await told.promise;
+	// Once it has ended, there is nothing more to stop.
+	expect(Chat.stopDraft(context, draftId, "silent")).toBe(false);
+});
+
+test(
+	"a stopped draft ends even when its session never opens or never answers, and the next one starts afresh on the only live session",
+	async () => {
+		/** The sessions open now, by name: one is ended when its `destroy` is called. */
+		let live = new Set<string>();
+		let session = (name: string, stream: () => Promise<unknown>, ends = true) => {
+			live.add(name);
+			return {
+				ok: true as const,
+				value: {
+					stream,
+					destroy: () => {
+						live.delete(name);
+						return ends ? Promise.resolve() : new Promise<void>(() => {});
+					},
+				} as never,
+			};
+		};
+		let late = Promise.withResolvers<void>();
+		/** Ways a session can leave a turn waiting forever, deaf to the turn's stop. */
+		let hangs: Record<string, () => Chat.Room["openPlannerSession"]> = {
+			"a session that opens only after its turn gave up": () => async () => {
+				await late.promise;
+				return session("late", () => new Promise(() => {}));
+			},
+			"a session whose reply never begins": () => async () =>
+				session("hung", () => new Promise(() => {})),
+			"a session whose reply and whose end never answer": () => async () =>
+				session("hung", () => new Promise(() => {}), false),
+			"a session whose reply never says anything": () => async () =>
+				session("hung", async () => ({
+					fullStream: (async function*() {
+						await new Promise(() => {});
+						yield { type: "finish" };
+					})(),
+				})),
+		};
+		for (let [hang, open] of Object.entries(hangs)) {
+			live.clear();
+			let { context, events, prompts, releases, turnOpened } = await setup();
+			let normal = context.openPlannerSession!;
+			context.openPlannerSession = open();
+			let told: Array<string | undefined> = [];
+			let first = await Chat.draftTasks(
+				context,
+				"ana",
+				3,
+				"Prepare.",
+				"@ana asked.",
+				failure => void told.push(failure),
+			);
+			let draftId = first.ok ? first.draft.id : "";
+			await Bun.sleep(20);
+			expect({ hang, stopped: Chat.stopDraft(context, draftId, "silent") }).toEqual({
+				hang,
+				stopped: true,
+			});
+			await context.chat.running;
+			expect({ hang, busy: context.chat.busy, draft: context.chat.draft, told: told.length })
+				.toEqual({
+					hang,
+					busy: false,
+					draft: undefined,
+					told: 1,
+				});
+			expect(drafting(events)).toEqual(["running", "ended"]);
+			// A session that opens after its turn gave up on it is ended at once, not kept.
+			late.resolve();
+			await Bun.sleep(20);
+			// The next draft is a new one, on the only session open: the stopped one's was ended first.
+			let openedBeside: string[] = [];
+			context.openPlannerSession = async (...args) => {
+				openedBeside = [...live];
+				return normal(...args);
+			};
+			let started = turnOpened();
+			let next = await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
+			expect(next).toMatchObject({ ok: true, existing: false });
+			expect(next.ok && next.draft.id !== draftId).toBe(true);
+			await started;
+			expect({ hang, openedBeside }).toEqual({ hang, openedBeside: [] });
+			expect(prompts.at(-1)).toBe("@ana: Prepare.");
+			releases.at(-1)!();
+			await context.chat.running;
+		}
+	},
+	20_000,
+);
+
+test("a session that opens after its turn stopped takes no one's payer and never becomes the Planner's", async () => {
+	let { context, releases, turnOpened } = await setup();
+	let normal = context.openPlannerSession!;
+	let alice = { userId: "U_alice", handle: "alice" } as never;
+	let bea = { userId: "U_bea", handle: "bea" } as never;
+	/** Whose payer each opening session read, as its harness would to start its models. */
+	let read: Array<[string, unknown, unknown]> = [];
+	let late = Promise.withResolvers<void>();
+	let ended = false;
+	let lateSession = {
+		stream: () => new Promise(() => {}),
+		destroy: async () => void (ended = true),
+	};
+	context.openPlannerSession = async (_binding, options) => {
+		await late.promise;
+		read.push(["late", options.payer?.(), context.chat.payer]);
+		return { ok: true, value: lateSession as never };
+	};
+	context.chat.payer = alice;
+	let first = await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
+	await Bun.sleep(20);
+	expect(Chat.stopDraft(context, first.ok ? first.draft.id : "", "silent")).toBe(true);
+	await context.chat.running;
+	// The next turn is bea's; only then does the stopped turn's session open.
+	context.chat.payer = bea;
+	late.resolve();
+	await Bun.sleep(20);
+	expect(read).toEqual([["late", undefined, bea]]);
+	expect(ended).toBe(true);
+	expect(context.chat.agent).not.toBe(lateSession as never);
+	// A session that opens for a turn still running serves that turn's payer, as before.
+	context.openPlannerSession = async (binding, options) => {
+		read.push(["next", options.payer?.() === context.chat.payer, true]);
+		return normal(binding, options);
+	};
+	let started = turnOpened();
+	await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
+	await started;
+	expect(read).toEqual([["late", undefined, bea], ["next", true, true]]);
+	releases.at(-1)!();
+	await context.chat.running;
+});
+
+test("a stopped turn's late owner lookup changes nothing of the next turn's open", async () => {
+	let { context, prompts, releases, turnOpened } = await setup();
+	let resolve = context.activeOwner!;
+	let lookup = Promise.withResolvers<void>();
+	let first = true;
+	context.activeOwner = async () => {
+		if (first) {
+			first = false;
+			await lookup.promise;
+		}
+		return resolve();
+	};
+	let stopped = await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
+	await Bun.sleep(20);
+	expect(Chat.stopDraft(context, stopped.ok ? stopped.draft.id : "", "silent")).toBe(true);
+	await context.chat.running;
+	// The next draft reaches its session's open; only then does the stopped one's lookup answer.
+	let normal = context.openPlannerSession!;
+	let opening = Promise.withResolvers<void>();
+	let reached = Promise.withResolvers<void>();
+	context.openPlannerSession = async (binding, options) => {
+		reached.resolve();
+		await opening.promise;
+		return normal(binding, options);
+	};
+	let started = turnOpened();
+	await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
+	await reached.promise;
+	lookup.resolve();
+	await Bun.sleep(20);
+	opening.resolve();
+	await started;
+	expect(prompts.at(-1)).toBe("@ana: Prepare.");
+	expect((await context.auth.storage.channels.readAgent(context.room, new Date()))?.agent?.status)
+		.toBe("ready");
+	releases.at(-1)!();
+	await context.chat.running;
+});
+
+test("a stopped turn's session that fails to open late leaves the next turn's ready session as it is", async () => {
+	let { context, prompts, releases, turnOpened } = await setup();
+	let normal = context.openPlannerSession!;
+	let late = Promise.withResolvers<void>();
+	context.openPlannerSession = async () => {
+		await late.promise;
+		throw new Error("The machine went away.");
+	};
+	let stopped = await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
+	await Bun.sleep(20);
+	expect(Chat.stopDraft(context, stopped.ok ? stopped.draft.id : "", "silent")).toBe(true);
+	await context.chat.running;
+	context.openPlannerSession = normal;
+	let started = turnOpened();
+	await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
+	await started;
+	expect(prompts.at(-1)).toBe("@ana: Prepare.");
+	// Only now does the stopped turn's open fail: the next turn's session stays ready.
+	late.resolve();
+	await Bun.sleep(20);
+	expect((await context.auth.storage.channels.readAgent(context.room, new Date()))?.agent?.status)
+		.toBe("ready");
+	releases.at(-1)!();
+	await context.chat.running;
+});
+
+test("a stop meant for a draft that has ended leaves the next draft running", async () => {
+	let { context, releases, turnOpened } = await setup();
+	let started = turnOpened();
+	let first = await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
+	await started;
+	releases[0]!();
+	await context.chat.running;
+	let next = turnOpened();
+	let second = await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
+	await next;
+	expect(first.ok && second.ok && first.draft.id !== second.draft.id).toBe(true);
+	// The first draft's silence ends only now: its stop reaches nothing.
+	expect(Chat.stopDraft(context, first.ok ? first.draft.id : "", "silent")).toBe(false);
+	expect(context.chat.turnController?.signal.aborted).toBe(false);
+	releases[1]!();
+	await context.chat.running;
+});
+
+test("the server's draft stop leaves any other turn running", async () => {
+	let { context, releases, turnOpened } = await setup();
+	let first = turnOpened();
+	await Chat.instruct(context, "ana", "Apply the comment.", "Comment accepted.");
+	await first;
+	expect(Chat.stopDraft(context, "any-draft", "silent")).toBe(false);
+	expect(context.chat.turnController?.signal.aborted).toBe(false);
+	releases[0]!();
+	await context.chat.running;
+});
+
 test("a task draft asked while another turn runs is refused, not held, and runs when asked again", async () => {
 	let { context, events, prompts, releases, turnOpened } = await setup();
 	let first = turnOpened();
@@ -221,13 +535,17 @@ test("a task draft is refused without a Planner or when the notice cannot be sav
 	expect(prompts).toEqual([]);
 });
 
-test("a task draft is refused while no remote Planner is attached, and runs once one is", async () => {
+test("a task draft is refused with the session's reason while no remote Planner is attached, and runs once one is", async () => {
 	let { context, events, prompts, releases, saves, turnOpened } = await setup();
-	context.plannerNotAttached = async () => "No Planner is attached.";
+	context.plannerNotAttached = async () => ({
+		reason: "waiting",
+		message: "No Planner is attached.",
+	});
 	expect(await Chat.draftTasks(context, "ana", 1, "Prepare.", "@ana asked.")).toEqual({
 		ok: false,
 		reason: "No Planner is attached.",
 		code: "planner-not-attached",
+		refusal: "waiting",
 	});
 	expect(context.chat.draft).toBeUndefined();
 	expect(context.chat.waiting).toEqual([]);

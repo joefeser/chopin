@@ -176,6 +176,80 @@ describe("transcript work retention", () => {
 	});
 });
 
+describe("the entry a turn's work is drawn on", () => {
+	it("is the entry that holds its tools, not a blank or ruled block written before them", () => {
+		let state = transcriptReducer(initialTranscript, {
+			kind: "history",
+			entries: [entry("prompt", { kind: "member", handle: "ana" }, "@chopin probe it")],
+			turn,
+		});
+		state = transcriptReducer(state, {
+			kind: "message",
+			entry: { ...entry("blank", { kind: "agent" }, "\n"), streaming: true },
+		});
+		state = transcriptReducer(state, {
+			kind: "message",
+			entry: entry("rule", { kind: "agent" }, "---"),
+		});
+		expect(state.activeAnchorId).toBeUndefined();
+		state = transcriptReducer(state, {
+			kind: "message",
+			entry: entry("first-read", { kind: "agent" }),
+		});
+		state = transcriptReducer(state, {
+			kind: "tool",
+			entryId: "first-read",
+			activity: { id: "read", name: "read_plan", status: "running" },
+		});
+
+		expect(state.activeAnchorId).toBe("first-read");
+	});
+
+	it("is a block of words as soon as it streams in", () => {
+		let state = transcriptReducer(initialTranscript, {
+			kind: "history",
+			entries: [entry("prompt", { kind: "member", handle: "ana" }, "@chopin probe it")],
+			turn,
+		});
+		state = transcriptReducer(state, {
+			kind: "message",
+			entry: { ...entry("prose", { kind: "agent" }, "I'll look"), streaming: true },
+		});
+
+		expect(state.activeAnchorId).toBe("prose");
+	});
+
+	it("waits for a block of marks to settle, since more of it can make it draw nothing", () => {
+		let state = transcriptReducer(initialTranscript, {
+			kind: "history",
+			entries: [entry("prompt", { kind: "member", handle: "ana" }, "@chopin probe it")],
+			turn,
+		});
+		state = transcriptReducer(state, {
+			kind: "message",
+			entry: { ...entry("rule", { kind: "agent" }, "--"), streaming: true },
+		});
+		expect(state.activeAnchorId).toBeUndefined();
+		state = transcriptReducer(state, { kind: "delta", id: "rule", text: "-", at: 2 });
+		expect(state.activeAnchorId).toBeUndefined();
+		state = transcriptReducer(state, {
+			kind: "message",
+			entry: entry("rule", { kind: "agent" }, "---"),
+		});
+		expect(state.activeAnchorId).toBeUndefined();
+		state = transcriptReducer(state, {
+			kind: "message",
+			entry: { ...entry("dashes", { kind: "agent" }, "--"), streaming: true },
+		});
+		state = transcriptReducer(state, {
+			kind: "message",
+			entry: entry("dashes", { kind: "agent" }, "--"),
+		});
+
+		expect(state.activeAnchorId).toBe("dashes");
+	});
+});
+
 describe("how a turn in progress is shown while its connection is lost", () => {
 	function working() {
 		let state = transcriptReducer(initialTranscript, {
@@ -236,7 +310,11 @@ describe("a quiet turn: nothing left of it is for people to watch", () => {
 		let shown = progressOf(state, true, false);
 		return {
 			shown,
-			messages: group(state.entries, shown.working, shownWork(completed, shown.settled)).flatMap(
+			messages: group(
+				state.entries,
+				shown.working,
+				shownWork({ ...state, completedWork: completed }, shown.settled),
+			).flatMap(
 				item => item.kind === "messages" ? item.messages : [],
 			),
 		};
@@ -444,5 +522,36 @@ describe("a retried reply", () => {
 		expect(state.completedWork).toEqual([]);
 		// Ids it no longer has change nothing.
 		expect(transcriptReducer(state, { kind: "removed", ids: ["partial"] })).toBe(state);
+	});
+});
+
+describe("a message waiting in line", () => {
+	let waiting = (rev: number, text: string, queued: Partial<Chat.Queued>): Chat.Entry => ({
+		...entry("q", { kind: "member", handle: "ana" }, text),
+		to: "planner",
+		queued: { rev, ...queued },
+	});
+
+	it("takes the newer copy's place and words, whichever copy arrives first", () => {
+		let first = waiting(1, "and the rollback", { position: 2 });
+		let edited = waiting(3, "and the rollback plan", { position: 1, edited: 1_700_000_050 });
+		for (let order of [[first, edited], [edited, first]]) {
+			let state = order.reduce(
+				(current, value) => transcriptReducer(current, { kind: "message", entry: value }),
+				initialTranscript,
+			);
+			expect(state.entries).toHaveLength(1);
+			expect(state.entries[0]!.text).toBe("and the rollback plan");
+			expect(state.entries[0]!.queued).toEqual({ rev: 3, position: 1, edited: 1_700_000_050 });
+		}
+	});
+
+	it("stops waiting once a copy says its turn started, and a stale history does not bring the place back", () => {
+		let queuedCopy = waiting(1, "and the rollback", { position: 1 });
+		let started = waiting(2, "and the rollback", { started: 1_700_000_060 });
+		let state = transcriptReducer(initialTranscript, { kind: "message", entry: queuedCopy });
+		state = transcriptReducer(state, { kind: "message", entry: started });
+		state = transcriptReducer(state, { kind: "history", entries: [queuedCopy] });
+		expect(state.entries[0]!.queued).toEqual({ rev: 2, started: 1_700_000_060 });
 	});
 });

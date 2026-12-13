@@ -37,6 +37,14 @@
 			"types": "./ai-usage.ts",
 			"default": "./ai-usage.ts"
 		},
+		"./connected-apps": {
+			"types": "./connected-apps.ts",
+			"default": "./connected-apps.ts"
+		},
+		"./decision-inbox": {
+			"types": "./decision-inbox.ts",
+			"default": "./decision-inbox.ts"
+		},
 		"./commands": {
 			"types": "./commands.ts",
 			"default": "./commands.ts"
@@ -53,9 +61,17 @@
 			"types": "./connector.ts",
 			"default": "./connector.ts"
 		},
+		"./token-exchange": {
+			"types": "./token-exchange.ts",
+			"default": "./token-exchange.ts"
+		},
 		"./machine-store": {
 			"types": "./machine-store.ts",
 			"default": "./machine-store.ts"
+		},
+		"./machine-store.test-fixtures": {
+			"types": "./machine-store.test-fixtures.ts",
+			"default": "./machine-store.test-fixtures.ts"
 		},
 		"./document-url": {
 			"types": "./document-url.ts",
@@ -69,9 +85,49 @@
 			"types": "./github-reference.ts",
 			"default": "./github-reference.ts"
 		},
+		"./agent-failure": {
+			"types": "./agent-failure.ts",
+			"default": "./agent-failure.ts"
+		},
 		"./agents": {
 			"types": "./agents.ts",
 			"default": "./agents.ts"
+		},
+		"./provider-wait": {
+			"types": "./provider-wait.ts",
+			"default": "./provider-wait.ts"
+		},
+		"./planner-start": {
+			"types": "./planner-start.ts",
+			"default": "./planner-start.ts"
+		},
+		"./launch-lines": {
+			"types": "./launch-lines.ts",
+			"default": "./launch-lines.ts"
+		},
+		"./launch-lines.test-fixtures": {
+			"types": "./launch-lines.test-fixtures.ts",
+			"default": "./launch-lines.test-fixtures.ts"
+		},
+		"./secret-text": {
+			"types": "./secret-text.ts",
+			"default": "./secret-text.ts"
+		},
+		"./terminal-safe": {
+			"types": "./terminal-safe.ts",
+			"default": "./terminal-safe.ts"
+		},
+		"./github-login": {
+			"types": "./github-login.ts",
+			"default": "./github-login.ts"
+		},
+		"./pool-size": {
+			"types": "./pool-size.ts",
+			"default": "./pool-size.ts"
+		},
+		"./reasons": {
+			"types": "./reasons.ts",
+			"default": "./reasons.ts"
 		},
 		"./plain-words": {
 			"types": "./plain-words.ts",

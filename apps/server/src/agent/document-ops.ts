@@ -16,6 +16,7 @@ import * as QuestionStore from "../questions/store";
 import { reanchorScopes } from "../questions/decision-followup-reanchor";
 import { documentIdentity, implementationActive, publishStaged } from "../plan/service";
 import { characters, checkRange, READ_BYTES, ReadRangeError, size } from "../document-reading";
+import { planStateFacts } from "../tasks/plan-state";
 
 import type { ReadRange } from "../document-reading";
 import type { Plan } from "../plan/service";
@@ -30,6 +31,39 @@ export async function answer(name: string, produce: () => unknown): Promise<stri
 		console.error(`[agent/${name}]`, err);
 		return `Error: ${message}`;
 	}
+}
+
+/** How long an edit already asked for may still wait for its room once its turn has stopped. */
+export const EDIT_SETTLE_MS = 5_000;
+
+/**
+ * What stops an edit. One asked for after its turn stopped is not made. One already asked for when
+ * its turn stops is let finish, applied whole or refused on its own terms, and is given up only if
+ * it has not reached its room's write by `settleMs` later: a stop never leaves an edit half made or
+ * one the agent asked for silently dropped. Its owner's end stops it at once, wherever it is.
+ */
+export function editSignal(
+	owner: AbortSignal | undefined,
+	turn: Array<AbortSignal | undefined>,
+	settleMs = EDIT_SETTLE_MS,
+): { signal: AbortSignal; release: () => void } {
+	let stops = turn.filter((signal): signal is AbortSignal => !!signal);
+	if (stops.some(signal => signal.aborted)) {
+		return { signal: AbortSignal.abort(), release: () => {} };
+	}
+	let late = new AbortController();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let stopped = () => {
+		timer ??= setTimeout(() => late.abort(), settleMs);
+	};
+	for (let signal of stops) signal.addEventListener("abort", stopped, { once: true });
+	return {
+		signal: owner ? AbortSignal.any([owner, late.signal]) : late.signal,
+		release: () => {
+			clearTimeout(timer);
+			for (let signal of stops) signal.removeEventListener("abort", stopped);
+		},
+	};
 }
 
 export const EDIT_OPERATIONS_SCHEMA = {
@@ -143,9 +177,11 @@ export function documentSnapshot(
 	document: Awaited<ReturnType<typeof documentIdentity>>,
 ): Record<string, unknown> {
 	let source = edit.source(plan);
+	let planState = planStateFacts(plan.planState, plan.revision);
 	return structuredClone({
 		document,
 		revision: plan.revision,
+		...(planState ? { plan_state: planState } : {}),
 		source,
 		blocks: edit.outline(plan),
 		/*
@@ -231,6 +267,7 @@ async function applyBlocks(
 					publish: mutation =>
 						publishStaged(target.plan, target.server, target.id, candidate, mutation, {
 							agent: true,
+							...(target.cause ? { cause: target.cause() } : {}),
 						}),
 				},
 				args,
@@ -368,6 +405,7 @@ export async function applyAnchors(
 			Comments.rebase(candidate);
 			await publishStaged(target.plan, target.server, target.id, candidate, mutation, {
 				agent: true,
+				...(target.cause ? { cause: target.cause() } : {}),
 			});
 			target.anchors();
 			return {

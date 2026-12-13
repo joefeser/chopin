@@ -1,7 +1,9 @@
 /** Pure transitions for the durable Planner job queue. */
 
 import { ULID } from "@chopin/dialect";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import type { ConversationPlan } from "@chopin/protocol";
+import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import type { JobIntent } from "./effects";
 
 export type Job = ConversationPlan.Job;
@@ -11,7 +13,7 @@ export type Job = ConversationPlan.Job;
  */
 export type JobOutcome =
 	| { status: "done"; output: string }
-	| { status: "failed" | "skipped" | "deferred" | "preempted"; reason: string };
+	| { status: "failed" | "skipped" | "deferred" | "preempted"; reason: ClassifiedReason };
 
 export const MAX_JOBS = 128;
 const MAX_TARGET = 200;
@@ -136,13 +138,34 @@ export function settle(jobs: Job[], id: string, outcome: JobOutcome, at: string)
 			return { ...rest, status: "pending", at };
 		}
 		if (outcome.status === "preempted") {
-			let reason = "A newer request replaced it.";
+			let reason = chopinWords("A newer request replaced it.");
 			return { ...rest, status: "skipped", attempts: job.attempts + 1, reason, at };
 		}
 		return outcome.status === "done"
 			? { ...rest, status: "done", attempts: job.attempts + 1, output: outcome.output, at }
 			: { ...rest, status: outcome.status, attempts: job.attempts + 1, reason: outcome.reason, at };
 	});
+}
+
+/**
+ * A job its process stopped while it ran, as the next process restores it: a decision's follow-up
+ * waits to run again, as it can tell whether it was applied; any other job's tool may have written
+ * its result already, so it fails as interrupted and is never run twice.
+ */
+function interrupted(job: Job): Job {
+	if (job.status !== "running") return job;
+	return job.kind === "decision-followup"
+		? { ...job, status: "pending" }
+		: { ...job, status: "failed", reason: chopinWords("interrupted") };
+}
+
+/**
+ * The jobs of a process that stopped the one it was running to hand its documents over, settled as
+ * the next process would restore them (`restore`): the write that closes the document carries
+ * them, so the next process finds no job running and opens the document without writing.
+ */
+export function interruptRunning(jobs: Job[]): Job[] {
+	return jobs.some(job => job.status === "running") ? jobs.map(interrupted) : jobs;
 }
 
 export function retry(jobs: Job[], id: string, at: string): Job[] {
@@ -233,11 +256,5 @@ export function restore(value: unknown): Job[] {
 			) invalid();
 		}
 	}
-	return value.map((job: Job) =>
-		job.status === "running"
-			? job.kind === "decision-followup"
-				? { ...job, status: "pending" }
-				: { ...job, status: "failed", reason: "interrupted" }
-			: job
-	);
+	return value.map((job: Job) => interrupted(job));
 }

@@ -1,12 +1,13 @@
 import { REFUSAL_HEADER } from "@chopin/protocol/restart";
 import { Machines } from "../auth/machines";
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setSystemTime } from "bun:test";
 
 import { Sessions } from "../auth/session";
 import { Admission } from "../auth/admission";
 import { GitHubError } from "../github/client";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { admit, refused } from "./admission";
+import { ChannelMutationEpochs, trackChannelMutations } from "./open-channel";
 import { testLease } from "../storage/contract-support";
 
 import type { HostedAuth } from "../auth/routes";
@@ -23,6 +24,8 @@ class FakeGitHub implements GitHub {
 	repositoryId = "R_score";
 	push = false;
 	failure: number | undefined;
+	/** What happens while repository access is asked, as a suspend would. */
+	during: (() => void) | undefined;
 
 	authorize(): string {
 		return "";
@@ -41,6 +44,10 @@ class FakeGitHub implements GitHub {
 	}
 
 	async organizationMembership() {
+		return undefined;
+	}
+
+	async teamMembership() {
 		return undefined;
 	}
 
@@ -67,6 +74,7 @@ class FakeGitHub implements GitHub {
 
 	async repositoryAccess(token: string, owner: string, name: string): Promise<Repository> {
 		if (this.failure) throw new GitHubError("unavailable", this.failure);
+		this.during?.();
 		return this.repository(token, owner, name);
 	}
 
@@ -118,11 +126,7 @@ describe("socket admission", () => {
 			admission: new Admission(config, github, () => now.getTime()),
 			sessions,
 			clock: () => now,
-			machines: new Machines(storage, () => new Date(), {
-				origin: "https://chopin.test",
-				clientId: "test",
-			}),
-			pairings: {},
+			machines: new Machines(storage, () => new Date(), {}),
 		};
 		let url = new URL(`https://chopin.test/ws?channel=${channel.id}`);
 		let wrongOrigin = await admit(
@@ -221,6 +225,92 @@ describe("socket admission", () => {
 		expect(await admit(request, url, auth)).toEqual({
 			status: 503,
 			reason: "repository access is temporarily unavailable",
+		});
+
+		// An answer that came too late to rely on, as across a suspend while it was asked, admits
+		// nobody: the wall clock moves on 30 seconds, the monotonic clock doesn't.
+		github.failure = undefined;
+		github.during = () => setSystemTime(new Date(Date.now() + 30_000));
+		try {
+			expect(await admit(request, url, auth)).toEqual({
+				status: 503,
+				reason: "repository access is temporarily unavailable",
+			});
+		} finally {
+			setSystemTime();
+		}
+		github.during = undefined;
+		expect("data" in await admit(request, url, auth)).toBe(true);
+
+		// Capturing channelEpoch before channels.get carries openChannel when unchanged, and drops it
+		// immediately if a channel mutation is in flight or lands while repository access is checked.
+		let epoch = 3;
+		let busy = false;
+		let withEpoch = await admit(request, url, auth, {
+			channelEpoch: () => epoch,
+			channelBusy: () => busy,
+		});
+		expect("data" in withEpoch && withEpoch.data.openChannel).toMatchObject({
+			channel: { id: channel.id, repositoryId: "R_score" },
+			epoch: 3,
+		});
+		busy = true;
+		let duringMutation = await admit(request, url, auth, {
+			channelEpoch: () => epoch,
+			channelBusy: () => busy,
+		});
+		expect("data" in duringMutation).toBe(true);
+		if ("data" in duringMutation) expect(duringMutation.data.openChannel).toBeUndefined();
+		busy = false;
+		github.during = () => {
+			epoch++;
+		};
+		try {
+			let mutated = await admit(request, url, auth, {
+				channelEpoch: () => epoch,
+				channelBusy: () => busy,
+			});
+			expect("data" in mutated).toBe(true);
+			if ("data" in mutated) expect(mutated.data.openChannel).toBeUndefined();
+		} finally {
+			github.during = undefined;
+		}
+
+		// A held in-flight channel write through trackChannelMutations prevents admit() from carrying
+		// a pre-write snapshot; once the write finishes, the next admit() carries the updated channel.
+		await storage.channels.restore({ id: channel.id, now: new Date(now.getTime() + 1_500) });
+		let epochs = new ChannelMutationEpochs();
+		let held = Promise.withResolvers<void>();
+		let writeEntered = Promise.withResolvers<void>();
+		let origRename = storage.channels.rename.bind(storage.channels);
+		storage.channels.rename = async input => {
+			writeEntered.resolve();
+			await held.promise;
+			return origRename(input);
+		};
+		trackChannelMutations(storage, epochs);
+		let renaming = storage.channels.rename({
+			id: channel.id,
+			title: "Renamed while opening",
+			now: new Date(now.getTime() + 2_000),
+		});
+		await writeEntered.promise;
+		let duringHeldWrite = await admit(request, url, auth, {
+			channelEpoch: id => epochs.epoch(id),
+			channelBusy: id => epochs.busy(id),
+		});
+		expect("data" in duringHeldWrite).toBe(true);
+		if ("data" in duringHeldWrite) expect(duringHeldWrite.data.openChannel).toBeUndefined();
+		held.resolve();
+		await renaming;
+		expect(epochs.busy(channel.id)).toBe(false);
+		let afterHeldWrite = await admit(request, url, auth, {
+			channelEpoch: id => epochs.epoch(id),
+			channelBusy: id => epochs.busy(id),
+		});
+		expect("data" in afterHeldWrite && afterHeldWrite.data.openChannel).toMatchObject({
+			channel: { id: channel.id, title: "Renamed while opening" },
+			epoch: epochs.epoch(channel.id),
 		});
 	});
 });

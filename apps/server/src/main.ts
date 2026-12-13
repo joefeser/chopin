@@ -1,4 +1,16 @@
+import {
+	ChannelMutationEpochs,
+	freshOpenChannel,
+	type SocketOpenChannel,
+	takeOpenChannel,
+	trackChannelMutations,
+	withFreshOpenChannel,
+} from "./socket/open-channel";
 import { registerImplementationRoutes } from "./tasks/routes";
+import { CredentialSealer, UNWRAPPED_FOR_MS } from "./auth/sealing";
+import { CredentialMoves } from "./auth/credential-moves";
+import type { CredentialForm, SealedColumn } from "./storage/port";
+import { launchIssuers, registerIssuers } from "./machine-issuers";
 import { draftInstruction, draftRefusal } from "./tasks/draft";
 import { planningReadiness } from "./tasks/plan-graphs";
 import { READINESS_INSTRUCTION } from "./tasks/readiness-instruction";
@@ -17,14 +29,17 @@ import { join } from "node:path";
 import { displayTitle, parse, ulid } from "@chopin/dialect";
 
 import {
+	copilotModels,
 	harnessFor,
 	plannerCatalog,
 	plannerCommands,
+	plannerFirstOfferPending,
 	plannerOffered,
 	plannerOfferIncoming,
 	plannerOfferKnown,
 	plannerOutdated,
 	plannerRanWithoutOffer,
+	plannerRunsPerPerson,
 	plannerSteers,
 	shutdownHarnesses,
 } from "./harness/harnesses";
@@ -32,6 +47,7 @@ import {
 	chooseModel,
 	publishModelState,
 	sessionModel,
+	TURN_LIST_WAIT_MS,
 	turnModel,
 	turnReadsImages,
 } from "./chat/model-choice";
@@ -41,21 +57,36 @@ import * as Threads from "./chat/threads";
 import {
 	admitAgent,
 	AGENT_UPGRADE_HEADERS,
+	GrantedLinks,
 	isAgentSocket,
 	openAgentSocket,
 } from "./harness/remote/endpoint";
 import {
-	notAttachedMessage,
+	answerBy,
+	askOnce,
+	notAttachedRefusal,
+	PlannerAsks,
 	PlannerAttachments,
-	startingMessage,
+	RequestWait,
+	startingRefusal,
+	untilAnswer,
 } from "./harness/remote/attachments";
+import { refusal, refusalWords } from "@chopin/protocol/reasons";
+import type { Refusal } from "@chopin/protocol/reasons";
 import type { PlannerAttachment } from "./harness/remote/attachments";
-import { MachinePlanners } from "./harness/remote/machine-planners";
+import { MachinePlanners, PLANNER_CREDENTIAL_KEPT_MS } from "./harness/remote/machine-planners";
+import { plannerWorkRunning, restTurn } from "./harness/remote/turn-rests";
+import { attachedLink } from "./harness/remote/registry";
 import { documentUrl } from "./channels/document-url";
 import { ActiveOwnerBindings } from "./agent/active-owner";
 import { registerAuthRoutes } from "./auth/routes";
-import { registerExperimentRoutes } from "./experiments/routes";
+import { WEBHOOK_DELIVERY_KEPT_MS } from "./auth/github-webhook";
+import { registerExperimentRoutes, SWEEP_MS } from "./experiments/routes";
+import { startExperimentSweeps } from "./experiments/sweep";
 import { PostgresMachineStoreServer } from "./machine-store/server";
+import { RepositoryStores } from "./machine-store/repositories";
+import { SnapshotStore } from "./snapshot-store/store";
+import { checkSnapshotDeployment, SnapshotKeys } from "./snapshot-store/data-keys";
 import { MachineStores } from "./machine-store/service";
 import { attachmentLimits } from "./attachments/limits";
 import { registerAttachmentRoutes } from "./attachments/routes";
@@ -63,9 +94,13 @@ import { registerImageRoutes } from "./images/routes";
 import { openaiTranscriber } from "./transcription/openai";
 import { registerTranscriptionRoutes } from "./transcription/routes";
 import type { ExperimentRuntime } from "./experiments/routes";
+import type { MachineMay } from "./experiments/machine-may";
+import { signedOutSince, signOutGeneration, workDocument } from "./auth/session";
+import type { SessionEnd } from "./auth/session";
 import type { Instruction, ServerInstructionDeps } from "./chat/server-instruction";
 import { fingerprint } from "./experiments/service";
 import * as Chat from "./chat/service";
+import { pageAsk } from "./chat/pages";
 import { answerWake } from "./chat/wake";
 import { plannerAttachment } from "./chat/planner-attachment";
 import * as Initiative from "./chat/initiative";
@@ -83,11 +118,22 @@ import { createConversationRuntime } from "./conversation-plan/runtime";
 import { createEditingUnlocked } from "./plan/editing-unlocked";
 import { researchBriefDefinition } from "./jobs/research-brief";
 import {
+	admitFrame,
+	answerOpen,
+	answerPage,
+	answerWhenRestored,
+	FLEETING,
 	greetJoinedPlan,
+	inTurn,
+	letIn,
 	prepareOpenedPlan,
+	presentAfterAccess,
 	readyPlan,
 	recoverAttachedPlan,
+	restoring,
+	stopAnswering,
 } from "./conversation-plan/service-opening";
+import type { Admitting } from "./conversation-plan/service-opening";
 import { handleConversationCommand } from "./conversation-plan/commands";
 import { handleResearchCommand } from "./conversation-plan/research-commands";
 import { startAcceptedResearch } from "./conversation-plan/accepted-research";
@@ -98,59 +144,96 @@ import * as Comments from "./comments/service";
 import { clientBuild, proxy, serve } from "./client";
 import { describe, load } from "./config";
 import { GitHubAppClient } from "./github/app";
+import { checkAppKey } from "./github/app-key";
 import { GitHubClient, GitHubError } from "./github/client";
 import { plannerWorkspace } from "./harness/atomic/workspace";
 import { GitHubReferences } from "./github/references";
 import { builders, named, pictures, present } from "./people";
+import { sharedRead } from "./shared-read";
 import { registerConnectorScript } from "./http/connector-script";
 import { cut } from "./handover/cut";
-import { acquireWhenFree } from "./handover/lease-wait";
-import { abandonable, Requests } from "./handover/requests";
+import {
+	acquireWhenFree,
+	leaseReadFailure,
+	outlastStoppedHolder,
+	writerRefusal,
+} from "./handover/lease-wait";
+import { DeferredWarm } from "./handover/deferred-warm";
+import { Requests, routedRequest } from "./handover/requests";
+import { restoreHeldChannels } from "./handover/startup-holds";
+import { type Stopper, stopper } from "./handover/stop";
+import { StandbyWarmup } from "./handover/standby-warmup";
 import { finishTurns } from "./handover/turns";
+import { handedTurn, handedTurnChannels } from "./harness/remote/handed-turns";
 import { Readiness, registerHealthRoutes } from "./http/health";
-import { registerMachinesPath } from "./http/machines-path";
+import { orUnavailable } from "./http/unavailable";
+import { KeyVaultHold } from "./auth/key-vault-hold";
 import { Router } from "./http/router";
 import { applyRequestTimeout, serverIdleTimeoutSeconds } from "./http/timeout";
 import { JobExecutionError, JobRegistry } from "./jobs/registry";
 import * as JobBrowser from "./jobs/browser";
 import { DocumentDescriptionProjector } from "./jobs/document-description";
 import { documentSummaryDefinition } from "./jobs/document-summary";
-import { versionSummaryDefinition, versionSummaryKey } from "./jobs/version-summary";
+import { versionSummaryDefinition } from "./jobs/version-summary";
+import { HistorySummaries } from "./jobs/history-summaries";
+import { jobPayer, workerCredential } from "./jobs/worker-payer";
 import { JobRunner } from "./jobs/runner";
 import { researchAnswerDefinition, researchEvidenceDefinition } from "./jobs/research-workspace";
 import { JobService } from "./jobs/service";
 import { DocumentSummaryCoordinator } from "./jobs/summary-coordinator";
-import { invokeRouted, SystemTurns } from "./mcp/invoke";
+import {
+	invokeRouted,
+	keptCallerStands,
+	mayInvokeSystem,
+	SYSTEM_TURN_FORBIDDEN,
+	SYSTEM_TURNS_LIMITED,
+	SystemTurns,
+} from "./mcp/invoke";
 import { answerDecisionFingerprint, IdempotentDecisionAnswers } from "./mcp/decisions";
+import { RESTARTING } from "./mcp";
 import { createNewDocument } from "./agent/new-documents";
+import { senderSignedIn, senderWrites } from "./chat/sender-access";
 import { buildState, orchestrate } from "./agent/orchestrate";
 import type { NewDocumentDeps } from "./agent/new-documents";
 import type { OrchestrateDeps, PlannerState } from "./agent/orchestrate";
 import type { BuildRequest } from "@chopin/protocol/implementation";
-import { liveClassifier } from "./tasks/live-gate";
-import { LiveSyncCoordinator } from "./tasks/live-sync";
-import { heuristicJudge, jevJudge, SpikeScout } from "./experiments/spike-scout";
-import { spikeHost } from "./experiments/spike-host";
-import { spikeSettler, startSettle } from "./experiments/spike-settle";
-import { resolveInstruction } from "./experiments/spikes";
+import { startSettle } from "./experiments/settle-turn";
 import { openDecisions } from "./conversation-plan/decisions";
 import { locksEditing, requestBuild } from "./tasks/builds";
-import { pendingLinks, relinkInstruction } from "./tasks/relink";
-import { BuildReadiness } from "./tasks/readiness";
-import { createDocument as createHostedDocument, MCP_SESSION_IDLE_MS } from "./mcp/hosted";
+import {
+	buildHolds,
+	builtAfter,
+	DOCUMENT_CHANGED_AS_PRESSED,
+	PRESSER_SIGNED_OUT,
+} from "./tasks/build-holds";
+import type { BuildHolds } from "./tasks/build-holds";
+import { handBuildToPlanner } from "./tasks/build-handoff";
+import { StaleReadyWake } from "./tasks/plan-state-wake";
+import { announceImplementation } from "./tasks/notifications";
+import { createdPlanState, planStateNotice, storedPlanState } from "./tasks/plan-state";
+import type { PlanState, PlanStateMarked } from "./tasks/plan-state";
+import {
+	createDocument as createHostedDocument,
+	MCP_SESSION_IDLE_MS,
+	type PlannerInvocation,
+} from "./mcp/hosted";
+import { PendingSystemInstructions, type SystemDelivery } from "./mcp/system-instructions";
 import { CANNOT_STEER } from "./chat/steering";
 import { registerMcpRoutes } from "./mcp/routes";
 import { registerOfflineDecisions } from "./auth/offline-decisions";
 import { registerScriptedDraftRoutes } from "./coordination/scripted-drafts";
 import { livePlanAccess } from "./coordination/live-plan";
 import { registerNavigationRoutes } from "./navigation/routes";
-import { AI_PROXY_PATH } from "@chopin/protocol/ai-credentials";
+import { answerFromInbox, InboxHolds } from "./questions/inbox-answer";
+import { registerDecisionInboxRoutes } from "./questions/inbox-routes";
+import { isAiProvider } from "@chopin/protocol/ai-credentials";
+import { chopinWords, type ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { AiCredentials, launchSteps } from "./ai/credentials";
 import { aiAccountRefusal } from "./ai/account-check";
 import { accountModels } from "./ai/account-models";
 import { modelCatalog } from "./ai/model-catalog";
 import { aiProxy } from "./ai/proxy";
-import { copilotTokenExchange } from "./ai/copilot";
+import { copilotTokenCheck, heldCopilotRefusals } from "./ai/copilot";
 import { githubSignIn, registerAiRoutes } from "./ai/routes";
 import { AiUsage } from "./ai/usage";
 import {
@@ -163,17 +246,19 @@ import {
 } from "./ai/launches";
 import * as Edit from "./plan/edit";
 import * as Service from "./plan/service";
+import { askForWaiting as askThroughGate, type WaitingAsked } from "./chat/line-ask";
 import * as Inject from "./questions/inject";
 import * as Marks from "./comments/inject";
 import * as Questions from "./questions/service";
 import * as Explore from "./questions/explore";
 import { runningFindingRefs } from "./questions/service-findings";
 import { answerTurns } from "./questions/answer-turns";
+import type { Saver } from "./questions/answer-turns";
 import { decisionGeneration } from "./questions/card-actions";
 import { createHumanInput, rejoinInput } from "./harness/atomic/human-input";
 import type { RejoinHost } from "./harness/remote/link";
 import { deterministicChannelId } from "./channels/id";
-import type { Research as ResearchWire } from "@chopin/protocol";
+import type { Incoming, Research as ResearchWire } from "@chopin/protocol";
 import { investigationFinding } from "./experiments/document";
 import { backfillPlannerAskThreads } from "./questions/backfill";
 import { registerResearchWorkspaceRoutes } from "./research/routes";
@@ -185,7 +270,9 @@ import {
 } from "./research/service";
 import { placeResearchReference as placeResearch } from "./research/placement";
 import * as Rooms from "./rooms";
+import { ACCESS_RECHECK_MS, accessHolds, askAccess } from "./socket/access";
 import { admit, admitSidebar, refused } from "./socket/admission";
+import { buildOf, cooling, Overflowed, pageOf } from "./socket/overflowed";
 import { refreshAuthorization } from "./socket/authorization";
 import {
 	recheckDecisionWatch,
@@ -197,9 +284,17 @@ import {
 	watchRequest,
 } from "./socket/decision-watch";
 import { OpenSockets } from "./socket/open-sockets";
+import { guardedUpgrade } from "./socket/upgrade-guard";
 import { SessionSockets } from "./socket/session-sockets";
-import { StorageError } from "./storage/errors";
+import {
+	ChannelArchived,
+	ChannelMissing,
+	StorageError,
+	StorageUnreachable,
+} from "./storage/errors";
+import { machineUser } from "./storage/model";
 import { createStorage } from "./storage/registry";
+import { databaseHost, untilReachable } from "./storage/reachable";
 import { WriterLease } from "./storage/writer-lease";
 import {
 	broadcast,
@@ -215,18 +310,34 @@ import {
 } from "./wire";
 
 import { AGENT_PATH, LINK_CLOSE } from "@chopin/agent-link";
-import { SERVICE_RESTART } from "@chopin/protocol/restart";
+import { BUILD_PARAM, PAGE_PARAM, SERVICE_RESTART } from "@chopin/protocol/restart";
 import { PLANNER_NAME } from "@chopin/protocol/address";
 
 import type { Server, ServerWebSocket } from "bun";
 import type { AccountModels } from "./ai/account-models";
 import type { LaunchSteps } from "./ai/credentials";
+import type { Payer } from "./ai/payer";
 import type { AgentAi, AgentSocketData } from "./harness/remote/endpoint";
 import type { RepositoryAuthorizer, WatchTopics } from "./socket/decision-watch";
 import type { DocumentSummaryInput } from "./jobs/document-summary";
 import type { JobDefinition } from "./jobs/registry";
 import type { InvestigationPlacement } from "./plan/room";
-import type { ChannelRecord, Lease, PlannerLinkHold } from "./storage/model";
+import { type LeaseCause, mayLease } from "./experiments/lease-cause";
+import {
+	focusReport,
+	inView,
+	TypingWakes,
+	typingWakes,
+	viewNow,
+} from "./experiments/view-activity";
+import type {
+	ChannelRecord,
+	JsonValue,
+	Lease,
+	LoginRest,
+	PendingSystemInstruction,
+	PlannerLinkHold,
+} from "./storage/model";
 import type { Deleter } from "./channels/deletion";
 import type {
 	AuthorizationResult,
@@ -243,8 +354,11 @@ const config = load();
 const chatAttachmentLimits = attachmentLimits(config);
 /** The one decisions boundary, checked against Atomic's registry before anything starts. */
 const decide = await openDecisions(config);
+await checkAppKey(config.auth.app);
 harnessFor(config);
 const storage = createStorage(config.storage);
+const channelEpochs = new ChannelMutationEpochs();
+trackChannelMutations(storage, channelEpochs);
 const documentHistory = new DocumentHistory(storage);
 const router = new Router();
 
@@ -264,13 +378,29 @@ const LEASE_TTL_MS = 30_000;
 const LEASE_RENEW_MS = 10_000;
 const LEASE_SAFETY_MS = 5_000;
 const LEASE_RETRY_MS = 1_000;
-/** How often a process waiting for the writer lease reads it. */
+/** How often a process waiting for the writer lease reads it (covering expiry or a lost LISTEN). */
 const LEASE_POLL_MS = 100;
+/**
+ * How long a process that took over from a running writer delays non-urgent startup maintenance
+ * so background sweeps do not compete with the reconnect burst on the database pool.
+ */
+const HANDOVER_MAINTENANCE_DELAY_MS = 3_000;
+/** How long past a stopped server's lease's end a server started after it still waits for it. */
+const LEASE_GRACE_MS = 5_000;
 const SESSION_CLEANUP_MS = 5 * 60_000;
-const ACCESS_RECHECK_MS = 60_000;
+/**
+ * How often a process reads again which people it holds logins of GitHub refused, as another
+ * process recorded it, and ends those logins (`Sessions.recheckRefusals`): within twice this, with
+ * the read, no login is used after another process records its person's refusal.
+ */
+const REFUSAL_RECHECK_MS = 15_000;
+/** How often the writer moves stored credentials off the forms an operator is retiring. */
+const CREDENTIAL_MOVE_EVERY_MS = 10 * 60_000;
+/** How often the writer asks GitHub again about the people whose refusal is pending. */
+const PENDING_SWEEP_MS = 5 * 60_000;
+/** How often this process looks whether the work resting on each login still runs (`sweepRests`). */
+const REST_SWEEP_MS = 15_000;
 const RESEARCH_RECOVERY_RETRY_MS = 10_000;
-/** How long `@chopin` and `invoke_planner` wait for a Planner a machine is starting. */
-const PLANNER_START_MS = 30_000;
 
 let server: Server<SocketData>;
 const writerLease = new WriterLease(storage.leases, {
@@ -278,25 +408,72 @@ const writerLease = new WriterLease(storage.leases, {
 	renewMs: LEASE_RENEW_MS,
 	safetyMs: LEASE_SAFETY_MS,
 	retryMs: LEASE_RETRY_MS,
-}, () => abandon());
-const readiness = new Readiness(() => writerLease.held !== undefined, {
+}, () => stops().leaseLost());
+const readiness = new Readiness(() => writerLease.holds(), {
 	standby: config.handover.wait,
 });
+/** Maximum concurrently parked requests in standby (`Requests.hold`) before answering 503. */
+const HANDOVER_MAX_HELD = 512;
+/**
+ * Sizing target and hard window ceiling for spreading parked `/ws/handover` upgrades with random
+ * full-jitter delays on readiness to reduce simultaneous reconnect contention on the database pool.
+ */
+const HANDOVER_RELEASE_RATE_PER_SECOND = 840;
+const HANDOVER_RELEASE_MAX_WINDOW_MS = 150;
+/** Interval between deferred speculative account-model warms once the handover burst window passes. */
+const HANDOVER_ACCOUNT_WARM_STEP_MS = 100;
 /** The paths that need no lease, so a process waiting for it answers them at once. */
-const HEALTH_PATHS = new Set(["/api/health/live", "/api/health/ready"]);
+const HEALTH_PATHS = new Set([
+	"/api/health/live",
+	"/api/health/ready",
+	"/api/health/handover",
+	"/api/health/credentials",
+]);
+/**
+ * The renewals this process holds while Key Vault doesn't answer, after a retirement refused their
+ * store: one hold for every kind of credential, so its bound is the process's.
+ */
+const credentialHold = new KeyVaultHold();
 const requests = new Requests({
 	holdMs: config.handover.holdMs,
+	maxHeld: HANDOVER_MAX_HELD,
 	exempt: async (request, url) => {
 		if (HEALTH_PATHS.has(url.pathname)) return true;
 		if (request.method !== "GET" && request.method !== "HEAD") return false;
 		if (url.pathname === "/" || url.pathname.startsWith("/assets/")) return !config.devClient;
 		return !config.devClient && await Bun.file(join(CLIENT, url.pathname)).exists();
 	},
+	// An MCP client shows the body of a refused call, so it says what happened in its own terms.
+	retryLater: (_request, url) =>
+		url.pathname === "/mcp" ? { contentType: "application/json", body: RESTARTING } : undefined,
+	releasePace: {
+		match: (_request, url) => url.pathname === "/ws/handover",
+		ratePerSecond: HANDOVER_RELEASE_RATE_PER_SECOND,
+		maxWindowMs: HANDOVER_RELEASE_MAX_WINDOW_MS,
+	},
 });
 let experiments: ExperimentRuntime | undefined;
+/**
+ * The one gate every credential a machine is handed, and every use of a live one, passes (see
+ * `MachineMay`), as the connector routes decide it; nothing before they are registered.
+ */
+let machineMay: MachineMay = async (machine, purpose, documentId, requester) =>
+	await experiments?.machineMay(machine, purpose, documentId, requester) ?? false;
 let implementations: ReturnType<typeof registerImplementationRoutes> | undefined;
-let experimentTimer: ReturnType<typeof setInterval> | undefined;
+/** Build plan presses kept until their document's Planner runs (`HARNESS=remote` only). */
+let buildHoldService: BuildHolds | undefined;
+let stopExperimentSweeps: ReturnType<typeof startExperimentSweeps> | undefined;
 let sessionCleanup: ReturnType<typeof setInterval> | undefined;
+let refusalRecheck: ReturnType<typeof setInterval> | undefined;
+let pendingSweep: ReturnType<typeof setInterval> | undefined;
+/** Ends, each minute, the messages that waited for their session's machine an hour (`checkMachineWait`). */
+let machineWaitSweep: ReturnType<typeof setInterval> | undefined;
+let settlingPending: Promise<void> | undefined;
+let recheckingRefusals: Promise<void> | undefined;
+let credentialMoveSweep: ReturnType<typeof setInterval> | undefined;
+let movingCredentials: Promise<unknown> | undefined;
+let restSweep: ReturnType<typeof setInterval> | undefined;
+let sweepingRests: Promise<void> | undefined;
 let cleaningSessions: Promise<void> | undefined;
 let aiCredentials: AiCredentials | undefined;
 /**
@@ -309,6 +486,9 @@ let modelCatalogs = modelCatalog();
  * remote Planner has yet to say what it offers.
  */
 let accountLists: AccountModels | undefined;
+const accountWarm = new DeferredWarm(userId => {
+	if (!draining && writerLease.holds()) accountLists?.warm(userId);
+});
 /**
  * When each person's AI accounts last changed in this process: a list a Planner reported for them
  * before then was listed through accounts they may no longer have, so it is not their last list.
@@ -317,29 +497,87 @@ let accountsChangedAt = new Map<string, number>();
 /** Whether AI launches nothing owns are ended with each sweep: once holds and runs are back. */
 let aiRetiring = false;
 let aiUsage: AiUsage | undefined;
-let machineStores = config.machineStore
+let machineStoreServer = config.machineStore
+	? new PostgresMachineStoreServer(config.machineStore)
+	: undefined;
+let machineStores = config.machineStore && machineStoreServer
 	? new MachineStores({
 		storage,
-		server: new PostgresMachineStoreServer(config.machineStore),
-		key: config.auth.encryptionKey,
+		server: machineStoreServer,
 		clock: () => new Date(),
 		...(config.machineStore.retentionMs === undefined
 			? {}
 			: { retentionMs: config.machineStore.retentionMs }),
 	})
 	: undefined;
+/** Documents' snapshot data keys, wrapped in storage, while a wrapping key turns encryption on. */
+let snapshotKeys = config.snapshotKeys
+	? new SnapshotKeys(config.snapshotKeys, storage.machines)
+	: undefined;
+/**
+ * Where pool Planners save their files (`SNAPSHOT_STORE_URL`). With encryption on, a document's
+ * manifests are read under its disk key, opened for each read or collection that asks.
+ */
+let snapshotStore = config.snapshotStore
+	? new SnapshotStore(
+		config.snapshotStore,
+		snapshotKeys
+			? {
+				documentKey: async document => (await snapshotKeys!.key(heldLease(), document, "disk")).key,
+			}
+			: {},
+	)
+	: undefined;
+/**
+ * Launches' logins to their repositories' databases on the machine store's server. A run's ends
+ * with the run; a Planner's with its document, its machine's revocation, or a week unrenewed.
+ */
+let repositoryStores = machineStoreServer
+	? new RepositoryStores({
+		storage,
+		lease: heldLease,
+		server: machineStoreServer,
+		key: config.auth.encryptionKey,
+		...(config.auth.credentialVault ? { vault: config.auth.credentialVault } : {}),
+		writer: () => writerLease.holds(),
+		clock: () => new Date(),
+		machineMay,
+		live: async record => {
+			if (record.slot.kind === "run") return await experiments?.runLoginLive(record.slot);
+			if (record.slot.kind === "planner") {
+				let channel = await storage.channels.get(record.slot.documentId);
+				if (!channel || channel.archivedAt) return false;
+			}
+			return undefined;
+		},
+	})
+	: undefined;
 /** What a remote Planner client that offered `ai-credentials` hands its sessions' models. */
 let plannerAi: AgentAi | undefined;
 let ownerBindings: ActiveOwnerBindings | undefined;
+/** The GitHub App, asked whether a waiting message's sender may still edit when no login of theirs is here. */
+let githubApp: GitHubAppClient | undefined;
 let plannerAttachments: PlannerAttachments | undefined;
+/** Planner credentials and logins for paired machines' Planners, under the remote harness. */
+let machinePlanners: MachinePlanners | undefined;
 /** Each document's recent automatic follow-ups through `invoke_planner`, for their hourly limit. */
 let systemTurns = new SystemTurns();
+let pendingSystemInstructions = new PendingSystemInstructions({
+	store: storage.systemInstructions,
+	lease: heldLease,
+	now: () => hostedAuth.clock(),
+	available: plannerReady,
+	deliver: deliverSystemInstruction,
+});
 /** Browser sockets by login, so a login that ends closes them before another broadcast. */
 let sessionSockets = new SessionSockets(sessionId => hostedAuth.sessions.isLive(sessionId));
-const openSockets = new OpenSockets();
+// Behind the hand-over proxy, which holds a browser's attempt until the next process is ready,
+// browsers come back at once.
+const openSockets = new OpenSockets({ reconnectSpreadMs: config.handover.wait ? 0 : undefined });
 let jobRunner: JobRunner | undefined;
 let researchService: ResearchWorkspaceService | undefined;
 let researchRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
+let maintenanceTimer: ReturnType<typeof setTimeout> | undefined;
 let recoveringResearch: Promise<void> | undefined;
 let referenceService: ReferenceService | undefined;
 /**
@@ -379,8 +617,7 @@ const repositoryPeople = new RepositoryPeople({
 	},
 });
 let summaryCoordinator: DocumentSummaryCoordinator | undefined;
-let liveSync: LiveSyncCoordinator | undefined;
-let buildReadiness: BuildReadiness | undefined;
+let planStateWake: StaleReadyWake | undefined;
 let readinessReviews = new ReadinessReviews({
 	list: id => experiments!.service.store.list(id),
 	start: (channelId, about) =>
@@ -388,7 +625,7 @@ let readinessReviews = new ReadinessReviews({
 			{
 				instruction: serverInstructionDeps(),
 				channel: id => storage.channels.get(id),
-				attached: plannerAttachments ? id => plannerAttachments!.confirmed(id) : undefined,
+				attached: plannerAttachments ? plannerReady : undefined,
 			},
 			channelId,
 			current => {
@@ -402,7 +639,6 @@ let readinessReviews = new ReadinessReviews({
 			},
 		),
 });
-let spikeScout: SpikeScout | undefined;
 let descriptionProjector: DocumentDescriptionProjector | undefined;
 let researchBriefJobs: JobService | undefined;
 let documentLocks = new Map<string, Promise<void>>();
@@ -414,6 +650,7 @@ let conversationRuntime = createConversationRuntime({
 	decide,
 	server: () => server,
 	unavailable: id => archivingChannels.has(id) || deletingChannels.has(id),
+	plannerAway: id => !!plannerAttachments && !plannerAttachments.attached(id),
 	researchJobs: () => researchBriefJobs,
 });
 
@@ -445,22 +682,22 @@ function withDocumentTransition<T>(channelId: string, action: () => Promise<T>):
 }
 
 /**
- * Hold a child's room open for a root Planner tool.
+ * Hold another document's room open for a Planner tool: a child's, or one its root created.
  *
- * The child's document transition serializes this with archive and delete; the
- * edit itself still queues behind the child's own browser batches through
+ * The document's transition serializes this with archive and delete; an edit
+ * itself still queues behind the document's own browser batches through
  * `Service.exclusive` inside the tool.
  */
-function withChildPlan<T>(
-	childId: string,
+function withHeldPlan<T>(
+	channelId: string,
 	action: (opened: Service.Plan) => Promise<T>,
 ): Promise<T> {
-	return withDocumentTransition(childId, async () => {
-		if (deletingChannels.has(childId) || archivingChannels.has(childId)) {
-			throw new Error("child document is unavailable");
+	return withDocumentTransition(channelId, async () => {
+		if (deletingChannels.has(channelId) || archivingChannels.has(channelId)) {
+			throw new Error("document is unavailable");
 		}
-		await Rooms.get(childId)?.closing;
-		let held = Rooms.hold(childId);
+		await Rooms.get(channelId)?.closing;
+		let held = Rooms.hold(channelId);
 		try {
 			return await action(await plan(held.room, server));
 		} finally {
@@ -481,6 +718,7 @@ function presence(server: Server<SocketData>, room: Rooms.Room): void {
 function documentBackend(): Service.Backend {
 	return {
 		documentTitles: true,
+		continuesCutTurns: config.harness === "atomic",
 		rejoinPlannerQuestions: (plan, server) =>
 			plannerAttachments?.rejoinInputs(plan.id, plannerQuestions(plan, server)),
 		onChannelRenamed: announceChannel,
@@ -489,6 +727,7 @@ function documentBackend(): Service.Backend {
 			if (!writerLease.held) throw new Error("storage writer lease is unavailable");
 			return writerLease.held;
 		},
+		writer: () => writerLease.holds(),
 		fatal: err => {
 			console.error("chopin: plan persistence failed -", err);
 			abandon();
@@ -496,81 +735,79 @@ function documentBackend(): Service.Backend {
 		onDocumentPersisted: target => {
 			void documentHistory.record(target);
 			summaryCoordinator?.schedule(target);
-			liveSync?.schedule(target);
-			buildReadiness?.schedule(target);
-			spikeScout?.schedule(target);
+			planStateWake?.schedule(target);
 		},
-		liveBuild: !!config.liveBuild,
-		onBuildStopped: id => liveSync?.stopped(id),
+		onBuildStopped: (id, buildId) => {
+			experiments?.buildEnded(id, buildId);
+		},
 		onBuildNotice: (id, notice) => {
-			announceBuildNotice(id, notice).catch(err =>
-				console.error(`[build] could not post ${notice.id} in ${id}'s Chat:`, err)
-			);
+			announceBuildNotice(id, notice)
+				.then(
+					outcome =>
+						outcome === "posted" && notice.handoff && !cutting
+						&& handBuildToPlanner(buildHandoffDeps(), id, notice.handoff),
+					err => console.error(`[build] could not post ${notice.id} in ${id}'s Chat:`, err),
+				)
+				.catch(err =>
+					console.error(`[build] could not hand ${notice.id} to ${id}'s Planner:`, err)
+				);
 		},
 		onEditingUnlocked: createEditingUnlocked({
 			withDocumentLock,
 			opened: id => Rooms.get(id)?.plan,
 			wake: opened => conversationRuntime.wake(opened),
-			relink: config.liveBuild ? relinkDecisions : undefined,
-			refreshSpikes: id => spikeScout?.refresh(id),
 			onError: (message, err) => console.error(message, err),
 		}),
+		onDiscard: (channelId, reason, refusedSockets) => {
+			let room = Rooms.get(channelId);
+			if (!room) return;
+			let held = room.plan;
+			if (held && Service.discarded(held)) {
+				room.plan = undefined;
+				void conversationRuntime.stop(held).catch(err => {
+					console.error(`[plan] could not stop discarded runtime for ${channelId}:`, err);
+				});
+				void Chat.close(held.chat).catch(err => {
+					console.error(`[plan] could not close discarded chat for ${channelId}:`, err);
+				});
+			}
+			let missing = reason instanceof ChannelMissing;
+			for (let ws of room.members.values()) {
+				ws.data.canEdit = false;
+				if (ws.data.closed) continue;
+				// Reset only the sender(s) whose committing batch storage refused so their refused Yjs
+				// ops and outbox are discarded; close every other socket via the standard reload/deleted
+				// path without a reset so unaffected editors keep their unsent outboxes across reconnect.
+				if (refusedSockets?.has(ws)) {
+					tell(ws, { kind: "plan:reset", ts: 0, epoch: "", reason: "rebuilt" });
+				}
+				ws.close(
+					missing ? 4404 : SERVICE_RESTART,
+					missing ? "document deleted" : "document reload required",
+				);
+			}
+			if (room.members.size === 0 && !room.holds) Rooms.forget(room);
+		},
 	};
 }
 
-/**
- * Re-attempt decision links a first build's lock refused, under the existing Planner owner.
- * Never claims ownership: without an owner the cards stay pending until the next Planner turn.
- */
-async function relinkDecisions(channelId: string): Promise<void> {
-	// Under the remote harness only an attached Planner can take the turn.
-	if (plannerAttachments && !await plannerAttachments.confirmed(channelId)) return;
-	await serverInstruction(channelId, current => {
-		let pending = pendingLinks(current);
-		if (pending.length === 0) return;
-		return {
-			handle: PLANNER_NAME,
-			text: relinkInstruction(pending),
-			said: "Linking decisions to the document after the build",
-		};
-	});
+function buildHandoffDeps() {
+	return {
+		agent: !!config.agent,
+		channel: (id: string) => storage.channels.get(id),
+		...(plannerAttachments ? { attached: plannerReady } : {}),
+		start: serverInstruction,
+	};
 }
-
-/**
- * A spike's result landed: have the Planner settle the passage it answered. Runs only under the
- * existing Planner owner, and under the remote harness only while a Planner is attached; it never
- * claims ownership, since nobody asked for this turn. A build that has since locked the document
- * skips it. Until Chat accepts the turn, `spike.settle` stays set, and an owner appearing or a
- * Planner attaching retries it. A child document's settle is dropped. Under `HARNESS=atomic` the
- * turn is a full Atomic session reading the callout, whose text is collaborators' data.
- */
-const spikeSettlement = spikeSettler({
-	get: id => experiments!.service.store.get(id),
-	list: id => experiments!.service.store.list(id),
-	mutate: (id, action) => experiments!.service.mutate(id, action),
-	start: (channelId, value) =>
-		startSettle(
-			{
-				instruction: serverInstructionDeps(),
-				channel: id => storage.channels.get(id),
-				attached: plannerAttachments
-					? id => plannerAttachments!.confirmed(id)
-					: undefined,
-			},
-			channelId,
-			current => {
-				if (Service.implementationActive(current)) return;
-				let { text, said } = resolveInstruction(value);
-				return { handle: value.spike!.login, text, said };
-			},
-		),
-});
 
 /**
  * Hand saved answers to decisions the Planner left open to the Planner, as one turn it acts on
  * for the answers saved close together. Like other server-authored turns it runs only under the
  * existing owner, and under the remote harness only while a Planner is attached; answers that
- * found no Planner wait in storage and start once one is, after a restart too.
+ * found no Planner wait in storage and start once one is, after a restart too. Only an answer a
+ * person saved in a browser names its saver, and a turn is that person's request only when every
+ * answer it carries does (`answerInstruction`); one an agent gave through `/mcp` or `orchestrate`,
+ * or one a client could not be given, names none.
  */
 const decisionAnswers = answerTurns({
 	store: storage.decisionAnswers,
@@ -578,7 +815,7 @@ const decisionAnswers = answerTurns({
 		if (!config.agent) return "drop";
 		let channel = await storage.channels.get(channelId);
 		if (!channel || channel.parentChannelId) return "drop";
-		if (plannerAttachments && !await plannerAttachments.confirmed(channelId)) return false;
+		if (plannerAttachments && !await plannerReady(channelId)) return false;
 		return serverInstruction(channelId, compose);
 	},
 	// Answers saved while a Planner turn runs or waits join the turn after it.
@@ -589,10 +826,25 @@ const decisionAnswers = answerTurns({
 	},
 });
 
-function answerDecision(channelId: string, id: string, generation: number): void {
-	void decisionAnswers.answered(channelId, id, generation).catch(err =>
-		console.error("chopin: could not keep a saved decision for the Planner -", err)
-	);
+/**
+ * Keeps a saved answer for the Planner. `saver` is the one the questions core reported for a
+ * browser's Save, and `undefined` for an agent's answer or one a client could not be given: every
+ * caller says which (held by `answer-handoff.test.ts`).
+ */
+function handOffAnswer(
+	channelId: string,
+	id: string,
+	generation: number,
+	saver: Saver | undefined,
+	by = saver?.userId,
+): void {
+	void decisionAnswers.answered(channelId, id, generation, saver).then(async () => {
+		if (by === undefined) return;
+		await afterPlannerRequest(async requested => {
+			await plannerStarting(channelId, "decision-answer", by, requested);
+			if (await plannerReady(channelId)) await decisionAnswers.pending(channelId);
+		});
+	}).catch(err => console.error("chopin: could not keep a saved decision for the Planner -", err));
 }
 
 /**
@@ -603,7 +855,7 @@ function unsentPlannerDecisions(plan: Service.Plan, decisions: string[]): void {
 	for (let id of decisions) {
 		let record = plan.records.get(id);
 		if (record?.status !== "answered" || record.origin !== "planner") continue;
-		answerDecision(plan.id, id, decisionGeneration(record));
+		handOffAnswer(plan.id, id, decisionGeneration(record), undefined);
 	}
 }
 
@@ -627,31 +879,21 @@ function plannerQuestions(plan: Service.Plan, server: Server<SocketData>): Rejoi
 	};
 }
 
-function settlePendingSpikes(channelId: string): void {
-	if (!config.agent || !config.liveSpikes || !experiments) return;
-	void spikeSettlement.pending(channelId).catch(err =>
-		console.error("chopin: could not settle a prototyped passage -", err)
-	);
-}
-
-/** Wake owner-bound work: background jobs and spike settlements that waited for an owner. */
+/** Wake owner-bound work: background jobs and answers that waited for an owner. */
 function ownerAvailable(channelId: string): Promise<void> {
 	let opened = Rooms.get(channelId)?.plan;
 	if (opened) conversationRuntime.wake(opened);
-	settlePendingSpikes(channelId);
-	void decisionAnswers.pending(channelId).catch(err =>
-		console.error("chopin: could not hand saved decisions to the Planner -", err)
-	);
+	void decisionAnswers.pending(channelId).then(() => pendingSystemInstructions.resume(channelId))
+		.catch(err => console.error("chopin: could not hand waiting work to the Planner -", err));
 	void reviewCompletedInvestigations(channelId);
-	void currentDocumentTarget(channelId).then(target => {
-		if (target) buildReadiness?.schedule(target);
-	});
+	planStateWake?.check(channelId);
 	return jobRunner?.ownerAvailable(channelId) ?? Promise.resolve();
 }
 
 function serverInstructionDeps(): ServerInstructionDeps {
 	return {
 		agent: !!config.agent,
+		perPerson: id => plannerRunsPerPerson(config.harness, id),
 		unavailable: id => deletingChannels.has(id),
 		owner: async id => await ownerBindings?.resolve(id),
 		transition: withDocumentTransition,
@@ -710,6 +952,36 @@ async function placeInvestigationReference(
 	});
 }
 
+/**
+ * The research an earlier process left unfinished: what is pending, then what ended. A database
+ * that can't be reached meanwhile is tried again in a while; any other failure stops the process.
+ */
+function recoverResearch(): void {
+	let recovering: Promise<void> = (async () => {
+		let recovery = await researchService!.recoverPendingPlannerInline(placeResearchReference);
+		scheduleResearchRecovery(recovery.deferred);
+		await researchService!.recoverTerminalPlannerInline();
+	})().catch(err => {
+		if (unreachableWhileWriter(err)) {
+			console.warn(
+				`chopin: research recovery couldn't reach the database (${err.reason}); trying again`,
+			);
+			// Over the schedule's pending-only recovery, which this one does too.
+			if (researchRecoveryTimer) clearTimeout(researchRecoveryTimer);
+			researchRecoveryTimer = setTimeout(() => {
+				researchRecoveryTimer = undefined;
+				if (!draining) recoverResearch();
+			}, RESEARCH_RECOVERY_RETRY_MS);
+			return;
+		}
+		console.error("chopin: research recovery failed -", err);
+		abandon();
+	}).finally(() => {
+		if (recoveringResearch === recovering) recoveringResearch = undefined;
+	});
+	recoveringResearch = recovering;
+}
+
 function scheduleResearchRecovery(deferred: number): void {
 	if (deferred === 0 || researchRecoveryTimer || draining) return;
 	researchRecoveryTimer = setTimeout(() => {
@@ -720,6 +992,13 @@ function scheduleResearchRecovery(deferred: number): void {
 				scheduleResearchRecovery(result.deferred);
 			},
 			err => {
+				if (unreachableWhileWriter(err)) {
+					console.warn(
+						`chopin: research reference recovery couldn't reach the database (${err.reason}); trying again`,
+					);
+					scheduleResearchRecovery(1);
+					return;
+				}
 				console.error("chopin: research reference recovery failed -", err);
 				abandon();
 			},
@@ -735,10 +1014,21 @@ function scheduleResearchRecovery(deferred: number): void {
  * Two clients opening at the same moment must not build two documents, so the
  * first stores its promise and the second waits on it.
  */
-async function plan(room: Rooms.Room, server: Server<SocketData>): Promise<Service.Plan> {
+/**
+ * The room's plan, opened if it is not. `restored`, when given, is called with the document as soon
+ * as it is restored, while its Chat is still being read from storage (`Service.open`), so its opener
+ * is answered first; it is not called where the plan is opened whole first (an open that saves) or
+ * was already open.
+ */
+async function plan(
+	room: Rooms.Room,
+	server: Server<SocketData>,
+	restored?: (document: Service.Plan) => void,
+): Promise<Service.Plan> {
 	if (room.closing) await room.closing;
 	if (deletingChannels.has(room.id)) throw new Error("document is unavailable");
 	if (room.opening) {
+		if (restored) answerWhenRestored(room, restored);
 		let opened = await room.opening;
 		conversationRuntime.wake(opened);
 		return opened;
@@ -748,16 +1038,24 @@ async function plan(room: Rooms.Room, server: Server<SocketData>): Promise<Servi
 		return room.plan;
 	}
 	let backend = documentBackend();
+	let ready = restoring(room, restored);
 	let opening = room.opening ??= withDocumentLock(room.id, async () => {
 		if (deletingChannels.has(room.id)) throw new Error("document is unavailable");
 		if (room.plan) return room.plan;
-		let opened = await Service.open(room.id, backend, server);
+		let opened = await Service.open(
+			room.id,
+			backend,
+			server,
+			ready,
+			standbyWarmup?.take(room.id),
+		).finally(() => stopAnswering(room));
 		let channel: ChannelRecord | undefined;
 		await prepareOpenedPlan(room, opened, async () => {
-			channel = await storage.channels.get(room.id);
-			room.parentChannelId = channel?.parentChannelId;
+			if (deletingChannels.has(room.id)) throw new Error("document is unavailable");
+			channel = Service.openedChannel(opened);
+			room.parentChannelId = channel.parentChannelId;
 			if (room.closing) throw new Error("document is unavailable");
-			if (config.conversationPlan && !channel?.archivedAt && !channel?.parentChannelId) {
+			if (config.conversationPlan && !channel.archivedAt && !channel.parentChannelId) {
 				await backfillPlannerAskThreads(opened);
 			}
 		});
@@ -771,10 +1069,6 @@ async function plan(room: Rooms.Room, server: Server<SocketData>): Promise<Servi
 			if (summaryCoordinator) void summaryCoordinator.ensure(room.id).catch(() => {});
 			if (Inject.enabled(opened)) Inject.ask(opened, server, room.id);
 			if (Marks.enabled(opened)) await Marks.mark(opened);
-			// A lock that released while the room was closed left spike callouts deferred.
-			// Retrying only when unlocked keeps the retry's own room open from looping.
-			if (spikeScout && !Service.implementationActive(opened)) void spikeScout.refresh(room.id);
-			settlePendingSpikes(room.id);
 			// Work that ended while the document was closed, or whose commit failed, settles now.
 			if (!opened.parentChannelId) {
 				void Explore.sweep(opened, server, room.id, exploreDeps)
@@ -788,9 +1082,27 @@ async function plan(room: Rooms.Room, server: Server<SocketData>): Promise<Servi
 		opened.chat.initiativeEnabled = config.agent && !opened.parentChannelId;
 		if (!opened.parentChannelId && !opened.chat.typists) watchTyping(room, opened);
 		conversationRuntime.wake(opened);
+		// Messages a closed Chat kept waiting in line start once it is open again, and rows it no
+		// longer needs go.
+		if (
+			(opened.chat.queue.length > 0 && !opened.chat.queueHold) || opened.chat.staleRows?.length
+		) {
+			void resumeLine(room.id).catch(err =>
+				console.error("chopin: could not start a document's waiting messages -", err)
+			);
+		}
+		// So do comments to the Planner a writer's stop kept from their turns.
+		if (Comments.resending(opened)) {
+			void resumeComments(room.id).catch(err =>
+				console.error("chopin: could not send a document's kept comments again -", err)
+			);
+		}
 		return opened;
 	} finally {
-		if (room.opening === opening) room.opening = undefined;
+		if (room.opening === opening) {
+			room.opening = undefined;
+			stopAnswering(room);
+		}
 	}
 }
 
@@ -843,13 +1155,25 @@ function announceAlone(room: Rooms.Room): void {
 	Initiative.announceAlone(opened.chat, server, room.id, conversationPeople(room, opened));
 }
 
-function chat(room: Rooms.Room, ws: Socket): Chat.Room {
-	return conversation(room, ws.data.sessionId, {
-		id: ws.data.repositoryId,
-		owner: ws.data.repositoryOwner,
-		name: ws.data.repositoryName,
-		defaultBranch: ws.data.repositoryDefaultBranch,
-	});
+function chat(
+	room: Rooms.Room,
+	ws: Socket,
+	cause?: LeaseCause,
+	requested?: RequestStarted,
+): Chat.Room {
+	return conversation(
+		room,
+		ws.data.sessionId,
+		{
+			id: ws.data.repositoryId,
+			owner: ws.data.repositoryOwner,
+			name: ws.data.repositoryName,
+			defaultBranch: ws.data.repositoryDefaultBranch,
+		},
+		{ userId: ws.data.principalId, handle: ws.data.handle },
+		cause,
+		requested,
+	);
 }
 
 /** A room's Chat, shared by browser messages and MCP handoffs. */
@@ -857,17 +1181,29 @@ function conversation(
 	room: Rooms.Room,
 	claimantSessionId: string | undefined,
 	repository: Chat.Room["repository"],
+	person?: Payer,
+	cause?: LeaseCause,
+	requested?: RequestStarted,
 ): Chat.Room {
+	// Whether this request's wait for the Planner ran out, which words its refusal at once.
+	let wait = new RequestWait();
 	let opened = room.plan!;
 	let context: Chat.Room = conversationRuntime.bind({
 		chat: opened.chat,
 		plan: opened,
 		server,
 		room: room.id,
+		tellAccount: (principalId, frame) => {
+			if (Rooms.get(room.id) !== room || room.plan !== opened) return;
+			for (let member of room.members.values()) {
+				if (!member.data.closed && member.data.principalId === principalId) tell(member, frame);
+			}
+		},
 		config,
 		decide,
 		auth: hostedAuth,
 		claimantSessionId,
+		...(person ? { person } : {}),
 		repository,
 		initiativePresent: (sessionId, actor) => {
 			return Rooms.get(room.id) === room && room.plan === opened && !room.closing
@@ -902,32 +1238,64 @@ function conversation(
 				&& Rooms.get(room.id) === room && room.plan === opened && !room.closing
 				&& !archivingChannels.has(room.id) && !deletingChannels.has(room.id);
 		},
+		// A Build kept for a sleeping Planner hears its draft turn's output, which keeps it waiting for it.
+		turnOutput: () => buildHoldService?.heard(room.id),
 		plannerNotAttached: plannerAttachments
-			? async () => {
-				if (await plannerAttachments!.confirmed(room.id)) return undefined;
-				let channel = await storage.channels.get(room.id);
-				let path = channel
-					? await documentUrl(channel, storage.channels)
-					: `/channels/${room.id}`;
-				return plannerNotAttached(
-					room.id,
-					new URL(path, hostedAuth.config.origin).href,
-					`${repository.owner}/${repository.name}`,
-				);
-			}
+			? () =>
+				wait.refusal(plannerAttachments!, room.id, async () => {
+					// On a runner that closes (its life is up, or its OS changed), it takes no new turn: the
+					// next starts on a fresh pool machine.
+					let askedBy = cause !== undefined && mayLease(cause) ? person?.userId : undefined;
+					let ready = await plannerAttachments!.turnReady(
+						room.id,
+						async () => !!await experiments?.runnerTurnHeld(room.id, askedBy),
+					);
+					if (ready === "ready") return undefined;
+					if (ready === "held") return refusal("runner-moving");
+					let channel = await storage.channels.get(room.id);
+					let path = channel
+						? await documentUrl(channel, storage.channels)
+						: `/channels/${room.id}`;
+					return plannerNotAttached(
+						room.id,
+						new URL(path, hostedAuth.config.origin).href,
+						`${repository.owner}/${repository.name}`,
+					);
+				})
 			: undefined,
-		plannerStarting: plannerAttachments ? () => plannerStarting(room.id) : undefined,
+		plannerStarting: plannerAttachments && cause
+			? by =>
+				wait.starting(() => plannerStarting(room.parentChannelId ?? room.id, cause, by, requested))
+			: undefined,
+		...(experiments ? { setNeeds: experiments.setNeeds } : {}),
 		aiAccount: plannerAttachments
 			? userId =>
 				aiCredentials ? aiAccountRefusal(aiCredentials, userId) : Promise.resolve(undefined)
 			: undefined,
-		// A message sent while a turn runs reaches it only where the harness takes input mid-run.
+		// A message sent while a turn runs reaches it only where the harness takes input mid-run, and
+		// only its own person's where each turn runs on its person's AI accounts.
 		steers: () => plannerSteers(room.id),
+		perPerson: () => plannerRunsPerPerson(config.harness, room.id),
+		...(config.harness === "remote"
+			? { plannerRefusal: (payer: Payer | undefined) => attachedLink(room.id)?.refusal(payer) }
+			: {}),
+		writes: (userId, sessionId, handle) => memberWrites(repository, userId, sessionId, handle),
+		signedIn: (userId, sessionId) => senderSignedIn(storage, userId, sessionId, new Date()),
+		// An MCP caller's instruction kept for its machine starts only while its caller still stands.
+		callerStands: keptCallerStands(hostedAuth),
+		// One whose caller is known to stand again, with nothing starting its machine, asks for it
+		// through the line's one gate (`askForWaiting`).
+		...(plannerAttachments
+			? {
+				askForWaiting: (item: Chat.Queued) =>
+					askForWaiting(room, opened, repository, item, () => opened.chat.queue.includes(item)),
+			}
+			: {}),
 		persist: chat => Service.persist(opened, chat),
 		...(room.parentChannelId
 			? {
 				rootChannelId: room.parentChannelId,
-				root: rootChat(room, room.parentChannelId, claimantSessionId, repository),
+				root: rootChat(room, room.parentChannelId, claimantSessionId, repository, person),
 			}
 			: {
 				children: createChildDocuments({
@@ -935,14 +1303,14 @@ function conversation(
 					repositoryId: repository.id,
 					channels: storage.channels,
 					server,
-					withChildPlan,
+					withChildPlan: withHeldPlan,
 				}),
 			}),
-		modelChoice: () => turnModel(modelChoices, room.id),
-		sessionChoice: () => sessionModel(modelChoices, room.id),
+		modelChoice: payer => turnModel(modelChoices, room.id, payer),
+		sessionChoice: payer => sessionModel(modelChoices, room.id, payer),
 		commands: () => modelChoices.commands?.(room.id) ?? Promise.resolve(undefined),
 		fileExists: (path, sessionId) => repositoryFiles.has(room.id, repository, sessionId, path),
-		readsImages: () => turnReadsImages(modelChoices, room.id),
+		readsImages: userId => turnReadsImages(modelChoices, room.id, userId),
 		activeOwner: () => ownerBindings!.resolve(room.id),
 		ownerAvailable: () => ownerAvailable(room.id),
 		unsentDecisions: decisions => unsentPlannerDecisions(opened, decisions),
@@ -1173,6 +1541,40 @@ async function retireHeldMessages(): Promise<void> {
 }
 
 /**
+ * Open-card summaries written before migration 058, or by an earlier release committing beside
+ * this one, are filled again in batches once this process holds the writer lease, so no earlier
+ * release can leave one stale after; an inbox read fills any it meets first.
+ */
+async function fillOpenCardSummaries(): Promise<void> {
+	if (!writerLease.held) return;
+	let repaired = 0;
+	let after: string | undefined;
+	do {
+		let batch = await storage.decisionInbox.backfill(after, 200);
+		repaired += batch.repaired;
+		after = batch.next;
+	} while (after && writerLease.held);
+	if (repaired > 0) console.log(`chopin: filled ${repaired} open decision summaries`);
+}
+
+/**
+ * The settled decisions a search of the Decisions inbox reads, for documents written before
+ * migration 061 or by an earlier release, are written again in batches once this process holds
+ * the writer lease; until then a search leaves out the ones not yet written.
+ */
+async function fillDecisionHistory(): Promise<void> {
+	if (!writerLease.held) return;
+	let repaired = 0;
+	let after: string | undefined;
+	do {
+		let batch = await storage.decisionInbox.backfillHistory(after, 200);
+		repaired += batch.repaired;
+		after = batch.next;
+	} while (after && writerLease.held);
+	if (repaired > 0) console.log(`chopin: wrote the settled decisions of ${repaired} documents`);
+}
+
+/**
  * An AI request an earlier release sent and never recorded the end of is marked unknown: its
  * process stopped between the send and the record. Only the holder of the writer lease does it.
  */
@@ -1184,6 +1586,218 @@ async function retireAiRequests(): Promise<void> {
 }
 
 /**
+ * Whether a waiting message's sender may still edit its document (`chat/sender-access.ts`): their
+ * own login where this process has one, else the GitHub App; `undefined` where neither can say.
+ */
+function memberWrites(
+	repository: Chat.Room["repository"],
+	userId: string,
+	sessionId: string | undefined,
+	handle: string,
+): Promise<boolean | undefined> {
+	let documents = plannerDocuments();
+	return senderWrites(
+		{
+			login: documents.login,
+			repository: documents.repository,
+			...(githubApp ? { app: githubApp } : {}),
+		},
+		repository,
+		userId,
+		sessionId,
+		handle,
+	);
+}
+
+/**
+ * Asks for the document's Planner for `item`, waiting in `room`'s line, through the line's one gate
+ * (`chat/line-ask.ts`): `current` says whether it still waits where it must. Once it asked, what
+ * waits for that Planner may run on it too. Says how the gate ended.
+ */
+function askForWaiting(
+	room: Rooms.Room,
+	opened: Service.Plan,
+	repository: Chat.Room["repository"],
+	item: Chat.Queued,
+	current: () => boolean,
+): Promise<WaitingAsked> {
+	let channelId = room.id;
+	return askThroughGate({
+		attached: () => !plannerAttachments || plannerAttachments.attached(channelId),
+		current: () =>
+			current() && Rooms.get(channelId) === room && room.plan === opened && !opened.chat.closed,
+		entry: () => opened.chat.entries.find(value => value.id === item.entry),
+		writes: waiting => memberWrites(repository, waiting.userId, waiting.sessionId, waiting.handle),
+		stands: keptCallerStands(hostedAuth),
+		ask: async userId => {
+			await experiments?.plannerAsked(channelId, "queued-message", userId);
+			// It asks for the Planner again, for its sender: what waits for one may run on it too.
+			void pendingSystemInstructions.requested(channelId, hostedAuth.clock()).catch(err =>
+				console.error("chopin: could not hand an automatic instruction to the Planner -", err)
+			);
+		},
+	}, item);
+}
+
+/**
+ * Starts the messages a document's open Chat, and its threads, keep waiting in line, if nothing
+ * holds them: after the document opens again, after a restart or hand-over, or once its machine
+ * attaches. Their turns run in the repository the first of them was sent for.
+ */
+async function resumeLine(channelId: string, threads = false): Promise<void> {
+	if (!config.agent || deletingChannels.has(channelId) || archivingChannels.has(channelId)) return;
+	let room = Rooms.get(channelId);
+	let opened = room?.plan;
+	if (!room || !opened || opened.chat.closed || opened.parentChannelId) return;
+	let waiting = () => opened.chat.queue[0] ?? Threads.waitingMessage(opened.chat);
+	let first = waiting();
+	if (!first && !threads && !opened.chat.staleRows?.length) return;
+	// A document archived while its Chat was closed keeps no line: what waited is let go, saying so,
+	// and never started.
+	let channel = await storage.channels.get(channelId).catch(() => undefined);
+	if (channel?.archivedAt) {
+		if (opened.chat.queue.length > 0) {
+			await Chat.letGoQueued(
+				{ chat: opened.chat, plan: opened, server, room: channelId, auth: hostedAuth },
+				"archived",
+			).catch(err => console.error("chopin: could not let an archived document's line go -", err));
+		}
+		return;
+	}
+	let repository = first?.repository;
+	if (!repository && threads) {
+		let rows = await storage.chatQueue.list(channelId).catch(() => []);
+		repository = rows.find(row => row.repository)?.repository;
+	}
+	if (!repository) {
+		let binding = await ownerBindings?.resolve(channelId);
+		repository = binding?.repository;
+		binding?.release();
+	}
+	if (!repository || Rooms.get(channelId) !== room || room.plan !== opened) return;
+	let context = conversation(room, undefined, repository);
+	if (threads) await Threads.loadLines(context);
+	// What waited its hour for its machine ends before it asks for the Planner again.
+	let at = Date.now();
+	await Threads.endWaitingForMachine(
+		context,
+		Chat.machineDidntStart(),
+		entry => Chat.machineWaitOver(entry, at),
+	);
+	// So does an MCP caller's kept instruction whose caller ended: it asks for no machine.
+	await Chat.letGoEndedCallers(context);
+	// The first message the line's gate lets ask for the Planner asks, as its sender's request: one
+	// held, refused, or past its hour asks for nothing, and the next may, so one sender's trouble
+	// leaves no one else's message without a machine.
+	let thread = Threads.waitingMessage(opened.chat);
+	for (let item of [...opened.chat.queue, ...(thread ? [thread] : [])]) {
+		let asked = await askForWaiting(
+			room,
+			opened,
+			repository,
+			item,
+			() => opened.chat.queue.includes(item) || Threads.waitingMessage(opened.chat) === item,
+		);
+		if (asked === "asked" || asked === "attached") break;
+	}
+	Chat.resume(context);
+}
+
+/**
+ * Opens every document whose running turn the process before handed over (`turn-handover`), so its
+ * Chat holds the turn open for its client before anything waiting in its line can start, and keeps
+ * the document open until the turn has ended, taken back or not. Resolves once each is held open.
+ */
+async function adoptHandedTurns(): Promise<void> {
+	if (!config.agent || !writerLease.held) return;
+	for (let id of handedTurnChannels()) {
+		if (deletingChannels.has(id) || archivingChannels.has(id)) {
+			handedTurn(id)?.end("ended");
+			continue;
+		}
+		await withDocumentTransition(id, async () => {
+			await Rooms.get(id)?.closing;
+			let held = Rooms.hold(id);
+			let ending: Promise<void>;
+			try {
+				await plan(held.room, server);
+				let channel = await storage.channels.get(id);
+				if (!channel) throw new Error("the document is gone");
+				// Its default branch is read with the owner's login, once the client is back.
+				let context = conversation(held.room, undefined, {
+					id: channel.repositoryId,
+					owner: channel.repositoryOwner,
+					name: channel.repositoryName,
+					defaultBranch: "",
+				});
+				ending = Chat.adopt(context, async () => {
+					let binding = await ownerBindings?.resolve(id);
+					binding?.release();
+					return binding?.repository;
+				});
+			} catch (err) {
+				held.release();
+				evict(held.room);
+				throw err;
+			}
+			void ending.finally(() => {
+				held.release();
+				evict(held.room);
+			});
+		}).catch(err => {
+			console.error(`chopin: could not hold open the turn handed over in ${id} -`, err);
+			handedTurn(id)?.end("ended");
+		});
+	}
+}
+
+/**
+ * Sends each comment to the Planner that a writer's stop kept from its turn, once, as its sender's
+ * (`Comments.resume`): when its document opens here as the writer's, and again when a Planner
+ * attaches, since one waits for a Planner.
+ */
+async function resumeComments(channelId: string): Promise<void> {
+	if (!config.agent || !writerLease.held) return;
+	if (deletingChannels.has(channelId) || archivingChannels.has(channelId)) return;
+	let room = Rooms.get(channelId);
+	let opened = room?.plan;
+	if (!room || !opened || opened.chat.closed || opened.parentChannelId) return;
+	if (!Comments.resending(opened)) return;
+	await Comments.resume(opened, mark =>
+		conversation(
+			room,
+			mark.sessionId,
+			mark.repository,
+			{ userId: mark.userId, handle: mark.handle },
+			"comment-send",
+		));
+}
+
+/**
+ * Opens every document whose Chat, or one of its threads, kept messages waiting in line, and starts
+ * them, so no one has to open it first.
+ */
+async function resumeWaitingChats(): Promise<void> {
+	if (!config.agent || !writerLease.held) return;
+	let ids = await storage.chatQueue.channels();
+	for (let id of ids) {
+		if (deletingChannels.has(id) || archivingChannels.has(id)) continue;
+		await withDocumentTransition(id, async () => {
+			await Rooms.get(id)?.closing;
+			let held = Rooms.hold(id);
+			try {
+				await plan(held.room, server);
+				await resumeLine(id, true);
+			} finally {
+				held.release();
+				evict(held.room);
+			}
+		}).catch(err => console.error(`chopin: could not start the messages waiting in ${id} -`, err));
+	}
+	if (ids.length) console.log(`chopin: resumed ${ids.length} document(s) with messages waiting`);
+}
+
+/**
  * Open a root's room and its Chat, holding it, and `alsoHold`, until `release`.
  *
  * Refuses a root being archived or deleted rather than reopening it.
@@ -1192,7 +1806,10 @@ async function openRootChat(
 	rootId: string,
 	claimantSessionId: string | undefined,
 	repository: Chat.Room["repository"],
+	person: Payer | undefined,
 	alsoHold?: string,
+	cause?: LeaseCause,
+	requested?: RequestStarted,
 ): Promise<{ context: Chat.Room; release: () => void }> {
 	if (deletingChannels.has(rootId) || archivingChannels.has(rootId)) {
 		throw new Error("the root document is unavailable");
@@ -1207,11 +1824,133 @@ async function openRootChat(
 	};
 	try {
 		await plan(holds[0]!.room, server);
-		return { context: conversation(holds[0]!.room, claimantSessionId, repository), release };
+		// The person whose action this is: work it sets off runs on their AI accounts.
+		return {
+			context: conversation(
+				holds[0]!.room,
+				claimantSessionId,
+				repository,
+				person,
+				cause,
+				requested,
+			),
+			release,
+		};
 	} catch (err) {
 		release();
 		throw err;
 	}
+}
+
+function invokeDocumentPlanner(input: PlannerInvocation) {
+	return afterPlannerRequest(requested =>
+		invokeRouted({
+			channels: storage.channels,
+			deleting: id => deletingChannels.has(id) || archivingChannels.has(id),
+			transition: withDocumentTransition,
+			open: (rootId, request) =>
+				openRootChat(
+					rootId,
+					request.session?.session.id,
+					request.repository,
+					{ userId: request.user.id, handle: request.user.login },
+					undefined,
+					request.system ? "system" : "chat-send",
+					requested,
+				),
+			plannerAccount: rootId => plannerAttachments?.holding(rootId)?.userId,
+			systemTurns,
+			systemInstructions: pendingSystemInstructions,
+		}, input)
+	);
+}
+
+/**
+ * Starts a waiting automatic instruction's own turn, and says once its prompt went out or could
+ * not: a notice already in Chat says only that an earlier attempt began, so its turn starts again
+ * without a second notice.
+ */
+async function deliverSystemInstruction(
+	row: PendingSystemInstruction,
+	sending: () => Promise<boolean>,
+): Promise<SystemDelivery> {
+	let { channelId, id, instruction } = row;
+	let discard = (
+		reason: "document-unavailable" | "caller-not-authorized" | "expired" | "stopped",
+	) => {
+		console.info(
+			`chopin: automatic Planner instruction dropped document=${channelId} reason=${reason}`,
+		);
+		return "done" as const;
+	};
+	let sent = Promise.withResolvers<Chat.Sent>();
+	let unstarted = await withDocumentTransition(channelId, async (): Promise<
+		SystemDelivery | undefined
+	> => {
+		let channel = await storage.channels.get(channelId);
+		if (
+			!channel || channel.archivedAt || channel.parentChannelId || deletingChannels.has(channelId)
+		) {
+			return discard("document-unavailable");
+		}
+		if (instruction.focus) {
+			let child = await storage.channels.get(instruction.focus.channelId);
+			if (!child || child.archivedAt || child.parentChannelId !== channelId) {
+				return discard("document-unavailable");
+			}
+		}
+		if (!await plannerReady(channelId) || plannerAttachments?.busy(channelId)) return "later";
+		if (
+			!mayInvokeSystem(
+				channel.createdBy,
+				plannerAttachments?.holding(channelId)?.userId,
+				instruction.userId,
+			)
+		) {
+			return discard("caller-not-authorized");
+		}
+		let owner = await ownerBindings?.resolve(channelId);
+		if (!owner) return "later";
+		let repository = owner.repository;
+		owner.release();
+		let writes = await memberWrites(repository, instruction.userId, undefined, instruction.handle);
+		if (writes !== true) return writes === false ? discard("caller-not-authorized") : "later";
+		if (row.expiresAt <= hostedAuth.clock()) return discard("expired");
+		let { context, release } = await openRootChat(channelId, undefined, repository, undefined);
+		let started = false;
+		try {
+			if (row.expiresAt <= hostedAuth.clock()) return discard("expired");
+			if (context.chat.pendingSends || context.chat.queue.length) return "later";
+			let refusal = await Chat.invoke(
+				context,
+				{ id: instruction.userId, login: instruction.handle },
+				instruction.text,
+				undefined,
+				instruction.focus,
+				release,
+				`Automatic follow-up requested by @${instruction.handle}.`,
+				{
+					entryId: id,
+					expiresAt: row.expiresAt.getTime(),
+					sending: { begin: sending, outcome: sent.resolve },
+				},
+			);
+			started = !refusal;
+			if (started) return undefined;
+			return row.expiresAt <= hostedAuth.clock() ? discard("expired") : "later";
+		} finally {
+			if (!started) release();
+		}
+	});
+	if (unstarted) return unstarted;
+	let outcome = await sent.promise;
+	if (outcome === "stopped") return discard("stopped");
+	if (outcome === "unknown") {
+		console.info(
+			`chopin: automatic Planner instruction may have reached the Planner document=${channelId}`,
+		);
+	}
+	return outcome === "unsent" ? "unsent" : "done";
 }
 
 /**
@@ -1227,13 +1966,14 @@ function rootChat(
 	rootId: string,
 	claimantSessionId: string | undefined,
 	repository: Chat.Room["repository"],
+	person: Payer | undefined,
 ): Chat.RootChat {
 	return createRootChat({
 		rootId,
 		childId: child.id,
 		repositoryId: repository.id,
 		channels: storage.channels,
-		open: () => openRootChat(rootId, claimantSessionId, repository, child.id),
+		open: () => openRootChat(rootId, claimantSessionId, repository, person, child.id),
 		live: () => Rooms.get(rootId)?.plan?.chat,
 	});
 }
@@ -1251,7 +1991,6 @@ async function closeRoom(room: Rooms.Room, force = false): Promise<void> {
 		}
 		if (force || room.members.size === 0) {
 			Rooms.forget(room);
-			buildReadiness?.forget(room.id);
 		}
 	});
 	room.closing = closing;
@@ -1263,30 +2002,184 @@ async function closeRoom(room: Rooms.Room, force = false): Promise<void> {
 }
 
 /**
- * What a Planner request is told while the document has no Planner attached: that a machine is
- * still starting it, or how to get one.
+ * What a Planner request is refused with while the document has no Planner attached: that its
+ * machine is away, that a machine is still starting it, or how to get one.
  */
-async function plannerNotAttached(channelId: string, url: string, repository: string) {
+async function plannerNotAttached(
+	channelId: string,
+	url: string,
+	repository: string,
+): Promise<Refusal> {
 	let unavailable = plannerAttachments?.unavailable(channelId);
 	if (unavailable) return unavailable;
 	let starting = await experiments?.plannerStarting(channelId);
-	if (starting) return startingMessage(starting.login, starting.failure);
-	return notAttachedMessage(url, repository, !!experiments?.plannerMachines);
+	if (starting) return startingRefusal(starting.failure, starting.waiting);
+	return notAttachedRefusal(url, repository, !!experiments?.plannerMachines);
+}
+
+async function plannerReady(channelId: string): Promise<boolean> {
+	return await plannerAttachments?.turnReady(
+		channelId,
+		async () => !!await experiments?.runnerTurnHeld(channelId),
+	) === "ready";
+}
+
+/** The asks of each document's Planner under way (`askPlanner`). */
+const plannerAsks = new PlannerAsks();
+
+/** Told as a request asks for the document's Planner; `since` is when the request began (`performance.now()`). */
+type RequestStarted = ((channelId: string, at: Date) => void) & { since?: number };
+
+/**
+ * Runs a person's action that may ask for the document's Planner: see `during`. The time it began
+ * goes with it, so its wait for a Planner counts from then (`PLANNER_ANSWER_MS`).
+ */
+function afterPlannerRequest<T>(run: (started: RequestStarted) => Promise<T>): Promise<T> {
+	let since = performance.now();
+	return pendingSystemInstructions.during(requested => run(Object.assign(requested, { since })));
 }
 
 /**
- * An `@chopin` message or `invoke_planner` call: the document is in use, so a machine starts its
- * Planner if none runs it, and the request waits a bounded time for it to attach.
+ * A Build plan press while the document has no Planner to draft its tasks: admitted by the hold
+ * service (`BuildHolds.admit`), which asks for one, as the press may (`build`), and keeps the press
+ * until it runs; answers the kept press, or why it was refused.
  */
-async function plannerStarting(channelId: string): Promise<void> {
-	// A Planner a cut closed is shown as attached through its window and is on its way back.
-	if (!plannerAttachments || plannerAttachments.attached(channelId) || !experiments) return;
-	if (plannerAttachments.status(channelId).state === "attached") return;
-	await experiments.plannerUsed(channelId);
-	if (await experiments.plannerStarting(channelId)) {
-		void plannerAiReady(channelId);
-		await plannerAttachments.attachedWithin(channelId, PLANNER_START_MS);
+async function holdBuildPress(
+	ws: Socket,
+	frame: { rid: string; requestId: string; planRevision: number },
+	room: Rooms.Room,
+	holds: BuildHolds,
+	/** When it was pressed and its presser's generation then, read before its sign-in was checked again. */
+	pressed?: { asked: string; generation?: number },
+): Promise<void> {
+	let opened = room.plan!;
+	let wait = new RequestWait();
+	let admitted = await holds.admit({
+		press: {
+			channelId: room.id,
+			id: frame.requestId,
+			userId: ws.data.principalId,
+			handle: ws.data.handle,
+			repository: {
+				id: ws.data.repositoryId,
+				owner: ws.data.repositoryOwner,
+				name: ws.data.repositoryName,
+				defaultBranch: ws.data.repositoryDefaultBranch,
+			},
+			planRevision: frame.planRevision,
+			...(opened.builds.length ? { afterBuild: opened.builds.at(-1)!.id } : {}),
+			// A Build plan press builds a stopped build's tasks again.
+			...(pressed ? { options: { retry: true, ...pressed } } : {}),
+		},
+		current: () => opened.revision,
+		// The press is kept within a Planner request's bound however long asking takes, which goes
+		// on by itself; one that ran out is not held up again by the lookups that word a refusal.
+		ask: async () => {
+			await afterPlannerRequest(requested =>
+				wait.asking(
+					signal => askPlanner(room.id, "build", ws.data.principalId, requested, signal),
+					answerBy(requested.since ?? performance.now()),
+				)
+			);
+		},
+		refusal: async () => {
+			let diagnose = async () => await chat(room, ws).plannerNotAttached?.();
+			return plannerAttachments ? wait.refusal(plannerAttachments, room.id, diagnose) : diagnose();
+		},
+		sessionId: ws.data.sessionId,
+	});
+	if (admitted.kind === "stale") {
+		fail(ws, frame.rid, DOCUMENT_CHANGED_AS_PRESSED);
+		return;
 	}
+	if (admitted.kind === "signed-out") {
+		fail(ws, frame.rid, PRESSER_SIGNED_OUT);
+		return;
+	}
+	if (admitted.kind === "refused") {
+		let { refusal } = admitted;
+		fail(ws, frame.rid, refusal.message, "planner-not-attached", refusal.reason);
+		return;
+	}
+	reply(ws, frame.rid, { kind: "implementation:draft", ts: 0, held: admitted.held });
+}
+
+/**
+ * Asks for the document's Planner for `cause`, then, while a machine is starting it, waits for it to
+ * attach, never past `PLANNER_ANSWER_MS` from when the request began (`requested.since`), so it is
+ * answered, refused as still starting if need be, before its caller gives up.
+ */
+async function plannerStarting(
+	channelId: string,
+	cause: LeaseCause,
+	by?: string,
+	requested?: RequestStarted,
+): Promise<boolean> {
+	if (!plannerAttachments) return true;
+	return await untilAnswer(
+		plannerAttachments,
+		channelId,
+		signal => askPlanner(channelId, cause, by, requested, signal),
+		answerBy(requested?.since ?? performance.now()),
+	);
+}
+
+/**
+ * Asks for the document's Planner for `cause`, which only a person's action may (`mayLease`):
+ * true when a machine is starting it now, which may attach in a moment.
+ */
+async function askPlanner(
+	channelId: string,
+	cause: LeaseCause,
+	by?: string,
+	requested?: RequestStarted,
+	signal?: AbortSignal,
+): Promise<boolean | undefined> {
+	if (!plannerAttachments || !mayLease(cause)) return false;
+	requested?.(channelId, hostedAuth.clock());
+	// One ask at a time for the same document, cause and person: one a request was let go of at its
+	// bound still runs, and the next joins it rather than start another under the pool's locks. A
+	// different cause or person, such as an explicit Retry, asks on its own (`PlannerAsks`).
+	return await plannerAsks.ask(
+		`${channelId}\n${cause}\n${by ?? ""}`,
+		() => askPlannerOnce(channelId, cause, by),
+		signal,
+	);
+}
+
+/** `askPlanner`'s asking itself, once at a time per document. */
+async function askPlannerOnce(
+	channelId: string,
+	cause: LeaseCause,
+	by: string | undefined,
+): Promise<boolean> {
+	if (!plannerAttachments) return false;
+	// A message to its Planner fixes its document's OS from now on, whether or not it runs yet; its
+	// first turn does too (`runnerTurnStart`), so one this can't fix still is before it runs.
+	await experiments?.fixOs(channelId).catch(err =>
+		console.error("chopin: could not fix a document's OS as its Planner was asked -", err)
+	);
+	return await askOnce(
+		plannerAttachments,
+		channelId,
+		async () => await experiments?.plannerAsked(channelId, cause, by),
+		async () => {
+			if (!experiments) return false;
+			await experiments.plannerAsked(channelId, cause, by);
+			let starting = await experiments.plannerStarting(channelId);
+			let phase = starting?.waiting === undefined
+				? undefined
+				: (await experiments.runnerStatus(channelId))?.phase;
+			if (
+				!starting
+				|| (starting.waiting !== undefined && phase !== "starting" && phase !== "connecting")
+			) {
+				return false;
+			}
+			void plannerAiReady(channelId);
+			return true;
+		},
+	);
 }
 
 /**
@@ -1300,26 +2193,49 @@ async function plannerAiReady(channelId: string): Promise<void> {
 		let starting = await experiments?.plannerStarting(channelId);
 		if (!starting || !aiCredentials) return;
 		let machine = await storage.machines.get(starting.machineId);
-		if (machine && !machine.revokedAt) await aiCredentials.available(machine.userId, machine.id);
+		let owner = machine && !machine.revokedAt ? machineUser(machine) : undefined;
+		if (owner !== undefined) await aiCredentials.available(owner, machine!.id);
 	} catch {
 		// Nothing is kept from a question that failed; the launch asks again.
 	}
 }
 
 /** Who holds the document's Planner, or whose machine is starting it when nobody does. */
-async function plannerStatus(channelId: string): Promise<PlannerAttachment> {
+async function plannerStatus(
+	channelId: string,
+	known?: ChannelRecord,
+): Promise<PlannerAttachment> {
 	let status = plannerAttachments!.status(channelId);
 	if (status.state !== "none") return status;
-	return plannerAttachment(status, await experiments?.plannerStarting(channelId));
+	return plannerAttachment(status, await experiments?.plannerStarting(channelId, known));
+}
+
+/**
+ * The current token of the document's Planner owner, whose account a Copilot SDK Planner's models
+ * are listed for, or none while nobody owns it. Listing only reads, so the binding is let go at once.
+ */
+async function plannerOwnerToken(channelId: string): Promise<string | undefined> {
+	let binding = await ownerBindings?.resolve(channelId);
+	try {
+		return binding?.currentToken();
+	} finally {
+		binding?.release();
+	}
 }
 
 /**
  * A document's Planner model choice: the catalog its harness reports (an attached client's own
- * under `HARNESS=remote`) and the choice stored for it. Nothing is offered with `AGENT=off`.
+ * under `HARNESS=remote`, its Planner owner's Copilot models under `copilot-sdk`) and the choice
+ * stored for it. Nothing is offered with `AGENT=off`.
  */
 const modelChoices: ModelChoiceDeps = {
 	catalog: async channelId =>
-		config.agent ? plannerCatalog(config.harness, channelId, config.model || undefined) : undefined,
+		config.agent
+			? plannerCatalog(config.harness, channelId, config.model || undefined, {
+				token: () => plannerOwnerToken(channelId),
+				changed: () => announceModel(channelId),
+			})
+			: undefined,
 	commands: async channelId => {
 		if (!config.agent) return undefined;
 		let channel = await storage.channels.get(channelId);
@@ -1347,7 +2263,22 @@ const modelChoices: ModelChoiceDeps = {
 		config.agent && config.harness === "remote"
 			? keptList(storage, channelId, userId, accountsChangedAt.get(userId))
 			: undefined,
-	accounts: async userId => accountLists?.read(userId, ACCOUNT_LIST_WAIT_MS),
+	// Under the Copilot SDK, a person's own models are those Copilot offers their GitHub sign-in.
+	accounts: async (userId, waitMs = ACCOUNT_LIST_WAIT_MS) => {
+		if (config.harness !== "copilot-sdk") return accountLists?.read(userId, waitMs);
+		if (!config.agent) return undefined;
+		let login = await hostedAuth.sessions.forUser(userId);
+		return login ? copilotModels(login.access.token, config.model || undefined) : undefined;
+	},
+	// Where each turn runs on its own person's AI accounts, the machine's list is its person's; a
+	// Copilot SDK Planner's, its owner's sign-in's, is nobody else's either.
+	copilot: config.harness === "copilot-sdk",
+	holder: channelId => {
+		if (!config.agent) return undefined;
+		if (config.harness === "copilot-sdk") return null;
+		let link = config.harness === "remote" ? attachedLink(channelId) : undefined;
+		return link?.perPerson ? link.account : undefined;
+	},
 	storage,
 	lease: () => {
 		if (!writerLease.held) throw new Error("storage writer lease is unavailable");
@@ -1359,9 +2290,10 @@ const modelChoices: ModelChoiceDeps = {
  * Tell everyone in the document what its Planner can be set to run and what it is set to. It goes
  * through the same order as a choice, so it never tells the room an older choice after a newer one.
  */
-function announceModel(channelId: string): void {
+function announceModel(channelId: string, waited = false): void {
 	let room = Rooms.get(channelId);
 	if (!room || room.parentChannelId || cutting) return;
+	if (!modelKnownSoon(channelId, waited)) return;
 	void publishModelState(modelChoices, channelId, async (state, personal) => {
 		if (!server || cutting) return;
 		if (!personal) return broadcast(server, channelId, state);
@@ -1371,6 +2303,32 @@ function announceModel(channelId: string): void {
 			if (!cutting && !ws.data.closed && room.members.get(ws.data.client) === ws) tell(ws, own);
 		}
 	}).catch(err => console.error("chopin: could not announce a document's model choice -", err));
+}
+
+/** Documents whose model state waits, a bounded time, for their client's first report. */
+const awaitingOffers = new Set<string>();
+
+/**
+ * Whether the room may be told the document's model state now. While its Planner is on its way
+ * back through a hand-over window, what it offers isn't known here yet: the room keeps what it was
+ * told until the Planner resumes or the window runs out, either of which announces it again. Once
+ * attached, a client that offered its models is waited for until its first report
+ * (`catalogChanged` announces it), or for as long as a turn waits for it (`plannerOffered`), so
+ * nobody is told their own accounts' list for the moment in between. `waited` is that wait over.
+ */
+function modelKnownSoon(channelId: string, waited = false): boolean {
+	if (plannerAttachments?.reconnecting(channelId)) return false;
+	if (waited || !plannerFirstOfferPending(config.harness, channelId)) return true;
+	if (!awaitingOffers.has(channelId)) {
+		awaitingOffers.add(channelId);
+		void plannerOffered(config.harness, channelId).catch(err =>
+			console.warn(`chopin: could not wait for Planner model offer for ${channelId} -`, err)
+		).finally(() => {
+			awaitingOffers.delete(channelId);
+			if (plannerFirstOfferPending(config.harness, channelId)) announceModel(channelId, true);
+		});
+	}
+	return false;
 }
 
 /**
@@ -1398,8 +2356,56 @@ const keptModels = lastModels({
 /** Each document's latest status announcement, so an earlier one that resolves later is dropped. */
 let plannerAnnouncements = new Map<string, number>();
 
+/** Each document's latest runner announcement, so an earlier one that resolves later is dropped. */
+let runnerAnnouncements = new Map<string, number>();
+/** What each open document's room was last told of its runner: the same is not said again. */
+let runnersSaid = new Map<string, string>();
+
+/** Tell everyone in the document the OS its runner runs and how far that runner has come. */
+function announceRunner(channelId: string): void {
+	channelEpochs.mark(channelId);
+	if (!experiments || !Rooms.get(channelId)) {
+		runnersSaid.delete(channelId);
+		return;
+	}
+	let turn = (runnerAnnouncements.get(channelId) ?? 0) + 1;
+	runnerAnnouncements.set(channelId, turn);
+	void experiments.runnerStatus(channelId).then(runner => {
+		if (runnerAnnouncements.get(channelId) !== turn) return;
+		runnerAnnouncements.delete(channelId);
+		let said = JSON.stringify(runner ?? null);
+		if (runnersSaid.get(channelId) === said) return;
+		runnersSaid.set(channelId, said);
+		if (runner && server && !cutting) {
+			broadcast(server, channelId, { kind: "session:runner", ts: 0, ...runner });
+		}
+	}, err => {
+		if (runnerAnnouncements.get(channelId) === turn) runnerAnnouncements.delete(channelId);
+		console.error("chopin: could not announce a document's runner -", err);
+	});
+}
+
+/** How often waiting messages are looked at for having waited an hour for their machine. */
+const MACHINE_WAIT_SWEEP_MS = 60_000;
+
+/**
+ * Has a document's lines, in its Chat and its threads, read again how its Planner's start stands,
+ * without asking for the Planner: what waits for its machine (`Queued.machine`) ends once nothing
+ * is starting it, or once its hour is up (`startQueued`), and otherwise waits on.
+ */
+async function checkMachineWait(channelId: string): Promise<void> {
+	let room = Rooms.get(channelId);
+	let opened = room?.plan;
+	if (!room || !opened || opened.chat.closed || opened.parentChannelId) return;
+	let repository = (opened.chat.queue[0] ?? Threads.waitingMessage(opened.chat))?.repository;
+	if (!repository) return;
+	await Threads.resumeLines(conversation(room, undefined, repository));
+}
+
 /** Tell everyone in the document who holds its Planner now, or whose machine is starting it. */
 function announcePlanner(channelId: string): void {
+	// Its Planner attaching is its runner's first launch started, or not.
+	announceRunner(channelId);
 	if (!plannerAttachments || !Rooms.get(channelId)) return;
 	let turn = (plannerAnnouncements.get(channelId) ?? 0) + 1;
 	plannerAnnouncements.set(channelId, turn);
@@ -1408,6 +2414,12 @@ function announcePlanner(channelId: string): void {
 		plannerAnnouncements.delete(channelId);
 		if (server && !cutting) {
 			broadcast(server, channelId, { kind: "session:planner", ts: 0, planner });
+		}
+		// Messages that wait for this machine end as failed, with Retry, once its start failed.
+		if (planner.state === "starting" && planner.failure) {
+			void checkMachineWait(channelId).catch(err =>
+				console.error("chopin: could not end messages whose machine didn't start -", err)
+			);
 		}
 	}, err => {
 		if (plannerAnnouncements.get(channelId) === turn) plannerAnnouncements.delete(channelId);
@@ -1474,74 +2486,136 @@ async function plannerWritable(
 	return true;
 }
 
+/** Tabs whose socket sent more than the intake holds, turned away a while so an older page doesn't send it again at once. */
+const overflowed = new Overflowed();
+
+/** What letting a frame into its room reads of this process (`admitFrame`). */
+const admitting: Admitting = {
+	cutting: () => cutting,
+	rooms: id => Rooms.get(id),
+	deleting: id => deletingChannels.has(id),
+	viewer: kind => VIEWER_ALLOWED.has(kind),
+	access: refreshAccess,
+	fail,
+};
+
 async function receive(ws: Socket, raw: string): Promise<void> {
 	let frame = incomingFrame(raw);
 	if (!frame) return;
-	// The cut has begun: an edit, a message or a request is neither applied nor answered. The
-	// client keeps what it sent until a server acknowledges it, and sends it to the next one.
-	if (cutting && frame.kind !== "session:ping") return;
-
-	let room = Rooms.get(ws.data.room);
-	if (!room) return;
-	if (deletingChannels.has(room.id)) {
-		if (frame.rid) fail(ws, frame.rid, "document is unavailable");
+	let incoming = frame;
+	// Checked again as it is handled, with nothing awaited between: what changed while it waited counts.
+	let enter = (room: Rooms.Room) =>
+		letIn(ws, incoming, room, admitting) ? handle(ws, incoming, room) : Promise.resolve();
+	// A ping, who is typing and where a cursor is change nothing of the document, so they wait for no
+	// other frame.
+	if (frame.kind === "session:ping" || FLEETING.has(frame.kind)) {
+		let room = await admitFrame(ws, frame, admitting);
+		if (room) await enter(room);
 		return;
 	}
-	if (!VIEWER_ALLOWED.has(frame.kind)) {
-		// A typing report shows its writer to the room at once, so it is taken on the socket's current
-		// grant, not the one cached since its last check.
-		let access = await refreshAccess(ws, frame.kind === "chat:typing");
-		if (access === "unavailable") {
-			if (frame.rid) fail(ws, frame.rid, "authorization is temporarily unavailable", PASSING);
-			return;
-		}
-		if (access === "denied") {
-			if (frame.rid) fail(ws, frame.rid, "authorization expired");
-			ws.close(4403, "authorization expired");
-			return;
-		}
+	let taken = await inTurn(ws.data, raw.length, () => admitFrame(ws, incoming, admitting), enter);
+	// More waiting to be let in than any client sends while a document opens.
+	if (!taken && !ws.data.closed) {
+		// Its tab is turned away a while, so a page that sends the same again on each reconnect waits between them.
+		overflowed.add(ws.data);
+		console.warn(
+			`chopin: a socket sent more than the server takes while a document opens; its tab waits a minute (${overflowed.size} such tab(s) kept)`,
+		);
+		ws.close(Service.TOO_FAST, "frames too fast");
 	}
-	if (!ws.data.canEdit && !VIEWER_ALLOWED.has(frame.kind)) {
-		if (frame.rid) fail(ws, frame.rid, "repository write access is required");
-		return;
-	}
+}
 
+/** A frame let into its room (`admitFrame`, `letIn`), handled there. */
+async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<void> {
 	switch (frame.kind) {
 		case "session:ping":
 			return tell(ws, { kind: "session:ping", ts: 0, rid: frame.rid });
 
+		case "session:focus": {
+			// In view with focus: a runner the document has stays awake. Taken once a while per socket.
+			if (focusReport(ws.data, viewNow())) await experiments?.plannerFocused(room.id);
+			return;
+		}
+
 		case "plan:open": {
+			// Answered with the document once it is restored, ahead of its Chat and pictures.
+			let answered: Promise<void> | undefined;
+			let earlyPicturesKey: string | undefined;
+			let earlyPictures: ReturnType<typeof pictures> | undefined;
+			let here = () =>
+				!cutting && Rooms.get(room.id) === room && !room.closing && !deletingChannels.has(room.id)
+				&& !ws.data.closed && ws.data.room === room.id && room.members.get(ws.data.client) === ws;
 			try {
-				let opened = await plan(room, server);
-				let currentChannel = await storage.channels.get(room.id);
-				if (currentChannel) applyChannelAccess(ws, currentChannel, ws.data.canManage);
+				let opened = await plan(room, server, document => {
+					// Start reading pictures in parallel without delaying `plan:open`, which carries the
+					// document only; `present` runs below once access is applied, ahead of history frames.
+					let earlyWho = { logins: named(document), ids: builders(document) };
+					earlyPicturesKey = JSON.stringify(earlyWho);
+					earlyPictures = sharedRead(
+						greetingPictures,
+						earlyPicturesKey,
+						() => pictures(storage.users, earlyWho),
+					).catch(err => {
+						console.error(
+							"chopin: could not read the pictures of a document's people -",
+							err,
+						);
+						return [];
+					});
+					answered = answerOpen(document, ws, frame, here);
+				});
+				await answered;
+				// The pictures are read beside the channel, and shared with sockets greeted at the same
+				// time with the same set of people: after a restart, many rooms open at once. The
+				// channel is this socket's own read, its access applied as soon as it comes.
+				let who = { logins: named(opened), ids: builders(opened) };
+				let key = JSON.stringify(who);
+				let reading = earlyPictures && key === earlyPicturesKey
+					? earlyPictures
+					: sharedRead(
+						greetingPictures,
+						key,
+						() => pictures(storage.users, who),
+					).catch(err => {
+						console.error("chopin: could not read the pictures of a document's people -", err);
+						return [];
+					});
+				// One-shot consumption of this socket's admitted channel snapshot when no channel mutation
+				// landed since admission; any archive, delete, rename, or subsequent open reads fresh.
+				let currentChannel = takeOpenChannel(ws.data, {
+					epochs: channelEpochs,
+					deleting: id => deletingChannels.has(id),
+					archiving: id => archivingChannels.has(id),
+					recentlyDeleted: id => !!documentDeletion.recent(id),
+				}) ?? await storage.channels.get(room.id);
+				if (!currentChannel) throw new Error("document is unavailable");
+				applyChannelAccess(ws, currentChannel, ws.data.canManage);
 				announceAlone(room);
 				implementations?.track(room.id);
 				let parent = room.parentChannelId;
-				// Who the document names but the room does not hold, ahead of the frames that name them.
-				let people = await pictures(storage.users, {
-					logins: named(opened),
-					ids: builders(opened),
-				}).catch(err => {
-					console.error("chopin: could not read the pictures of a document's people -", err);
-					return [];
-				});
-				if (!ws.data.closed && room.members.get(ws.data.client) === ws) present(ws, people);
-				await greetJoinedPlan(
+				let current = () =>
+					!cutting && Rooms.get(room.id) === room && room.plan === opened
+					&& !room.closing && !deletingChannels.has(room.id)
+					&& !ws.data.closed && ws.data.room === room.id
+					&& room.members.get(ws.data.client) === ws;
+				let greeted = await greetJoinedPlan(
 					opened,
 					ws,
 					frame,
 					!!config.conversationPlan,
-					() =>
-						Rooms.get(room.id) === room && room.plan === opened
-						&& !room.closing && !deletingChannels.has(room.id)
-						&& !ws.data.closed && ws.data.room === room.id
-						&& room.members.get(ws.data.client) === ws,
+					// A cut begun meanwhile reads no history: the process is handing its rooms over.
+					current,
 					// A child's threads are worked on by its root's Chat.
 					parent
 						? { working: thread => Chat.workingFor(Rooms.get(parent)?.plan?.chat, thread, room.id) }
 						: undefined,
+					!!answered,
+					// Who the document names but the room does not hold, ahead of the history frames
+					// that name them, after `plan:open` and access application, only while still here.
+					() => presentAfterAccess(reading, current, people => present(ws, people)),
 				);
+				// A socket or room gone while the greeting waited is sent nothing more.
+				if (!greeted) return;
 				// Thread summaries and session context/compaction state follow the history.
 				if (
 					!parent && !ws.data.closed && room.members.get(ws.data.client) === ws
@@ -1553,8 +2627,9 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 					let typists = opened.chat.typists;
 					if (typists && !ws.data.closed) typists.greet(ws);
 				}
-				// What the Planner can be set to run, and what it is set to, for the composer.
-				if (!parent) {
+				// What the Planner can be set to run, and what it is set to, for the composer: told once it
+				// is known, if it isn't yet (`modelKnownSoon`, which announces it to the room then).
+				if (!parent && modelKnownSoon(room.id)) {
 					void publishModelState(modelChoices, room.id, async (state, personal) => {
 						let own = personal ? await personal(ws.data.principalId) : state;
 						if (!ws.data.closed && room.members.get(ws.data.client) === ws) tell(ws, own);
@@ -1566,13 +2641,20 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 						.catch(error => console.error("[questions] finding sweep failed:", error));
 				}
 			} catch (err) {
+				// Once the cut has begun nothing is answered: the socket closes with it, and the browser
+				// opens the document again from the next process.
+				if (cutting) return;
 				fail(ws, frame.rid, err instanceof Error ? err.message : "cannot open plan");
+				// Answered with a document that could not then open: it opens again from the start.
+				if (answered && !ws.data.closed) ws.close(1011, "cannot open document");
 			}
 			return;
 		}
 
 		case "plan:update":
+			// One made while the document still opened has waited for it (`admitFrame`).
 			if (room.plan) Service.submit(room.plan, ws, frame);
+			else fail(ws, frame.rid, "document is unavailable", PASSING);
 			return;
 
 		case "plan:awareness":
@@ -1598,12 +2680,14 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 		case "chat:typing": {
 			if (!room.plan || room.plan.parentChannelId || typeof frame.active !== "boolean") return;
 			if (archivingChannels.has(room.id) || room.closing || ws.data.closed) return;
-			Typing.typed(chat(room, ws), ws, {
+			let current = Typing.typed(chat(room, ws), ws, {
 				active: frame.active,
 				thread: frame.thread,
 				seq: frame.seq,
 				at: frame.at,
 			});
+			// Only a report taken as current wakes anything: not a late, stale or malformed one.
+			if (current) await typingWake(room, ws);
 			return;
 		}
 
@@ -1620,6 +2704,7 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 				channelId: room.id,
 				userId: ws.data.principalId,
 				child: !!room.plan?.parentChannelId,
+				announce: () => announceModel(room.id),
 			}, frame);
 			return;
 
@@ -1661,11 +2746,55 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 			return;
 		}
 
+		case "chat:page": {
+			let rid = frame.rid;
+			if (!pageAsk(frame)) return fail(ws, rid, "invalid page request");
+			let opened = await readyPlan(room);
+			// Once the cut has begun nothing is answered: the socket closes with it.
+			if (cutting) return;
+			if (!opened || opened.parentChannelId) {
+				fail(
+					ws,
+					frame.rid,
+					"document is unavailable",
+					!opened && !deletingChannels.has(room.id) ? PASSING : undefined,
+				);
+				return;
+			}
+			// What a reader may no longer read is not sent, as a thread's history is not.
+			let access = await refreshAccess(ws);
+			if (cutting) return;
+			if (access === "unavailable") {
+				fail(ws, frame.rid, "authorization is temporarily unavailable", PASSING);
+				return;
+			}
+			if (access === "denied") {
+				fail(ws, frame.rid, "authorization expired");
+				ws.close(4403, "authorization expired");
+				return;
+			}
+			// Read in the document's queue, as the greeting is, so a change still being saved is in it
+			// only once saved.
+			let answered = await answerPage(
+				opened,
+				ws,
+				frame,
+				() =>
+					!cutting && Rooms.get(room.id) === room && room.plan === opened && !room.closing
+					&& !deletingChannels.has(room.id) && !ws.data.closed && ws.data.room === room.id
+					&& room.members.get(ws.data.client) === ws,
+			);
+			if (!answered && !cutting) fail(ws, frame.rid, "document is unavailable", PASSING);
+			return;
+		}
+
 		case "chat:send":
 			room.plan?.chat.typists?.sent(ws.data.client, frame.thread);
 			try {
 				if (!await plannerWritable(room, ws, frame.rid)) return;
-				await Threads.sendMessage(chat(room, ws), ws, frame);
+				await afterPlannerRequest(requested =>
+					Threads.sendMessage(chat(room, ws, "chat-send", requested), ws, frame)
+				);
 			} catch (error) {
 				// Nothing it threw says the message is at fault: it is sent again.
 				fail(
@@ -1677,10 +2806,27 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 			}
 			return;
 
+		case "chat:edit-queued":
+		case "chat:cancel-queued":
+			try {
+				if (!await plannerWritable(room, ws, frame.rid)) return;
+				await Threads.changeQueued(chat(room, ws), ws, frame);
+			} catch (error) {
+				fail(
+					ws,
+					frame.rid,
+					error instanceof Error ? error.message : "cannot change the message",
+					PASSING,
+				);
+			}
+			return;
+
 		case "chat:retry":
 			try {
 				if (!await plannerWritable(room, ws, frame.rid)) return;
-				await Threads.retryMessage(chat(room, ws), ws, frame);
+				await afterPlannerRequest(requested =>
+					Threads.retryMessage(chat(room, ws, "chat-retry", requested), ws, frame)
+				);
 			} catch (error) {
 				fail(
 					ws,
@@ -1692,12 +2838,24 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 			return;
 
 		case "chat:wake":
-			await answerWake(
-				ws,
-				frame.rid,
-				room.plan!,
-				() => plannerWritable(room, ws, frame.rid),
-				{ attachments: plannerAttachments, experiments },
+			await afterPlannerRequest(requested =>
+				answerWake(
+					ws,
+					frame.rid,
+					room.plan!,
+					() => plannerWritable(room, ws, frame.rid),
+					{
+						attachments: plannerAttachments,
+						experiments: experiments && {
+							...experiments,
+							plannerAsked: (id, cause, by) => {
+								requested(id, hostedAuth.clock());
+								return experiments!.plannerAsked(id, cause, by);
+							},
+						},
+					},
+					ws.data.principalId,
+				)
 			);
 			return;
 
@@ -1716,6 +2874,12 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 					fail(ws, frame.rid, "this document cannot be built");
 					return;
 				}
+				// A Build press is made as of now, on the database's clock, before its sign-in is checked
+				// again for the Build below, as a browser's Build is: one kept counts from here, so
+				// signing its presser out everywhere from here on ends it.
+				let pressed = frame.build && buildHoldService
+					? await buildHoldService.pressedAt(ws.data.principalId)
+					: undefined;
 				if (!await plannerWritable(room, ws, frame.rid)) return;
 				let opened = room.plan!;
 				let refusal = draftRefusal(opened);
@@ -1723,21 +2887,44 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 					fail(ws, frame.rid, refusal);
 					return;
 				}
+				// A draft plan's tasks may be drafted; only a Build waits for it to be ready.
 				let readiness = await planningReadiness(opened, opened.revision);
-				if (!readiness.ok) {
-					fail(ws, frame.rid, `Resolve ${readiness.blockers.join(" and ")} first`);
+				let others = readiness.blockers.filter(blocker => blocker !== readiness.draft);
+				if (others.length) {
+					fail(ws, frame.rid, `Resolve ${others.join(" and ")} first`);
 					return;
 				}
-				let { text, said } = draftInstruction(opened, ws.data.handle, frame.build);
-				let result = await Chat.draftTasks(
-					chat(room, ws),
-					ws.data.handle,
-					opened.revision,
-					text,
-					said,
-				);
+				if (frame.build && readiness.draft) {
+					fail(ws, frame.rid, readiness.draft);
+					return;
+				}
+				// A Build press finds no Planner to draft its tasks: it is kept until one runs.
+				if (frame.build && buildHoldService && !await plannerReady(room.id)) {
+					await holdBuildPress(ws, frame, room, buildHoldService, pressed);
+					return;
+				}
+				let result = await afterPlannerRequest(async requested => {
+					if (frame.build) await plannerStarting(room.id, "build", ws.data.principalId, requested);
+					let { text, said } = draftInstruction(opened, ws.data.handle, frame.build);
+					return Chat.draftTasks(
+						chat(room, ws),
+						ws.data.handle,
+						opened.revision,
+						text,
+						said,
+						undefined,
+						ws.data.principalId,
+					);
+				});
+				if (
+					!result.ok && frame.build && buildHoldService && result.code === "planner-not-attached"
+				) {
+					// It left between the look and the draft.
+					await holdBuildPress(ws, frame, room, buildHoldService, pressed);
+					return;
+				}
 				if (!result.ok) {
-					fail(ws, frame.rid, result.reason, result.code);
+					fail(ws, frame.rid, result.reason, result.code, result.refusal);
 					return;
 				}
 				if (frame.build) requestBuild(opened, ws.data.principalId);
@@ -1857,7 +3044,8 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 					ws,
 					frame,
 					intent => conversationRuntime.contexts.remember(opened, intent.trigger, claimant),
-					(id, generation) => answerDecision(room.id, id, generation),
+					// A person's own Save: the turn it starts is their request, as their message's is.
+					(id, generation, saver) => handOffAnswer(room.id, id, generation, saver),
 				);
 			}
 			return;
@@ -1900,24 +3088,36 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 		case "comment:start":
 			if (!room.plan) return;
 			if (frame.to === "planner" && !await plannerWritable(room, ws, frame.rid)) return;
-			await Comments.start(
-				room.plan,
-				server,
-				room.id,
-				ws,
-				frame,
-				frame.to === "planner" ? chat(room, ws) : undefined,
+			await afterPlannerRequest(requested =>
+				Comments.start(
+					room.plan!,
+					server,
+					room.id,
+					ws,
+					frame,
+					frame.to === "planner" ? chat(room, ws, "comment-send", requested) : undefined,
+				)
 			);
 			return;
 
 		case "comment:reply":
 			if (!room.plan) return;
 			if (frame.to === "planner" && !await plannerWritable(room, ws, frame.rid)) return;
-			await Comments.respond(
-				room.plan,
-				ws,
-				frame,
-				frame.to === "planner" ? chat(room, ws) : undefined,
+			await afterPlannerRequest(requested =>
+				Comments.respond(
+					room.plan!,
+					ws,
+					frame,
+					frame.to === "planner" ? chat(room, ws, "comment-send", requested) : undefined,
+				)
+			);
+			return;
+
+		case "comment:retry":
+			if (!room.plan) return;
+			if (!await plannerWritable(room, ws, frame.rid)) return;
+			await afterPlannerRequest(requested =>
+				Comments.retry(room.plan!, ws, frame, chat(room, ws, "comment-send", requested))
 			);
 			return;
 
@@ -1970,12 +3170,36 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 	}
 }
 
+/** When each document's Planner was last asked to wake for someone typing (`typingWake`). */
+let typingWakesTaken = new TypingWakes();
+
+/**
+ * Someone typed in `room`'s composer: where they may write and its Planner isn't attached, its wake
+ * starts now (`composer-typing`), before they send, at most once per `TYPING_WAKE_MS` per document.
+ */
+async function typingWake(room: Rooms.Room, ws: Socket): Promise<void> {
+	if (!experiments || !plannerAttachments) return;
+	let wakes = typingWakes(
+		{ canEdit: ws.data.canEdit, archived: !!ws.data.channelArchivedAt },
+		{
+			attached: plannerAttachments.attached(room.id),
+			reconnecting: plannerAttachments.reconnecting(room.id),
+		},
+	);
+	if (!wakes || !typingWakesTaken.take(room.id, viewNow())) return;
+	await experiments.plannerAsked(room.id, "composer-typing", ws.data.principalId).catch(err =>
+		console.error("chopin: could not wake a Planner for someone typing -", err)
+	);
+}
+
 const VIEWER_ALLOWED = new Set([
 	"session:ping",
+	"session:focus",
 	"chat:react",
 	"plan:open",
 	"plan:close",
 	"chat:thread",
+	"chat:page",
 	"job:list",
 	"job:get",
 	"conversation-plan:research-link",
@@ -2091,7 +3315,10 @@ async function recheckSidebar(ws: SidebarSocket): Promise<void> {
 	let authorize = await sidebarRepositoryReader(ws);
 	if (ws.data.closed) return;
 	if (!authorize) return expireSidebar(ws);
-	await recheckDecisionWatch(ws.data.decisionWatch, authorize, decisionTopics(ws));
+	let dropped = await recheckDecisionWatch(ws.data.decisionWatch, authorize, decisionTopics(ws));
+	if (dropped.length > 0 && !ws.data.closed) {
+		tell(ws, { kind: "sidebar:unwatched", ts: 0, repositoryIds: dropped });
+	}
 }
 
 function scheduleSidebarRecheck(ws: SidebarSocket): void {
@@ -2177,27 +3404,31 @@ async function checkAccess(ws: Socket, forceGitHub: boolean): Promise<Authorizat
 		if (deletingChannels.has(data.room)) return "unavailable";
 		let channel = await storage.channels.get(data.room);
 		if (!channel || channel.repositoryId !== data.repositoryId) return "denied";
-		if (!forceGitHub && Date.now() - (data.accessCheckedAt ?? 0) < ACCESS_RECHECK_MS) {
+		if (!forceGitHub && accessHolds(data.accessChecked)) {
 			applyChannelAccess(ws, channel, data.canManage);
 			return "allowed";
 		}
 		let access = await hostedAuth.sessions.use(
 			session,
 			token =>
-				hostedAuth.github.repositoryAccess(
-					token,
-					data.repositoryOwner!,
-					data.repositoryName!,
+				askAccess(() =>
+					hostedAuth.github.repositoryAccess(
+						token,
+						data.repositoryOwner!,
+						data.repositoryName!,
+					)
 				),
 		);
-		let repository = access.value;
+		// An answer that came too late to rely on, as across a suspend, is no answer.
+		if (!access.value) return "unavailable";
+		let repository = access.value.value;
 		if (!repository || repository.id !== data.repositoryId || !repository.permissions.pull) {
 			return "denied";
 		}
 		if (channel.repositoryId !== repository.id) return "denied";
 		let canManage = repository.permissions.push || repository.permissions.admin;
 		applyChannelAccess(ws, channel, canManage);
-		data.accessCheckedAt = Date.now();
+		data.accessChecked = access.value.asked;
 		data.authorizedUntil = access.authenticated.session.expiresAt.getTime();
 		data.repositoryDefaultBranch = repository.defaultBranch;
 		return "allowed";
@@ -2225,19 +3456,61 @@ function scheduleAuthorization(ws: Socket): void {
 	}, ACCESS_RECHECK_MS);
 }
 
-async function validateOpenedSocket(ws: Socket): Promise<void> {
-	// One that joined as a delete began hears of it with the room, once it commits.
-	if (deletingChannels.has(ws.data.room)) return;
+function openChannelCheck(ws: Socket) {
+	return {
+		epochs: channelEpochs,
+		repositoryId: ws.data.repositoryId,
+		deleting: (id: string) => deletingChannels.has(id),
+		archiving: (id: string) => archivingChannels.has(id),
+		recentlyDeleted: (id: string) => !!documentDeletion.recent(id),
+	};
+}
+
+type OpenedSocketValidation =
+	| { kind: "ok"; snapshot?: SocketOpenChannel }
+	| { kind: "deleting" | "closed" };
+
+async function validateOpenedSocket(ws: Socket): Promise<OpenedSocketValidation> {
+	// One that joined as a delete began hears of it with the room, once it commits, or is
+	// refreshed by `resumeAfterDeletion` if the delete fails.
+	if (deletingChannels.has(ws.data.room)) return { kind: "deleting" };
+	let check = openChannelCheck(ws);
+	// If no channel mutation occurred between `/ws` admission and `Rooms.join(ws)`, the admitted
+	// snapshot already applied to `ws.data` is current; otherwise clear it and re-read from storage.
+	let carried = freshOpenChannel(ws.data.openChannel, ws.data.room, check);
+	if (carried) return { kind: "ok", snapshot: ws.data.openChannel };
+	ws.data.openChannel = undefined;
+	let busyBefore = channelEpochs.busy(ws.data.room);
+	let epochBefore = busyBefore ? undefined : channelEpochs.epoch(ws.data.room);
+	let readAt = performance.now();
 	let channel = await storage.channels.get(ws.data.room);
-	if (deletingChannels.has(ws.data.room)) return;
+	if (deletingChannels.has(ws.data.room)) return { kind: "deleting" };
 	if (!channel || channel.repositoryId !== ws.data.repositoryId) {
 		let by = documentDeletion.recent(ws.data.room)?.by.login;
 		tell(ws, { kind: "session:deleted", ts: 0, channelId: ws.data.room, ...(by ? { by } : {}) });
 		ws.close(4404, "document deleted");
-		return;
+		return { kind: "closed" };
 	}
-	if (ws.data.closed) return;
+	if (ws.data.closed) return { kind: "closed" };
 	applyChannelAccess(ws, channel, ws.data.canManage);
+	let parentId = channel.parentChannelId;
+	let parentEpoch = parentId !== undefined && !deletingChannels.has(parentId)
+			&& !channelEpochs.busy(parentId)
+		? channelEpochs.epoch(parentId)
+		: undefined;
+	let snapshot: SocketOpenChannel | undefined = epochBefore !== undefined
+			&& !channelEpochs.busy(channel.id)
+			&& channelEpochs.epoch(channel.id) === epochBefore
+			&& !archivingChannels.has(channel.id)
+			&& (parentId === undefined || parentEpoch !== undefined)
+		? {
+			channel,
+			epoch: epochBefore,
+			...(parentEpoch === undefined ? {} : { parentEpoch }),
+			at: readAt,
+		}
+		: undefined;
+	return { kind: "ok", ...(snapshot ? { snapshot } : {}) };
 }
 
 function openRoomSocket(ws: Socket): void {
@@ -2247,8 +3520,9 @@ function openRoomSocket(ws: Socket): void {
 		&& !deletingChannels.has(ws.data.room);
 	ws.subscribe(topic(ws.data.room));
 	let room = Rooms.join(ws);
-	// The person's list from their accounts is computed now, so it is ready when the composer is.
-	accountLists?.warm(ws.data.principalId);
+	// The person's list from their accounts is computed now (or after the handover burst), so it
+	// is ready when the composer is without competing with reconnect opens for database connections.
+	accountWarm.request(ws.data.principalId);
 	tell(ws, {
 		kind: "session:hello",
 		ts: 0,
@@ -2278,24 +3552,49 @@ function openRoomSocket(ws: Socket): void {
 	});
 	if (plannerAttachments) {
 		tell(ws, { kind: "session:planner", ts: 0, planner: plannerAttachments.status(room.id) });
-		// Opening a document on Default machine asks its creator's machine to start its Planner.
-		void (async () => {
-			await experiments?.plannerUsed(room.id);
-			let planner = await plannerStatus(room.id);
-			if (planner.state === "starting") void plannerAiReady(room.id);
-			if (!ws.data.closed && planner.state === "starting") {
-				tell(ws, { kind: "session:planner", ts: 0, planner });
-			}
-		})().catch(err => console.error("chopin: could not start a document's Planner -", err));
 	}
 	relay(ws, { kind: "session:presence", ts: 0, members: Rooms.members(room) });
 	announceAlone(room);
 	scheduleAuthorization(ws);
-	void validateOpenedSocket(ws).catch(err => {
+	let validated = validateOpenedSocket(ws).catch((err): OpenedSocketValidation => {
 		console.error("chopin: WebSocket open failed -", err);
 		ws.close(1011, "cannot open document");
+		return { kind: "closed" };
 	});
+	let check = openChannelCheck(ws);
+	if (plannerAttachments) {
+		void validated.then(async outcome => {
+			if (outcome.kind !== "ok" || ws.data.closed) return;
+			await experiments?.plannerSeen(
+				room.id,
+				freshOpenChannel(outcome.snapshot, room.id, check),
+			);
+			if (ws.data.closed) return;
+			let planner = await withFreshOpenChannel(
+				outcome.snapshot,
+				room.id,
+				check,
+				known => plannerStatus(room.id, known),
+			);
+			if (!ws.data.closed && planner.state === "starting") {
+				tell(ws, { kind: "session:planner", ts: 0, planner });
+			}
+		}).catch(err => console.error("chopin: could not read a document's Planner status -", err));
+	}
+	void validated.then(async outcome => {
+		if (outcome.kind !== "ok" || ws.data.closed || !experiments) return;
+		let runner = await withFreshOpenChannel(
+			outcome.snapshot,
+			room.id,
+			check,
+			known => experiments!.runnerStatus(room.id, known),
+		);
+		if (runner && !ws.data.closed) tell(ws, { kind: "session:runner", ts: 0, ...runner });
+	}).catch(err => console.error("chopin: could not tell a document's runner -", err));
 }
+
+/** People's pictures, read once for sockets greeted together with the same set of people. */
+const greetingPictures = new Map<string, ReturnType<typeof pictures>>();
 
 function closeRoomSocket(ws: Socket): void {
 	ws.data.closed = true;
@@ -2344,13 +3643,42 @@ async function route(
 ): Promise<Response | undefined> {
 	let url = new URL(req.url);
 
-	if (url.pathname === "/ws") {
-		let outcome = await admit(req, url, hostedAuth, {
-			deleting: channelId => deletingChannels.has(channelId),
-			readOnly: channelId => archivingChannels.has(channelId),
-		});
-		if ("status" in outcome) return refused(outcome);
-		return upgraded(req, self, outcome.data);
+	if (url.pathname === "/ws" || url.pathname === "/ws/handover") {
+		let handover = url.pathname === "/ws/handover";
+		let mayUpgrade = () =>
+			readiness.status() === "ready" && writerLease.holds() && !draining && !cutting
+			&& !abandoned.aborted && !req.signal.aborted;
+		let runAdmit = () =>
+			admit(req, url, hostedAuth, {
+				deleting: channelId => deletingChannels.has(channelId),
+				readOnly: channelId => archivingChannels.has(channelId),
+				channelEpoch: channelId => channelEpochs.epoch(channelId),
+				channelBusy: channelId => channelEpochs.busy(channelId),
+			});
+		let finishUpgrade = (outcome: Awaited<ReturnType<typeof admit>>) => {
+			if ("status" in outcome) return refused(outcome);
+			let build = buildOf(url.searchParams.get(BUILD_PARAM));
+			let page = pageOf(url.searchParams.get(PAGE_PARAM));
+			let data: SocketData = {
+				...outcome.data,
+				...(build ? { build } : {}),
+				...(page ? { page } : {}),
+			};
+			// A tab whose socket sent more than the intake holds tries again later, not at once with the same.
+			let cool = cooling(overflowed, data);
+			if (cool) return cool;
+			let pages = url.searchParams.get("chatPages") === "1";
+			return upgraded(req, self, pages ? { ...data, chatPages: true } : data);
+		};
+		if (handover) {
+			return guardedUpgrade({
+				mayUpgrade,
+				admit: runAdmit,
+				upgrade: finishUpgrade,
+			});
+		}
+		let outcome = await runAdmit();
+		return finishUpgrade(outcome);
 	}
 	if (url.pathname === AGENT_PATH) {
 		let outcome = await admitAgent(
@@ -2367,14 +3695,8 @@ async function route(
 		if ("status" in outcome) return refused(outcome);
 		return upgraded(req, self, outcome.data);
 	}
-	// An MCP call stops its tool work when its caller goes away, and a request to the AI proxy
-	// sends nothing once it does; a request the cut abandons is the same to both.
-	let routed = await router.handle(
-		url.pathname === "/mcp" || url.pathname.startsWith(`${AI_PROXY_PATH}/`)
-			? abandonable(req, abandoned)
-			: req,
-		url,
-	);
+	// A request the cut abandons stops, where its work would go on, as when its caller goes away.
+	let routed = await router.handle(routedRequest(req, url.pathname, abandoned), url);
 	if (routed) return routed;
 	// No other path takes a WebSocket; the web client's fallback page is no answer to one.
 	if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
@@ -2392,7 +3714,11 @@ function listen(): Server<SocketData> {
 
 		fetch(req, self) {
 			applyRequestTimeout(req, self);
-			return requests.handle(req, abandoned => route(req, self, abandoned));
+			// A request the database couldn't serve answers 503 with Retry-After, not 500.
+			return requests.handle(
+				req,
+				abandoned => orUnavailable(req, () => route(req, self, abandoned)),
+			);
 		},
 
 		websocket: {
@@ -2403,7 +3729,49 @@ function listen(): Server<SocketData> {
 					if (!plannerAttachments) return ws.close(LINK_CLOSE.failed, "unavailable");
 					openAgentSocket(ws, hostedAuth, {
 						attachments: plannerAttachments,
+						granted: grantedLinks,
 						unavailable: channelId => deletingChannels.has(channelId),
+						// On a pool runner that closes, its Planner takes no new turn, whoever asks, unless it
+						// holds files it hasn't saved there (`turnHeldAt`).
+						// A turn's start, and whether it is saved, are stored with its runner (`runnerTurnStart`).
+						turnHeld: async (channelId, start) => {
+							let rested = await restTurn(
+								plannerAttachments,
+								hostedAuth.sessions,
+								config.auth.origin,
+								channelId,
+								start,
+							).catch(error => {
+								console.error("chopin: could not record the login a turn runs on -", error);
+								return refusalWords("turn-unrecorded");
+							});
+							if (rested) return rested;
+							let said = await experiments?.runnerTurnStart(channelId, start);
+							return said === "held"
+								? refusalWords("runner-moving")
+								: said === "unrecorded"
+								? refusalWords("turn-unrecorded")
+								: said;
+						},
+						flushed: (channelId, turn, flushed, omitted) =>
+							void experiments?.runnerFlushed(channelId, turn, flushed, omitted),
+						jobFlushed: (channelId, session, turn, flushed) =>
+							void experiments?.runnerJobFlushed(channelId, session, turn, flushed),
+						snapshotStart: async (channelId, machineId) =>
+							await experiments?.runnerSnapshotStart(channelId, machineId),
+						snapshotFlushed: async (channelId, machineId, chain, report, job, late) =>
+							await experiments?.runnerSnapshotFlushed(
+								channelId,
+								machineId,
+								chain,
+								report,
+								job,
+								late,
+							)
+								?? false,
+						// What its client says of what its runner ran is heard on its next link.
+						saving: async (channelId, machineId) =>
+							await experiments?.runnerSaving(channelId, machineId),
 						pingEveryMs: config.agentConnectionPingMs,
 						pongTimeoutMs: config.agentConnectionTimeoutMs,
 						maxSilenceMs: config.agentConnectionMaxSilenceMs,
@@ -2455,6 +3823,11 @@ function listen(): Server<SocketData> {
 /** Nothing in memory is worth losing to a Ctrl-C. */
 let draining: Promise<void> | undefined;
 /**
+ * How long a stopping process waits for GitHub token refreshes under way to store GitHub's answer:
+ * GitHub's own request timeout (15 s), then a storage write.
+ */
+const REFRESHES_SETTLE_MS = 20_000;
+/**
  * The cut has begun: the process no longer announces changes, admits edits or answers a message,
  * because everything it still holds is being committed for the next process.
  */
@@ -2465,13 +3838,39 @@ let frozenHolds: PlannerLinkHold[] = [];
 let resettingLease: Promise<unknown> | undefined;
 /** Ends the wait for the writer lease, if this process is still in it. */
 let leaseWait: AbortController | undefined;
+/** Read-only pre-reads held while waiting in standby, consumed once after takeover. */
+let standbyWarmup: StandbyWarmup | undefined;
 
 /**
  * What a person reads when a restart ends a reply that was running, and what Chat records.
  * It does not say who the reply was from, and it says what to do.
  */
-const INTERRUPTED_REPLY =
-	"A restart interrupted this reply, and it was not run again. Ask again if you still want it.";
+const INTERRUPTED_REPLY = Chat.RESTART_INTERRUPTED;
+
+/**
+ * How long a client keeps a turn handed over (`turn-handover`) for the next process to take back,
+ * after its link closes. The next process waits at least as long, and at least its hand-over window.
+ */
+const TURN_HANDOVER_WITHIN_MS = 30_000;
+
+/**
+ * Hands a document's running turn to the next process instead of cutting it off, where its client
+ * offered `turn-handover`, and writes it into the document's link hold while this process still
+ * holds the writer lease (`Chat.handTurnOver`). Says whether it did; one it did not is cut off.
+ */
+async function handOverTurn(chat: Chat.Chat): Promise<boolean> {
+	let room = Rooms.all().find(each => each.plan?.chat === chat);
+	let opened = room?.plan;
+	let attachments = plannerAttachments;
+	if (!room || !opened || !attachments || config.auth.local) return false;
+	let id = room.id;
+	return await Chat.handTurnOver(
+		{ chat, server, room: id, persist: () => Service.persist(opened) },
+		() => attachments.keepHandedTurn(id),
+		TURN_HANDOVER_WITHIN_MS,
+		INTERRUPTED_REPLY,
+	);
+}
 
 /** The agent link a socket carries, if it carries one. */
 function agentLinkOf(ws: ServerWebSocket<unknown>) {
@@ -2481,7 +3880,7 @@ function agentLinkOf(ws: ServerWebSocket<unknown>) {
 
 /** The chats with a turn running now. */
 function busyChats(): Chat.Chat[] {
-	return Rooms.all().flatMap(room => room.plan?.chat?.busy ? [room.plan.chat] : []);
+	return Rooms.all().flatMap(room => room.plan ? Chat.busyChats(room.plan.chat) : []);
 }
 
 function drain(graceful: boolean): Promise<void> {
@@ -2503,16 +3902,38 @@ function drain(graceful: boolean): Promise<void> {
 		let serving = graceful && readiness.status() === "ready";
 		if (!serving) readiness.draining();
 		leaseWait?.abort();
+		standbyWarmup?.stop();
 		requests.close();
 		hostedAuth.sessions.stopRefreshing();
+		// Each refresh GitHub has already answered is stored before the lease goes, however the drain
+		// runs meanwhile; the ones that couldn't be are named in the log.
+		let refreshesSettled = hostedAuth.sessions.settled(REFRESHES_SETTLE_MS);
 		Chat.holdStarts();
 		if (researchRecoveryTimer) clearTimeout(researchRecoveryTimer);
-		if (experimentTimer) clearInterval(experimentTimer);
-		if (recoveringResearch) await attempt(() => recoveringResearch!);
+		if (maintenanceTimer) clearTimeout(maintenanceTimer);
+		accountWarm.cancel();
+		let expiring = experiments?.connections.stopExpiring();
+		let sweeping = stopExperimentSweeps?.(expiring) ?? expiring;
+		if (restSweep) clearInterval(restSweep);
 		if (sessionCleanup) clearInterval(sessionCleanup);
-		for (let result of await Promise.allSettled([cleaningSessions])) {
+		if (refusalRecheck) clearInterval(refusalRecheck);
+		if (pendingSweep) clearInterval(pendingSweep);
+		if (machineWaitSweep) clearInterval(machineWaitSweep);
+		if (credentialMoveSweep) clearInterval(credentialMoveSweep);
+		if (recoveringResearch) await attempt(() => recoveringResearch!);
+		for (
+			let result of await Promise.allSettled([
+				cleaningSessions,
+				sweeping,
+				settlingPending,
+				movingCredentials,
+				// After the recheck under way, and every end it starts.
+				hostedAuth.sessions.refusalEnds(),
+			])
+		) {
 			if (result.status === "rejected") record(result.reason);
 		}
+		let settledRooms = new Set<Service.Plan>();
 		if (serving) {
 			// Still serving, so no one notices: turns finish, and every document is committed and
 			// checkpointed while edits go on arriving, which leaves the cut little to write.
@@ -2523,10 +3944,16 @@ function drain(graceful: boolean): Promise<void> {
 					settled: Chat.settled,
 					// So the link a turn runs through withdraws no question when the turn is cut off.
 					beforeInterrupt: () => plannerAttachments?.shutdown(),
+					handOver: handOverTurn,
 				}, { waitMs: handover.turnWaitMs })
 			);
+			let toSettle = Rooms.all().flatMap(room => room.plan ? [room.plan] : []);
 			let settling = await Promise.allSettled(
-				Rooms.all().flatMap(room => room.plan ? [Service.settle(room.plan)] : []),
+				toSettle.map(opened =>
+					Service.settle(opened).then(() => {
+						settledRooms.add(opened);
+					})
+				),
 			);
 			for (let result of settling) {
 				if (result.status === "rejected") record(result.reason);
@@ -2537,7 +3964,18 @@ function drain(graceful: boolean): Promise<void> {
 			}
 		}
 		let report = await cut({
-			unready: () => readiness.draining(),
+			unready: () => {
+				readiness.draining();
+				// Tell open room sockets to pre-connect to `/ws/handover` on the incoming standby slot
+				// while keeping their current sockets open and acknowledging edits throughout `unready`.
+				if (config.handover.wait) {
+					openSockets.announceHandover(
+						handover.plannerWindowMs,
+						"/ws/handover",
+						ws => !isAgentSocket(ws as AnySocket) && !isSidebarSocket(ws as AnySocket),
+					);
+				}
+			},
 			refused: () => readiness.refusedWhileDraining,
 			stopListening: async () => {
 				// Not awaited: it ends when every connection has, and the sockets stay open until the
@@ -2557,9 +3995,11 @@ function drain(graceful: boolean): Promise<void> {
 						let opened = room.plan;
 						if (!opened) return;
 						await Service.drain(opened);
-						let stopped = conversationRuntime.stop(opened);
-						await stopped;
-						await Service.close(opened);
+						// The Planner job it was running is settled here, so the next process opens it without a write.
+						await conversationRuntime.handOver(opened);
+						await Service.close(opened, {
+							checkpoint: !(config.handover.wait && settledRooms.has(opened)),
+						});
 					}),
 				);
 				for (let result of rooms) {
@@ -2568,9 +4008,9 @@ function drain(graceful: boolean): Promise<void> {
 				if (summaryCoordinator) await attempt(() => summaryCoordinator!.flush());
 				summaryCoordinator?.close();
 				await attempt(() => documentHistory.flush());
-				liveSync?.close();
-				buildReadiness?.close();
-				spikeScout?.close();
+				// What storage keeps of Copilot's answers lands before the lease is released.
+				if (aiCredentials) await attempt(() => aiCredentials!.flush());
+				planStateWake?.close();
 				// Answers still collecting stay stored; the next process delivers them.
 				decisionAnswers.close();
 				let stoppingJobs = jobRunner?.shutdown();
@@ -2586,6 +4026,26 @@ function drain(graceful: boolean): Promise<void> {
 				await plannerAttachments?.persist(frozenHolds);
 			},
 			release: async () => {
+				let unstored = await refreshesSettled;
+				if (unstored.length > 0) {
+					console.warn(
+						`chopin: releasing the writer lease although ${unstored.length} GitHub token refresh(es) failed to store GitHub's answer or still ran after ${
+							REFRESHES_SETTLE_MS / 1_000
+						} s (sign-ins ${
+							unstored.map(id => `${id.slice(0, 8)}…`).join(", ")
+						}); the next writer may find their refresh tokens already spent`,
+					);
+				}
+				// Renewals held for Key Vault are tried once more, and a sign-in's that still can't be stored is
+				// revoked at GitHub, before the lease goes: nothing renewed here stays live and unstored.
+				let held = await credentialHold.handOver(REFRESHES_SETTLE_MS);
+				if (held > 0) {
+					console.warn(
+						`chopin: releasing the writer lease although ${held} renewal(s) held for Key Vault were neither stored nor let go of after ${
+							REFRESHES_SETTLE_MS / 1_000
+						} s; their custody records stand until an operator acknowledges them`,
+					);
+				}
 				await attempt(() => writerLease.stop());
 				if (resettingLease) await attempt(() => resettingLease!);
 				let lease = writerLease.held;
@@ -2608,15 +4068,26 @@ function drain(graceful: boolean): Promise<void> {
 			})`,
 		);
 		await attempt(() => shutdownHarnesses());
+		await attempt(async () => await repositoryStores?.close());
 		await attempt(async () => await machineStores?.close());
 		await attempt(() => storage.close());
 		if (errors.length > 0) throw new AggregateError(errors, "Chopin shutdown failed.");
 	})();
 }
 
+/**
+ * How the process stops: once, as the first of a signal and a failure it can't go on from says. A
+ * process that can't go on, or that loses the writer lease even while it hands over, exits within
+ * 10 s however its last steps go (`handover/stop.ts`).
+ */
+let stopping: Stopper | undefined;
+function stops(): Stopper {
+	return stopping ??= stopper(drain, code => process.exit(code), { abandonExitMs: 10_000 });
+}
+
 /** The process was asked to stop: it hands over, which lets running turns finish first. */
 function signal(): void {
-	stop(true);
+	stops().signal();
 }
 
 /**
@@ -2624,17 +4095,12 @@ function signal(): void {
  * turn waited for and no window kept, because what it would serve meanwhile could not be saved.
  */
 function abandon(): void {
-	stop(false);
+	stops().abandon();
 }
 
-function stop(graceful: boolean): void {
-	void drain(graceful).then(
-		() => process.exit(0),
-		err => {
-			console.error("chopin: shutdown failed -", err);
-			process.exit(1);
-		},
-	);
+/** Whether `err` is a database that can't be reached, met while this process is still the writer. */
+function unreachableWhileWriter(err: unknown): err is StorageUnreachable {
+	return err instanceof StorageUnreachable && writerLease.holds() && !draining;
 }
 
 function cleanSessions(): void {
@@ -2645,13 +4111,61 @@ function cleanSessions(): void {
 		let now = hostedAuth.clock();
 		await storage.mcpSessions.deleteIdle(new Date(now.getTime() - MCP_SESSION_IDLE_MS));
 		await storage.mcpInvocations.deleteExpired(now);
-		await storage.plannerCredentials.deleteExpired(now);
+		await hostedAuth.oauth?.sweep();
+		await storage.githubRefusals.forgetRevocations(
+			new Date(now.getTime() - WEBHOOK_DELIVERY_KEPT_MS),
+		);
+		if (writerLease.held) await pendingSystemInstructions.expire(now);
+		// Planner credentials are stamped on the database's clock: forgotten as of the earlier of the
+		// two clocks, so neither one running ahead forgets one early.
+		let stored = storage.now ? (await storage.now()).getTime() : now.getTime();
+		await storage.plannerCredentials.deleteExpired(
+			new Date(Math.min(stored, now.getTime()) - PLANNER_CREDENTIAL_KEPT_MS),
+		);
 		await aiCredentials?.sweep();
 		// Once this process serves, so its holds are rebuilt and its runs recovered: a launch nothing
 		// owns now ends, whichever process handed it out.
 		if (aiRetiring) await aiCredentials?.retire();
 		await aiUsage?.sweep();
 		await machineStores?.sweep();
+		await repositoryStores?.sweep();
+		// What Planners saved that nothing needs goes, once an hour at most, only from the process that
+		// writes: a deleted document's files, chains a reset left, saves never recorded, and bases nothing
+		// needs. An archived document keeps its chain. A misconfiguration the startup check, or the last
+		// sweep, logged isn't logged again.
+		if (writerLease.held) {
+			// A fork's copy past its time ends, its copier spent, so the fork waits for another.
+			await experiments?.expireForkCopies().catch(err => {
+				console.error(
+					`chopin: could not end fork copies past their time: ${
+						err instanceof Error ? err.message : String(err)
+					}`,
+				);
+			});
+			// Data keys a rotated wrapping key wrapped move under today's, up to 500 each 5-minute pass:
+			// this runs every SESSION_CLEANUP_MS, unlike the hourly snapshot store sweep below.
+			await snapshotKeys?.rewrap(heldLease()).catch(err => {
+				console.error(
+					`chopin: could not rewrap snapshot keys: ${
+						err instanceof Error ? err.message : String(err)
+					}`,
+				);
+			});
+			// Memory keys no wake can use any more go each pass too, so at most the head's image of a document, and the
+			// images leased runners may still save, can be read: a superseded image, or a runner's unsaved one, can't.
+			await storage.machines.eraseUnresumableMemoryKeys(heldLease()).catch(err => {
+				console.error(
+					`chopin: could not erase unused memory keys: ${
+						err instanceof Error ? err.message : String(err)
+					}`,
+				);
+			});
+			await snapshotStore?.sweep(storage.machines, heldLease)
+				.catch(err => {
+					let line = snapshotStore!.sweepFailed(err);
+					if (line) console.error(line);
+				});
+		}
 	}).catch(err => {
 		console.error(
 			"chopin: could not delete idle MCP sessions, expired idempotency keys or credentials -",
@@ -2666,7 +4180,7 @@ async function resetOpenAgents(
 	filter: (room: Rooms.Room) => boolean,
 	sessionId?: string,
 	revision?: number,
-	reason?: string,
+	reason?: ClassifiedReason,
 ): Promise<void> {
 	await Promise.all(
 		Rooms.all().filter(filter).map(room =>
@@ -2675,25 +4189,29 @@ async function resetOpenAgents(
 	);
 }
 
-/** What follows a document's stored revision: its history, summary, live build and readiness. */
+/** What follows a document's stored revision: its history, summary and plan state. */
 function documentPersisted(target: Service.DocumentTarget): void {
 	void documentHistory.record(target);
 	if (summaryCoordinator) void summaryCoordinator.enqueueNow(target).catch(() => {});
-	liveSync?.schedule(target);
-	buildReadiness?.schedule(target);
+	planStateWake?.schedule(target);
 }
 
 /**
  * The Planner's `create_document` for a turn in `sourceId`: stored as `create_document` over MCP
- * stores one, with the person whose message drives the turn as its creator.
+ * stores one, with the person the turn is a request of as its creator: whoever's message drives
+ * it, or whose saved Decision answer it hands over.
  */
 function plannerDocuments(): NewDocumentDeps {
 	return {
 		channel: id => storage.channels.get(id),
 		deleting: id => deletingChannels.has(id) || archivingChannels.has(id),
+		// New work a person asks for needs a sign-in a browser still reaches: a turn still running on
+		// one they signed out of finishes, and starts nothing new.
 		login: async (userId, sessionId) => {
+			let live = await hostedAuth.sessions.forUser(userId);
+			if (!live) return undefined;
 			let own = sessionId ? await hostedAuth.sessions.resolve(sessionId) : undefined;
-			return own?.user.id === userId ? own : hostedAuth.sessions.forUser(userId);
+			return own?.user.id === userId && !hostedAuth.sessions.held(own.session.id) ? own : live;
 		},
 		repository: async (login, owner, name) =>
 			(await hostedAuth.sessions.use(
@@ -2710,16 +4228,15 @@ function plannerDocuments(): NewDocumentDeps {
 		},
 		origin: async channelId => Rooms.get(channelId)?.plan?.creation?.origin,
 		created: async channelId => {
-			let stored = await storage.collaboration.load(channelId, hostedAuth.clock());
+			let stored = await Service.loadStored(storage, channelId, hostedAuth.clock());
 			return stored ? (await Service.readStored(stored)).creation?.origin : undefined;
 		},
-		create: (creator, input, instructed) =>
+		create: (creator, input) =>
 			createHostedDocument(
 				hostedAuth,
 				{
 					isChannelDeleting: id => deletingChannels.has(id),
-					// One with an instruction is in use at once, so its Planner is started as New document's is.
-					onChannelCreated: instructed ? documentCreated : announceCatalogue,
+					onChannelCreated: announceCatalogue,
 					onDocumentPersisted: documentPersisted,
 				},
 				creator,
@@ -2742,23 +4259,18 @@ function plannerDocuments(): NewDocumentDeps {
 				},
 			};
 		},
-		invoke: input =>
-			invokeRouted({
-				channels: storage.channels,
-				deleting: id => deletingChannels.has(id) || archivingChannels.has(id),
-				transition: withDocumentTransition,
-				open: rootId => openRootChat(rootId, input.session?.session.id, input.repository),
-				plannerAccount: rootId => plannerAttachments?.holding(rootId)?.userId,
-				systemTurns,
-			}, input),
+		invoke: invokeDocumentPlanner,
 		refusal: async (code, channel, url) => {
 			if (code === "planner-busy") return CANNOT_STEER;
+			if (code === "queue-full") return Chat.QUEUE_FULL;
+			if (code === "system-turn-forbidden") return SYSTEM_TURN_FORBIDDEN;
+			if (code === "system-turn-limited") return SYSTEM_TURNS_LIMITED;
 			if (code !== "planner-not-attached") return undefined;
-			return plannerNotAttached(
+			return (await plannerNotAttached(
 				channel.id,
 				url,
 				`${channel.repositoryOwner}/${channel.repositoryName}`,
-			);
+			)).message;
 		},
 		appOrigin: hostedAuth.config.origin,
 	};
@@ -2792,7 +4304,7 @@ async function readDocumentDecisions(
 				Questions.readDecisions(live.records, live.questions, live.conversationPlan, filter),
 		);
 	}
-	let stored = await storage.collaboration.load(channelId, hostedAuth.clock());
+	let stored = await Service.loadStored(storage, channelId, hostedAuth.clock());
 	if (!stored) return Questions.readDecisions([], undefined, undefined, filter);
 	let projected = await Service.readStored(stored);
 	return Questions.readDecisions(
@@ -2808,14 +4320,23 @@ function createdDocuments(): OrchestrateDeps {
 	return {
 		...plannerDocuments(),
 		createdFrom: (sourceId, limit) => storage.channels.createdFrom(sourceId, limit),
+		holdPlan: withHeldPlan,
 		planner: plannerStateOf,
 		build: async channelId => {
 			let plan = Rooms.get(channelId)?.plan;
 			if (plan) return buildState(plan);
-			let stored = await storage.collaboration.load(channelId, hostedAuth.clock());
+			let stored = await Service.loadStored(storage, channelId, hostedAuth.clock());
 			let sidecar = stored?.sidecar as { builds?: unknown; live?: unknown } | null | undefined;
 			let builds = Array.isArray(sidecar?.builds) ? sidecar.builds as BuildRequest[] : [];
 			return buildState({ builds, live: sidecar?.live });
+		},
+		planState: async channelId => {
+			let plan = Rooms.get(channelId)?.plan;
+			if (plan) return createdPlanState(plan.planState, plan.revision);
+			let stored = storedPlanState(
+				(await Service.loadStored(storage, channelId, hostedAuth.clock()))?.sidecar,
+			);
+			return stored && createdPlanState(stored.state, stored.revision);
 		},
 		decisions: readDocumentDecisions,
 		answerDecision: input =>
@@ -2842,6 +4363,7 @@ function createdDocuments(): OrchestrateDeps {
 								decisionId: input.decisionId,
 								revision: input.revision,
 								resolver: input.user.login,
+								by: input.user.id,
 								...(input.optionIds !== undefined ? { optionIds: input.optionIds } : {}),
 								...(input.text !== undefined ? { text: input.text } : {}),
 								...(input.answers !== undefined ? { answers: input.answers } : {}),
@@ -2849,7 +4371,7 @@ function createdDocuments(): OrchestrateDeps {
 							{
 								onCommitted: () => conversationRuntime.wake(opened),
 								onPlannerAnswer: (id, generation) =>
-									answerDecision(input.channel.id, id, generation),
+									handOffAnswer(input.channel.id, id, generation, undefined, input.user.id),
 							},
 						);
 						if (!settled.ok) {
@@ -2881,6 +4403,9 @@ function createdDocuments(): OrchestrateDeps {
 			}
 			return implementations.startPlanBuild(input);
 		},
+		// A build's start, read before its caller's login is (`authorizeWrite`).
+		now: async () => storage.now ? await storage.now() : hostedAuth.clock(),
+		signOutGeneration: userId => signOutGeneration(storage, userId),
 	};
 }
 
@@ -2895,19 +4420,8 @@ function announceCatalogue(channel: Pick<ChannelRecord, "id" | "repositoryId">):
 	});
 }
 
-/**
- * Someone made a document with New document and opens it next: it is in use now, so on Default
- * machine its creator's machine is asked to start its Planner at once, while the page is still
- * loading, rather than once the page has joined the document.
- */
-function documentCreated(channel: ChannelRecord): void {
-	announceCatalogue(channel);
-	void experiments?.plannerUsed(channel.id).catch(err =>
-		console.error("chopin: could not start a new document's Planner -", err)
-	);
-}
-
 function announceChannel(channel: ChannelRecord): void {
+	channelEpochs.mark(channel.id);
 	// A machine running its Planner hears a new address on its next Planner poll; wake that poll.
 	experiments?.connections.wake(channel.repositoryId);
 	announceCatalogue(channel);
@@ -2950,6 +4464,7 @@ async function archiveChannelLocked(channelId: string, now: Date) {
 		throw new StorageError("missing", `channel ${channelId} is being deleted`);
 	}
 	archivingChannels.add(channelId);
+	channelEpochs.mark(channelId);
 	let room = Rooms.get(channelId);
 	for (let ws of room?.members.values() ?? []) {
 		ws.data.canEdit = false;
@@ -2961,20 +4476,51 @@ async function archiveChannelLocked(channelId: string, now: Date) {
 			let active = Rooms.get(channelId)?.plan;
 			if (active) {
 				let stopped = conversationRuntime.stop(active);
-				await Chat.resetAgent(active.chat, undefined, undefined, "This document was archived.");
+				// No message waiting in line can be read once it is archived: each sender hears so.
+				await Chat.letGoQueued(
+					{ chat: active.chat, plan: active, server, room: channelId, auth: hostedAuth },
+					"archived",
+				);
+				await Chat.resetAgent(
+					active.chat,
+					undefined,
+					undefined,
+					chopinWords("This document was archived."),
+				);
 				await stopped;
 				await conversationRuntime.interrupt(active);
 				await Service.drain(active);
 				await Service.persist(active);
 			}
-			return storage.channels.archive({ id: channelId, now, lease: heldLease() });
+			let runArchive = async () => {
+				try {
+					let archived = await storage.channels.archive({ id: channelId, now, lease: heldLease() });
+					if (active) await Service.syncEpoch(active, now, archived.epoch);
+					return archived;
+				} catch (err) {
+					if (active) {
+						await Service.syncEpoch(active, now).catch(syncErr =>
+							console.warn(
+								`chopin: could not reconcile epoch after archive failure for ${channelId} -`,
+								syncErr,
+							)
+						);
+					}
+					throw err;
+				}
+			};
+			return active && !Service.discarded(active)
+				? await Service.exclusive(active, runArchive)
+				: await runArchive();
 		});
+		experiments?.documentArchived(channelId);
 		// An archived document keeps no Planner, not even one whose connection dropped.
 		await plannerAttachments?.documentEnded(channelId);
 		announceChannel(result.channel);
 		void Service.announceCatalogueUnanswered(server, storage, result.channel);
 		return result;
 	} catch (err) {
+		channelEpochs.mark(channelId);
 		summaryCoordinator?.resume(channelId);
 		for (let ws of room?.members.values() ?? []) ws.data.canEdit = ws.data.canManage;
 		throw err;
@@ -3000,8 +4546,10 @@ async function archiveChannelLocked(channelId: string, now: Date) {
 }
 
 function archiveChannel(channelId: string, now: Date) {
-	return withDocumentTransition(channelId, () => archiveChannelLocked(channelId, now)).finally(() =>
-		buildReadiness?.forget(channelId)
+	return withDocumentTransition(channelId, () => archiveChannelLocked(channelId, now)).finally(
+		() => {
+			planStateWake?.forget(channelId);
+		},
 	);
 }
 
@@ -3009,10 +4557,33 @@ async function restoreChannelLocked(channelId: string, now: Date) {
 	if (deletingChannels.has(channelId)) {
 		throw new StorageError("missing", `channel ${channelId} is being deleted`);
 	}
-	let result = await withDocumentLock(
-		channelId,
-		() => storage.channels.restore({ id: channelId, now }),
-	);
+	channelEpochs.mark(channelId);
+	let result = await withDocumentLock(channelId, async () => {
+		let active = Rooms.get(channelId)?.plan;
+		let runRestore = async () => {
+			try {
+				let restored = await storage.channels.restore({ id: channelId, now });
+				if (active) await Service.syncEpoch(active, now, restored.epoch);
+				return restored;
+			} catch (err) {
+				if (active) {
+					await Service.syncEpoch(active, now).catch(syncErr =>
+						console.warn(
+							`chopin: could not reconcile epoch after restore failure for ${channelId} -`,
+							syncErr,
+						)
+					);
+				}
+				throw err;
+			}
+		};
+		return active && !Service.discarded(active)
+			? await Service.exclusive(active, runRestore)
+			: await runRestore();
+	});
+	// Messages may wait in line for the Planner again.
+	let reopened = Rooms.get(channelId)?.plan;
+	if (reopened) Chat.reopenLine(reopened.chat);
 	let recovery = await researchService?.recoverPendingPlannerInline(
 		placeResearchReference,
 		channelId,
@@ -3052,7 +4623,7 @@ async function buildingAny(ids: string[]): Promise<string | undefined> {
 		let active = Rooms.get(id)?.plan;
 		let state = active
 			? { claiming: active.claiming, execution: active.execution, builds: active.builds }
-			: (await storage.collaboration.load(id, new Date()))?.sidecar as
+			: (await Service.loadStored(storage, id, new Date()))?.sidecar as
 				| { claiming?: boolean; execution?: unknown; builds?: Array<{ state: string }> }
 				| null
 				| undefined;
@@ -3077,6 +4648,7 @@ async function deletableChildren(document: ChannelRecord): Promise<string[]> {
  * among them) and its investigations and prototypes on machines.
  */
 async function stopForDeletion(channelId: string): Promise<void> {
+	channelEpochs.mark(channelId);
 	let room = Rooms.get(channelId);
 	for (let ws of room?.members.values() ?? []) {
 		ws.data.canEdit = false;
@@ -3091,11 +4663,16 @@ async function stopForDeletion(channelId: string): Promise<void> {
 		if (activeRoom) activeRoom.plan = undefined;
 		if (active) {
 			let stopped = conversationRuntime.stop(active);
+			// What waits in line goes with the document, and nothing starts for it.
+			await Chat.letGoQueued(
+				{ chat: active.chat, plan: active, server, room: channelId },
+				"deleted",
+			);
 			await Chat.resetAgent(
 				active.chat,
 				undefined,
 				undefined,
-				"Stopped because this document is being deleted.",
+				chopinWords("Stopped because this document is being deleted."),
 			);
 			await stopped;
 			await conversationRuntime.interrupt(active);
@@ -3139,19 +4716,29 @@ async function resumeAfterDeletion(ids: string[]): Promise<void> {
 			}
 		}
 		announceChannel(channel);
+		if (room?.members.size) {
+			// Restore Planner presence and initial Planner/runner status for sockets that joined while
+			// the aborted delete was in flight and skipped open validation.
+			runnersSaid.delete(channelId);
+			void experiments?.plannerSeen(channelId, channel).catch(err =>
+				console.error("chopin: could not mark a recovered document in use -", err)
+			);
+			announcePlanner(channelId);
+		}
 	}
 }
 
 /** After the commit: every socket on the documents hears who deleted them, and every sidebar. */
 function announceDeleted(deleted: ChannelRecord[], by: Deleter): void {
 	for (let channel of deleted) {
+		channelEpochs.forget(channel.id);
 		let room = Rooms.get(channel.id);
 		for (let ws of room?.members.values() ?? []) {
 			tell(ws, { kind: "session:deleted", ts: 0, channelId: channel.id, by: by.login });
 			ws.close(4404, "document deleted");
 		}
 		if (room) Rooms.forget(room);
-		buildReadiness?.forget(channel.id);
+		planStateWake?.forget(channel.id);
 		summaryCoordinator?.resume(channel.id);
 		jobRunner?.unblockChannel(channel.id);
 		void Service.announceDeletedUnanswered(server, storage, channel);
@@ -3194,54 +4781,126 @@ function announceResearchChanged(channelId: string, workspaceId: string, revisio
 
 function announceResearchTerminal(channelId: string, id: string, text: string): Promise<void> {
 	return withDocumentLock(channelId, async () => {
-		let active = Rooms.get(channelId)?.plan;
-		if (active) {
-			let existing = active.chat.entries.find(entry => entry.id === id);
-			await Chat.noticeOnce(
-				{ chat: active.chat, plan: active, server, room: channelId },
-				id,
-				existing?.text ?? text,
-			);
+		let channel = await storage.channels.get(channelId);
+		if (!channel) {
+			console.info(`chopin: dropped research notice ${id} for missing document ${channelId}`);
 			return;
 		}
-		let detached = await Service.open(channelId, documentBackend(), server);
-		try {
-			let existing = detached.chat.entries.find(entry => entry.id === id);
+		if (channel.archivedAt) {
+			console.info(`chopin: dropped research notice ${id} for archived document ${channelId}`);
+			return;
+		}
+		let post = async (plan: Service.Plan) => {
+			let existing = plan.chat.entries.find(entry => entry.id === id);
 			await Chat.noticeOnce(
-				{ chat: detached.chat, plan: detached, server, room: channelId },
+				{ chat: plan.chat, plan, server, room: channelId },
 				id,
 				existing?.text ?? text,
 			);
-		} finally {
-			await Service.close(detached);
+		};
+		try {
+			let active = Rooms.get(channelId)?.plan;
+			if (active) {
+				await post(active);
+				return;
+			}
+			let detached = await Service.open(channelId, documentBackend(), server);
+			try {
+				await post(detached);
+			} finally {
+				await Service.close(detached);
+			}
+		} catch (err) {
+			if (err instanceof ChannelArchived) {
+				console.info(`chopin: dropped research notice ${id} for archived document ${channelId}`);
+				return;
+			}
+			if (err instanceof ChannelMissing) {
+				console.info(`chopin: dropped research notice ${id} for missing document ${channelId}`);
+				return;
+			}
+			throw err;
 		}
 	});
 }
 
+type NoticeOutcome = "posted" | "archived" | "missing" | "cutting";
+
 /**
  * A build's line in Chat, after the change it reports was persisted. It waits for the document lock
  * the report may still hold, then posts on the open room, or on the document opened for it.
+ * Archived or missing documents drop the notice cleanly with a log line instead of persisting.
  */
 function announceBuildNotice(
 	channelId: string,
-	notice: { id: string; text: string },
-): Promise<void> {
-	if (cutting) return Promise.resolve();
-	return withDocumentLock(channelId, async () => {
-		let post = (plan: Service.Plan) =>
-			Chat.noticeOnce({ chat: plan.chat, plan, server, room: channelId }, notice.id, notice.text);
-		let active = Rooms.get(channelId)?.plan;
-		if (active) {
-			await post(active);
-			return;
+	notice: { id: string; text: string; retryAt?: number },
+): Promise<NoticeOutcome> {
+	if (cutting) return Promise.resolve("cutting");
+	return withDocumentLock(channelId, async (): Promise<NoticeOutcome> => {
+		let channel = await storage.channels.get(channelId);
+		if (!channel) {
+			console.info(`chopin: dropped notice ${notice.id} for missing document ${channelId}`);
+			return "missing";
 		}
-		let detached = await Service.open(channelId, documentBackend(), server);
+		if (channel.archivedAt) {
+			console.info(`chopin: dropped notice ${notice.id} for archived document ${channelId}`);
+			return "archived";
+		}
+		let post = (plan: Service.Plan) =>
+			Chat.noticeOnce(
+				{ chat: plan.chat, plan, server, room: channelId },
+				notice.id,
+				notice.retryAt === undefined
+					? notice.text
+					: { text: notice.text, retryAt: notice.retryAt },
+			);
 		try {
-			await post(detached);
-		} finally {
-			await Service.close(detached);
+			let active = Rooms.get(channelId)?.plan;
+			if (active) {
+				await post(active);
+				return "posted";
+			}
+			let detached = await Service.open(channelId, documentBackend(), server);
+			try {
+				await post(detached);
+			} finally {
+				await Service.close(detached);
+			}
+			return "posted";
+		} catch (err) {
+			if (err instanceof ChannelArchived) {
+				console.info(`chopin: dropped notice ${notice.id} for archived document ${channelId}`);
+				return "archived";
+			}
+			if (err instanceof ChannelMissing) {
+				console.info(`chopin: dropped notice ${notice.id} for missing document ${channelId}`);
+				return "missing";
+			}
+			throw err;
 		}
 	});
+}
+
+/** A member's draft or ready mark, as a line in the document's Chat. */
+function announcePlanStateMark(channelId: string, state: PlanState, about: PlanStateMarked): void {
+	announceBuildNotice(channelId, planStateNotice(channelId, state, about)).catch(err =>
+		console.error(`[plan-state] could not post a mark in ${channelId}'s Chat:`, err)
+	);
+}
+
+/** A document's plan state and revision for its stale-ready wake, or nothing if it can't build. */
+async function readPlanStateForWake(
+	channelId: string,
+): Promise<{ state?: PlanState; revision: number } | undefined> {
+	let channel = await storage.channels.get(channelId);
+	if (!channel || channel.archivedAt || channel.parentChannelId) return undefined;
+	let opened = Rooms.get(channelId)?.plan;
+	if (opened) {
+		return { ...(opened.planState ? { state: opened.planState } : {}), revision: opened.revision };
+	}
+	return storedPlanState(
+		(await Service.loadStored(storage, channelId, hostedAuth.clock()))?.sidecar,
+	);
 }
 
 /** Run `action` on a document's live plan, or open it detached for the duration. */
@@ -3374,7 +5033,7 @@ async function spikesChanged(documentId: string): Promise<void> {
 			}
 		}
 	} else {
-		let stored = await storage.collaboration.load(documentId, new Date());
+		let stored = await Service.loadStored(storage, documentId, new Date());
 		running = runningFindingRefs(stored?.sidecar as { questions?: unknown } | undefined, "spike");
 	}
 	if (running.size === 0) return;
@@ -3446,7 +5105,7 @@ async function currentDocumentTarget(
 	let active = Rooms.get(channelId);
 	if (active?.opening) await active.opening.catch(() => undefined);
 	if (active?.plan) return Service.readCurrentDocument(active.plan);
-	let stored = await storage.collaboration.load(channelId, new Date());
+	let stored = await Service.loadStored(storage, channelId, new Date());
 	if (!stored) return undefined;
 	let projected = await Service.readStored(stored);
 	active = Rooms.get(channelId);
@@ -3479,7 +5138,7 @@ async function commitCurrentSummary(
 				return true;
 			});
 		}
-		let stored = await storage.collaboration.load(channelId, new Date());
+		let stored = await Service.loadStored(storage, channelId, new Date());
 		if (!stored) return false;
 		let projected = await Service.readStored(stored);
 		if (
@@ -3491,16 +5150,79 @@ async function commitCurrentSummary(
 	});
 }
 
-async function sessionRevoked(sessionId: string): Promise<void> {
+/** Agent links attached with a token Chopin issued, each resting on its grant. */
+const grantedLinks = new GrantedLinks();
+
+async function sessionRevoked(sessionId: string, ended?: SessionEnd): Promise<void> {
 	// First, so nothing the rest of the revocation announces reaches the ended login.
 	sessionSockets.revoke(sessionId);
+	// A link on a grant this login approved, or on any grant of a person whose grants all ended,
+	// reads its grant again now.
+	grantedLinks.ended(sessionId, ended?.because ? ended.userId : undefined);
+	// GitHub refused their authorization, Chopin no longer admits them, or they were signed out
+	// everywhere: what was minted on their word for work on machines ends with it, and so do the
+	// Planners their sign-ins hold on machines, as a browser's sign-out alone does not.
+	if (ended?.because) experiments?.userEnded(ended.userId, ended.before);
 	let jobs = jobRunner?.ownerRevoked(sessionId);
 	ownerBindings?.revokeSession(sessionId);
 	await Promise.all([
 		resetOpenAgents(() => true, sessionId),
 		jobs,
 		plannerAttachments?.sessionRevoked(sessionId),
+		ended?.because ? machinePlanners?.signInEnded(sessionId) : undefined,
 	]);
+}
+
+/**
+ * A browser signed out of a login while documents' Planner turns (`works`) rested on it: the login
+ * is kept for them alone, until they end and save. Its browser's sockets close, and everything else
+ * resting on it ends now, as a sign-out ends it.
+ */
+async function sessionSignedOut(sessionId: string, works: readonly string[]): Promise<void> {
+	let resting = new Set(works.map(workDocument).filter(channelId => channelId !== undefined));
+	// A turn kept for the work resting here runs on, though its person's browser leaves its room
+	// now: the room stays open until that turn ends, rather than close as no one's.
+	for (let channelId of resting) {
+		let room = Rooms.get(channelId);
+		let chat = room?.plan?.chat;
+		if (!room || !chat) continue;
+		Chat.holdRunningTurn(chat, () => {
+			let held = Rooms.hold(room.id);
+			return () => {
+				held.release();
+				evict(held.room);
+			};
+		});
+	}
+	sessionSockets.revoke(sessionId);
+	// The sign-out's write ended the apps this login approved: a link on one reads its grant again.
+	grantedLinks.ended(sessionId);
+	let jobs = jobRunner?.ownerRevoked(sessionId, resting);
+	ownerBindings?.revokeSession(sessionId, resting);
+	await Promise.all([
+		resetOpenAgents(room => !resting.has(room.id), sessionId),
+		jobs,
+		plannerAttachments?.sessionRevoked(sessionId, resting),
+	]);
+}
+
+/** Whether the turn a rest on a login was written for still runs (`plannerWorkRunning`). */
+function workRunning(rest: LoginRest): boolean {
+	return plannerWorkRunning(
+		plannerAttachments,
+		(channelId, turn) => !!experiments?.runnerUnsaved(channelId, turn),
+		rest,
+	);
+}
+
+/** Removes the rests of turns no longer running, one sweep at a time (`Sessions.sweep`). */
+function sweepRests(): void {
+	if (sweepingRests) return;
+	sweepingRests = hostedAuth.sessions.sweep().catch(error => {
+		console.error("chopin: could not remove work that stopped resting on its login -", error);
+	}).finally(() => {
+		sweepingRests = undefined;
+	});
 }
 
 async function credentialsWillRotate(sessionId: string, revision: number): Promise<void> {
@@ -3511,7 +5233,9 @@ async function credentialsWillRotate(sessionId: string, revision: number): Promi
 			() => true,
 			sessionId,
 			revision,
-			`GitHub credentials refreshed, so ${PLANNER_NAME}'s session was restarted. Ask it to continue.`,
+			chopinWords(
+				`GitHub credentials refreshed, so ${PLANNER_NAME}'s session was restarted. Ask it to continue.`,
+			),
 		),
 		jobs,
 	]);
@@ -3525,39 +5249,135 @@ async function channelOwnerReset(channelId: string): Promise<void> {
 	await Promise.all([resetOpenAgents(room => room.id === channelId), jobs]);
 }
 
+githubApp = config.auth.app ? new GitHubAppClient(config.auth.app) : undefined;
 let hostedAuth = registerAuthRoutes(router, {
 	config: config.auth,
 	storage,
+	hold: credentialHold,
+	...(githubApp ? { app: githubApp } : {}),
 	agent: config.agent,
-	liveBuild: !!config.liveBuild,
-	setupAgents: config.setupAgents,
 	onSessionRevoked: sessionRevoked,
+	onSignedOut: sessionSignedOut,
+	workRunning,
+	// What was minted on their word ends at once, whether or not a login of theirs was left, and a
+	// link on any of their apps, which that write ended, reads its grant again.
+	onSignedOutEverywhere: async userId => {
+		grantedLinks.ended(undefined, userId);
+		experiments?.userEnded(userId);
+	},
+	// Its delete also ended the apps it approved: a link on one of them reads its grant again now,
+	// and finds it ended.
+	onDeleted: (sessionId, ended) =>
+		grantedLinks.ended(sessionId, ended?.because ? ended.userId : undefined),
+	// The AI launch a rest's session holds now on its document's link: its turn's, renewed or not.
+	launchCurrent: (rest, launchId) => {
+		let channelId = workDocument(rest.work);
+		return channelId !== undefined
+			&& attachedLink(channelId)?.sessionLaunch(rest.turn.session) === launchId;
+	},
 	onCredentialsWillRotate: credentialsWillRotate,
 	lease: heldLease,
-	onMachineRevoked: async id => await machineStores?.disable(id),
+	writer: () => writerLease.holds(),
+	onMachineRevoked: async id => {
+		try {
+			await machineStores?.disable(id);
+		} finally {
+			await repositoryStores?.machineEnded(id);
+		}
+	},
+	onGitHubRevoked: (userId, before) => experiments?.userEnded(userId, before),
+	onBaseChanged: async (repository, push) => experiments?.recordBasePush(repository, push),
+	// Background work that waited for its payer to sign in goes on.
+	onSignedIn: userId => {
+		let channels = signedOutWork.get(userId);
+		signedOutWork.delete(userId);
+		for (let channelId of channels ?? []) {
+			void ownerAvailable(channelId).catch(err =>
+				console.error("chopin: could not wake a document's waiting work -", err)
+			);
+		}
+	},
 });
 // A paired machine's Planner backend attaches with a credential from the connector routes.
-let machinePlanners = config.agent && config.harness === "remote"
-	? new MachinePlanners(hostedAuth)
+machinePlanners = config.agent && config.harness === "remote"
+	? new MachinePlanners({ ...hostedAuth, machineMay, lease: heldLease })
 	: undefined;
 experiments = registerExperimentRoutes(router, hostedAuth, {
 	ai: () => aiCredentials,
 	...(machineStores ? { machineStores } : {}),
+	...(repositoryStores ? { repositoryStores } : {}),
+	...(snapshotStore ? { snapshotStore } : {}),
+	...(snapshotKeys ? { snapshotKeys } : {}),
 	...(config.auth.app ? { app: new GitHubAppClient(config.auth.app) } : {}),
 	planners: machinePlanners,
 	attachments: () => plannerAttachments,
-	documentOpen: id => Rooms.all().some(room => room.id === id || room.parentChannelId === id),
+	documentFocused: id =>
+		Rooms.all().some(room =>
+			(room.id === id || room.parentChannelId === id)
+			&& Array.from(room.members.values()).some(member => inView(member.data.focusedAt, viewNow()))
+		),
 	plannerStatus: announcePlanner,
+	runnerChanged: announceRunner,
+	// What a closing runner's Planner held for its save word runs there once no save is coming: what
+	// waited for that Planner wakes as when it attaches (its line, then a Build handed to it, a Build
+	// press kept for it, kept comments, and what waits for its owner).
+	resumeTurns: channelId => {
+		void ownerAvailable(channelId).catch(err =>
+			console.error("chopin: could not wake work for a Planner kept on a closing runner -", err)
+		);
+		void resumeComments(channelId).catch(err =>
+			console.error("chopin: could not send a document's kept comments again -", err)
+		);
+		void resumeLine(channelId).then(() => handBuildToPlanner(buildHandoffDeps(), channelId)).catch(
+			err => console.error("chopin: could not start a document's waiting messages -", err),
+		);
+		void buildHoldService?.run(channelId);
+	},
+	operatorNotice: (id, notice) =>
+		announceBuildNotice(id, notice).then(outcome => outcome === "posted" ? "posted" : "skipped"),
+	snapshotNotice: async (id, notice) => {
+		if (cutting) return false;
+		let outcome = await announceBuildNotice(id, notice);
+		return outcome === "archived" || outcome === "missing" || !cutting;
+	},
+	plannerInstruction: async (channelId, { id, userId, handle, text }) => {
+		await pendingSystemInstructions.keep(
+			{ channelId, id, instruction: { userId, handle, text } },
+			true,
+			true,
+		);
+		void pendingSystemInstructions.resume(channelId).catch(error =>
+			console.error("chopin: could not hand an automatic instruction to the Planner -", error)
+		);
+	},
+	plannerNotice: (id, text, noticeId) =>
+		cutting
+			? Promise.resolve(false)
+			: announceBuildNotice(id, {
+				id: noticeId ?? `planner-lost:${id}:${crypto.randomUUID()}`,
+				text,
+			}).then(outcome => outcome === "archived" || outcome === "missing" || !cutting).catch(
+				error => {
+					console.error("chopin: could not say what a lost machine took with a Planner -", error);
+					return false;
+				},
+			),
 	implementations: () => implementations,
 	connectorVersion: config.connectorVersion,
+	caps: config.caps,
+	poolDefaultNeeds: config.poolDefaultNeeds,
+	poolRunnerReleaseMs: config.poolRunnerReleaseMs,
+	poolConnectionsMax: config.poolConnectionsMax,
 	lease() {
 		if (!writerLease.held) throw new Error("storage writer lease is unavailable");
 		return writerLease.held;
 	},
 	context: currentDocumentTarget,
-	connected: (repositoryId, owner) => {
-		liveSync?.connected(repositoryId, owner);
-		spikeScout?.connected(repositoryId, owner);
+	async documentBaseBranch(id) {
+		let live = Rooms.get(id)?.plan?.creation?.origin?.baseBranch;
+		if (live) return live;
+		let stored = await Service.loadStored(storage, id, new Date());
+		return stored ? (await Service.readStored(stored)).creation?.origin?.baseBranch : undefined;
 	},
 	place: (id, experiment, view, decision, remove) =>
 		withDocumentTransition(id, async () => {
@@ -3580,17 +5400,14 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 		if (server && !cutting) {
 			broadcast(server, documentId, { kind: "experiment:changed", ts: 0, documentId });
 		}
-		void spikeScout?.refresh(documentId);
 		void reviewCompletedInvestigations(documentId);
 		void spikesChanged(documentId)
 			.catch(err => console.error("chopin: could not settle spike findings -", err));
-		void liveSync?.blockersChanged(documentId)
-			.catch(err => console.error("chopin: investigation build scheduling failed -", err));
 	},
 	async canMutate(id) {
 		let active = Rooms.get(id)?.plan;
 		if (active) return !Service.implementationActive(active);
-		let stored = await storage.collaboration.load(id, new Date());
+		let stored = await Service.loadStored(storage, id, new Date());
 		let sidecar = stored?.sidecar as
 			| { execution?: unknown; builds?: Array<{ state: string; kind?: string }> }
 			| undefined;
@@ -3604,6 +5421,7 @@ if (config.agent && config.harness === "remote") {
 		...(config.auth.local ? {} : {
 			store: {
 				put: hold => storage.plannerHolds.put(heldLease(), hold),
+				putMany: holds => storage.plannerHolds.putMany(heldLease(), holds),
 				delete: async channelId => {
 					await storage.plannerHolds.delete(heldLease(), channelId);
 				},
@@ -3611,6 +5429,7 @@ if (config.agent && config.harness === "remote") {
 		}),
 		endAi: launchId => plannerAi?.end(launchId),
 		aiHeld: (launchId, holding) => plannerAi?.held?.(launchId, holding),
+		machineMay,
 		// A question a rebuilt hold's client asks keeps its document open until it is answered.
 		openDocument: async channelId => {
 			if (deletingChannels.has(channelId) || archivingChannels.has(channelId)) {
@@ -3642,14 +5461,29 @@ if (config.agent && config.harness === "remote") {
 		announcePlanner(channelId);
 		// A client that attaches or leaves brings or takes its models.
 		announceModel(channelId);
-		// Settlements that waited for a Planner can run now.
+		// Settlements that waited for a Planner can run now, and so can the messages waiting in line.
 		if (planner.state === "attached") {
+			// Background jobs that found its machine away run now, and only now.
+			let opened = Rooms.get(channelId)?.plan;
+			if (opened) conversationRuntime.machineAttached(opened);
 			void ownerAvailable(channelId).catch(err =>
 				console.error("chopin: could not wake work after a Planner attached -", err)
 			);
-			void relinkDecisions(channelId).catch(err =>
-				console.error("chopin: could not re-link decisions after a Planner attached -", err)
+		}
+		if (planner.state === "attached") {
+			void resumeComments(channelId).catch(err =>
+				console.error("chopin: could not send a document's kept comments again -", err)
 			);
+		}
+		if (planner.state === "attached" || planner.state === "none") {
+			void resumeLine(channelId).then(async () => {
+				if (planner.state === "attached") await handBuildToPlanner(buildHandoffDeps(), channelId);
+			}).catch(err => console.error("chopin: could not resume waiting Planner work -", err));
+		}
+		// A Build press kept for this Planner drafts and builds now; one whose Planner left asks for
+		// its runner again.
+		if (planner.state === "attached" || planner.state === "none") {
+			void buildHoldService?.run(channelId);
 		}
 	});
 }
@@ -3694,6 +5528,26 @@ let jobService = new JobService({
 	},
 	publish: announceJobsChanged,
 });
+// Where each person's work runs on their own AI accounts, History's summaries are written on the
+// accounts of whoever opened History and asked first; one with none is told so.
+let historySummaries = new HistorySummaries({
+	jobs: jobService,
+	perPerson: channelId =>
+		(config.harness === "copilot-sdk" || !!aiCredentials)
+		&& plannerRunsPerPerson(config.harness, channelId),
+	// Under the Copilot SDK they are written on the viewer's own Copilot, through their GitHub
+	// sign-in, which AI accounts don't change.
+	unpaid: async userId => {
+		if (config.harness === "copilot-sdk") {
+			return await copilotless(userId)
+				? "unavailable"
+				: undefined;
+		}
+		let refusal = aiCredentials && await aiAccountRefusal(aiCredentials, userId);
+		return refusal?.code === "no-ai-account" ? "no-ai-account" : undefined;
+	},
+	wake: () => jobRunner?.wake(),
+});
 if (config.agent && config.backgroundJobs) researchBriefJobs = jobService;
 if (config.backgroundJobs) {
 	descriptionProjector = new DocumentDescriptionProjector({
@@ -3724,13 +5578,6 @@ referenceService = new ReferenceService({
 	research: researchService,
 	id: ulid,
 });
-// Existing visible decisions and active work do not need another readiness turn.
-function pastReadiness(channelId: string): boolean {
-	let held = Rooms.get(channelId)?.plan;
-	return !!held && (Service.implementationActive(held) || !!held.chat?.busy
-		|| [...held.records.values()].some(record => record.status === "open"));
-}
-
 async function reviewCompletedInvestigations(channelId: string): Promise<void> {
 	if (!config.agent || !experiments || draining) return;
 	try {
@@ -3740,15 +5587,19 @@ async function reviewCompletedInvestigations(channelId: string): Promise<void> {
 	}
 }
 
-if (config.liveBuild) {
-	buildReadiness = new BuildReadiness({
-		current: currentDocumentTarget,
-		skip: pastReadiness,
-		review: id => readinessReviews.review(id),
-		ask: decide,
-		error: err => console.error("chopin: build readiness failed -", err),
-	});
-}
+planStateWake = new StaleReadyWake({
+	read: readPlanStateForWake,
+	busy: id => plannerStateOf(id) === "working",
+	start: async (id, compose) => {
+		if (plannerAttachments && !await plannerReady(id)) return false;
+		return serverInstruction(id, compose);
+	},
+	changed: id => {
+		let opened = Rooms.get(id)?.plan;
+		if (opened) announceImplementation(opened);
+	},
+	error: err => console.error("chopin: could not ask a Planner to check its plan -", err),
+});
 if (config.agent && config.backgroundJobs) {
 	summaryCoordinator = new DocumentSummaryCoordinator({
 		service: jobService,
@@ -3770,17 +5621,53 @@ jobRunner = new JobRunner({
 		if (plannerAttachments && !plannerAttachments.attached(job.channelId)) return undefined;
 		let binding = await ownerBindings!.resolve(job.channelId);
 		if (!binding) return undefined;
+		let payer = await workerPayer(job);
+		let perPerson = plannerRunsPerPerson(config.harness, job.channelId);
+		// A worker runs a model of its payer's own accounts, named outright: a remote machine's own
+		// person's are its catalog, which a worker of theirs may leave to its default.
+		let holder = modelChoices.holder?.(job.channelId);
+		let models = !perPerson || !payer || holder === undefined
+			? undefined
+			: payer.userId === holder
+			? { own: await modelChoices.catalog(job.channelId), linkOwn: true as const }
+			: {
+				own: await modelChoices.accounts?.(payer.userId, TURN_LIST_WAIT_MS),
+				...(config.harness === "copilot-sdk" ? { copilot: true as const } : {}),
+			};
+		let credential = await workerCredential(
+			binding,
+			payer,
+			perPerson,
+			hostedAuth.sessions,
+			models,
+		);
+		// Where work runs on the accounts of whoever caused it, work nobody can be named for waits,
+		// leaving what it would have written as it was, rather than run on someone else's; under the
+		// Copilot SDK, whose models run on its payer's own GitHub sign-in, so does work whose payer
+		// isn't signed in.
+		let waits = perPerson
+			&& (!payer || (config.harness === "copilot-sdk" && !credential.token));
+		if (waits) {
+			binding.release();
+			if (payer) waitForSignIn(payer.userId, job.channelId);
+			if (!unpaidJobs.has(job.id)) {
+				unpaidJobs.add(job.id);
+				for (let oldest of unpaidJobs) {
+					if (unpaidJobs.size <= 1_000) break;
+					unpaidJobs.delete(oldest);
+				}
+				console.info(
+					`chopin: ${job.type} job ${job.id} of document ${job.channelId} waits: `
+						+ (payer
+							? `@${payer.handle}, on whose GitHub sign-in it runs, isn't signed in`
+							: "nobody whose AI accounts it would run on can be named")
+						+ ", so what it writes stays as it was",
+				);
+			}
+			return undefined;
+		}
 		return {
-			credential: {
-				kind: "active-planner",
-				token: binding.token,
-				ownerSessionId: binding.ownerSessionId,
-				ownerGeneration: binding.ownerGeneration,
-				credentialRevision: binding.credentialRevision,
-				expiresAt: new Date(binding.expiresAt),
-				signal: binding.signal,
-				authorize: binding.revalidate,
-			},
+			credential,
 			ownerKey: binding.ownerSessionId,
 			binding: {
 				kind: "active-planner",
@@ -3819,6 +5706,62 @@ jobRunner = new JobRunner({
 	},
 	fatal: err => console.error("chopin: background job runner failed -", err),
 });
+buildHoldService = plannerAttachments && config.agent
+	? buildHolds({
+		store: storage.buildHolds,
+		lease: heldLease,
+		now: () => hostedAuth.clock(),
+		storedNow: async () =>
+			hostedAuth.storage.now ? await hostedAuth.storage.now() : hostedAuth.clock(),
+		signedOutEverywhere: (userId, asked, generation) =>
+			signedOutSince(storage, userId, asked, generation),
+		signOutGeneration: userId => signOutGeneration(storage, userId),
+		attached: plannerReady,
+		// Asked again only for a press kept through a restart: the press's own cause.
+		ask: (channelId, userId) =>
+			experiments?.plannerAsked(channelId, "build", userId) ?? Promise.resolve(),
+		writes: hold => memberWrites(hold.repository, hold.userId, undefined, hold.handle),
+		// The very login a kept agent request was asked under: signed out, it never comes back. One
+		// storage keeps signed in that this process hasn't opened yet can't be told about, and waits.
+		sessionLive: sessionId => hostedAuth.sessions.standing(sessionId),
+		channel: channelId => storage.channels.get(channelId),
+		start: input => implementations!.startPlanBuild(input),
+		built: hold =>
+			withImplementationPlan(
+				hold.channelId,
+				async plan => builtAfter(plan.builds, hold.afterBuild),
+			),
+		forget: hold =>
+			withImplementationPlan(hold.channelId, plan =>
+				Service.exclusive(plan, async () => {
+					if (builtAfter(plan.builds, hold.afterBuild)) return "built" as const;
+					if (plan.buildRequested?.by === hold.userId) requestBuild(plan, undefined);
+					return "forgotten" as const;
+				})),
+		busy: channelId => Rooms.get(channelId)?.plan?.chat.running,
+		stopDraft: (channelId, draftId, cause) => {
+			let opened = Rooms.get(channelId)?.plan;
+			if (opened) Chat.stopDraft({ chat: opened.chat }, draftId, cause);
+		},
+		// Only while nothing else asks for the Planner: a message or a thread's reply waiting in
+		// line, or a saved answer waiting for it, keeps the request.
+		withdraw: async channelId => {
+			if (plannerAttachments?.attached(channelId)) return;
+			if ((await storage.chatQueue.list(channelId)).length > 0) return;
+			if ((await storage.decisionAnswers.pending(channelId)).length > 0) return;
+			experiments?.forgetPlannerRequest(channelId);
+		},
+		notice: (channelId, text) =>
+			announceBuildNotice(channelId, {
+				id: `build-held:${channelId}:${crypto.randomUUID()}`,
+				text,
+			}).then(() => {}),
+		changed: channelId => {
+			let opened = Rooms.get(channelId)?.plan;
+			if (opened) announceImplementation(opened);
+		},
+	})
+	: undefined;
 if (config.coordinationScriptedDrafts) {
 	registerScriptedDraftRoutes(router, hostedAuth, {
 		approvers: config.coordinationApprovers ?? [],
@@ -3836,27 +5779,33 @@ if (config.coordinationScriptedDrafts) {
 	});
 }
 implementations = registerImplementationRoutes(router, hostedAuth, {
-	assess: buildReadiness && ((id, revision) => {
-		buildReadiness!.ready(id, revision);
-	}),
-	liveBuild: !!config.liveBuild,
 	resumeMs: config.buildResumeMs,
+	...(buildHoldService ? { holds: buildHoldService } : {}),
 	connections: experiments.connections,
-	refuseOffline: experiments.refuseOffline,
 	takers: experiments.takers,
 	mayTake: experiments.mayTake,
+	pool: experiments.pool,
 	identity: experiments.identity,
-	machineChoices: experiments.machineChoices,
 	sourceFor: experiments.sourceFor,
+	launchRead: experiments.launchRead,
 	busy: async connectionId =>
 		(await experiments!.service.store.active()).some(item =>
 			item.connectionId === connectionId && ["running", "publishing"].includes(item.state)
 		),
 	withPlan: withImplementationPlan,
+	refusedNotice: (id, text) =>
+		announceBuildNotice(id, { id: `build-refused:${id}:${crypto.randomUUID()}`, text }).then(
+			() => {},
+		),
+	planStateChecking: (id, revision) => !!planStateWake?.checking(id, revision),
+	planStateMarked: announcePlanStateMark,
 	draftBuild: async ({ channel, repository, user, session, planRevision }) => {
 		let openedChat: { context: Chat.Room; release: () => void };
 		try {
-			openedChat = await openRootChat(channel.id, session?.session.id, repository);
+			openedChat = await openRootChat(channel.id, session?.session.id, repository, {
+				userId: user.id,
+				handle: user.login,
+			});
 		} catch {
 			return { kind: "planner-unavailable", message: "The document is unavailable." };
 		}
@@ -3867,16 +5816,20 @@ implementations = registerImplementationRoutes(router, hostedAuth, {
 			release();
 			return { kind: "planner-unavailable", message: refusal };
 		}
-		let { text, said } = draftInstruction(opened, user.login, true);
-		let done = Promise.withResolvers<void>();
-		let result = await Chat.draftTasks(
-			context,
-			user.login,
-			planRevision,
-			text,
-			said,
-			() => done.resolve(),
-		);
+		let done = Promise.withResolvers<string | undefined>();
+		let result = await afterPlannerRequest(async requested => {
+			await plannerStarting(channel.id, "build", user.id, requested);
+			let { text, said } = draftInstruction(opened, user.login, true);
+			return Chat.draftTasks(
+				context,
+				user.login,
+				planRevision,
+				text,
+				said,
+				failure => done.resolve(failure),
+				user.id,
+			);
+		});
 		if (!result.ok) {
 			release();
 			if (result.code === "planner-not-attached") {
@@ -3888,56 +5841,64 @@ implementations = registerImplementationRoutes(router, hostedAuth, {
 			return { kind: "planner-unavailable", message: result.reason };
 		}
 		requestBuild(opened, user.id);
-		if (result.state === "ended") done.resolve();
+		if (result.state === "ended") done.resolve(undefined);
 		return {
 			kind: "drafting",
 			planRevision: result.draft.planRevision,
+			draftId: result.draft.id,
+			...(result.existing ? { joined: true } : {}),
 			ended: done.promise,
 			release,
 		};
 	},
 });
-registerMcpRoutes(
-	router,
-	hostedAuth,
-	{
-		lease() {
-			if (!writerLease.held) throw new Error("storage writer lease is unavailable");
-			return writerLease.held;
-		},
+registerMcpRoutes(router, hostedAuth, {
+	lease() {
+		if (!writerLease.held) throw new Error("storage writer lease is unavailable");
+		return writerLease.held;
 	},
-	{
-		// A child's instruction runs on its root's Chat with the child as focus.
-		invokePlanner: input =>
-			invokeRouted({
-				channels: storage.channels,
-				deleting: id => deletingChannels.has(id) || archivingChannels.has(id),
-				transition: withDocumentTransition,
-				open: rootId => openRootChat(rootId, input.session?.session.id, input.repository),
-				plannerAccount: rootId => plannerAttachments?.holding(rootId)?.userId,
-				systemTurns,
-			}, input),
-		plannerNotAttached,
-		...(experiments ? { launchCaller: experiments.mcpCaller } : {}),
-		archiveChannel,
-		isChannelDeleting: channelId => deletingChannels.has(channelId),
-		onChannelRenamed: announceChannel,
-		onChannelCreated: announceCatalogue,
-		onDocumentPersisted: documentPersisted,
-		onDecisionCommitted: opened => conversationRuntime.wake(opened),
-		onPlannerAnswer: (channelId, id, generation) => answerDecision(channelId, id, generation),
-		decisionAnswers: mcpDecisionAnswers,
-		startBuild: input => implementations!.startPlanBuild(input),
-		plannerState: plannerStateOf,
-		modelChoice: (from, userId) => plannerDocuments().modelChoice(from, userId),
-		restoreChannel,
-		serializeDocument: (channelId, action) =>
-			withDocumentTransition(channelId, () => withDocumentLock(channelId, action)),
-	},
-	config.externalCoordination
-		? { approvers: config.coordinationApprovers ?? [] }
-		: undefined,
-);
+}, {
+	// A child's instruction runs on its root's Chat with the child as focus.
+	invokePlanner: invokeDocumentPlanner,
+	plannerNotAttached,
+	...(experiments ? { launchCaller: experiments.mcpCaller } : {}),
+	archiveChannel,
+	isChannelDeleting: channelId => deletingChannels.has(channelId),
+	onChannelRenamed: announceChannel,
+	...(experiments ? { setNeeds: experiments.setNeeds } : {}),
+	onChannelCreated: announceCatalogue,
+	onDocumentPersisted: documentPersisted,
+	onDecisionCommitted: opened => conversationRuntime.wake(opened),
+	onPlannerAnswer: (channelId, id, generation, userId) =>
+		handOffAnswer(channelId, id, generation, undefined, userId),
+	decisionAnswers: mcpDecisionAnswers,
+	...(buildHoldService ? { heldBuild: (id: string) => buildHoldService!.view(id) } : {}),
+	// A request whose session sleeps is kept until it runs, as a Build plan click is.
+	startBuild: input =>
+		buildHoldService
+			? buildHoldService.startOrKeep(input, {
+				read: () =>
+					withImplementationPlan(input.channel.id, async plan => ({
+						revision: plan.revision,
+						...(plan.builds.length ? { lastBuild: plan.builds.at(-1)!.id } : {}),
+					})),
+				refusal: async () =>
+					plannerNotAttached(
+						input.channel.id,
+						new URL(await documentUrl(input.channel, storage.channels), hostedAuth.config.origin)
+							.href,
+						`${input.repository.owner}/${input.repository.name}`,
+					),
+			})
+			: implementations!.startPlanBuild(input),
+	buildWaiting: async id => implementations?.waiting(id),
+	plannerState: plannerStateOf,
+	planStateMarked: announcePlanStateMark,
+	modelChoice: (from, userId) => plannerDocuments().modelChoice(from, userId),
+	restoreChannel,
+	serializeDocument: (channelId, action) =>
+		withDocumentTransition(channelId, () => withDocumentLock(channelId, action)),
+}, config.externalCoordination ? { approvers: config.coordinationApprovers ?? [] } : undefined);
 if (config.auth.offline) {
 	registerOfflineDecisions(
 		router,
@@ -3953,47 +5914,15 @@ if (config.auth.offline) {
 		() => server,
 	);
 }
-if (config.liveBuild) {
-	let runtime = experiments;
-	liveSync = new LiveSyncCoordinator({
-		withPlan: withImplementationPlan,
-		connections: runtime.connections,
-		classifier: liveClassifier(decide),
-		queued: (id, build) => {
-			implementations?.track(id);
-			runtime.connections.wake(build.repositoryId);
-		},
-		error: err => console.error("chopin: living-document rebuild failed -", err),
-	});
-}
-if (config.liveSpikes) {
-	spikeScout = new SpikeScout({
-		host: spikeHost({
-			service: experiments.service,
-			connections: experiments.connections,
-			sourceFor: experiments.sourceFor,
-			withPlan: withImplementationPlan,
-			landed: (channelId, value) => {
-				void spikeSettlement.settle(channelId, value.id).catch(err =>
-					console.error("chopin: could not settle a prototyped passage -", err)
-				);
-			},
-		}),
-		// Without a decisions model nothing is spiked unless the operator opts into the regex judge.
-		judge: decide
-			? jevJudge(request => decide(request))
-			: config.liveSpikesRegexJudge
-			? heuristicJudge
-			: undefined,
-		error: err => console.error("chopin: living-document spike failed -", err),
-	});
-}
 registerChannelRoutes(router, hostedAuth, {
 	onAgentReset: channelOwnerReset,
 	onChannelArchived: archiveChannel,
 	onChannelDeleted: (id, by) => documentDeletion.delete(id, by),
 	deletedChannel: id => documentDeletion.recent(id)?.channel,
-	onChannelCreated: documentCreated,
+	onChannelCreated: announceCatalogue,
+	...(experiments
+		? { fork: { refusal: experiments.forkRefusal, start: experiments.startFork } }
+		: {}),
 	renameChannel: (id, title) =>
 		withImplementationPlan(
 			id,
@@ -4008,17 +5937,12 @@ registerChannelRoutes(router, hostedAuth, {
 	onChannelRestored: restoreChannel,
 	onVersionRestore: restoreDocumentVersion,
 	onVersionSummaries: config.backgroundJobs && config.agent
-		? async (channelId, versions) => {
-			let { job } = await jobService.enqueueScheduler({
-				channelId,
-				type: "version-summary",
-				targetKey: "history",
-				idempotencyKey: versionSummaryKey(versions),
-				input: { generatorVersion: 1, versions },
-			});
-			jobRunner?.wake();
-			// A finished job with the same key will not run again, so its missing rows stay plain.
-			return job.state === "pending" || job.state === "running" ? "pending" : "unavailable";
+		? async (channelId, read) => {
+			let request = await historySummaries.arrive(channelId, read);
+			return {
+				versions: request.versions,
+				ask: by => historySummaries.ask(channelId, request, by, read),
+			};
 		}
 		: undefined,
 	references: hostedAuth.github instanceof GitHubClient
@@ -4050,6 +5974,51 @@ registerResearchWorkspaceRoutes(router, hostedAuth, {
 	},
 });
 registerNavigationRoutes(router, hostedAuth, { storage });
+/** The documents inbox answers keep loaded for the work they started. */
+const inboxHolds = new InboxHolds();
+/** Stored documents kept restored briefly for the inbox's card reads. */
+const storedCards = new Questions.StoredCards();
+/** How the inbox reads a card: from its document's live room, else from storage. */
+const cardReading: Questions.CardReading = {
+	live: id => Rooms.get(id)?.plan,
+	revision: async id => (await storage.channels.get(id))?.revision,
+	load: id => Service.loadStored(storage, id, hostedAuth.clock()),
+	stored: storedCards,
+};
+registerDecisionInboxRoutes(router, hostedAuth, {
+	readCard: (channelId, cardId) => Questions.readOpenCard(cardReading, channelId, cardId),
+	readPast: (channelId, cardId) => Questions.readSettledCard(cardReading, channelId, cardId),
+	answer: input =>
+		answerFromInbox({
+			channels: storage.channels,
+			unavailable: id => deletingChannels.has(id) || archivingChannels.has(id),
+			withPlan: withImplementationPlan,
+			saver: (opened, answer) =>
+				conversation(Rooms.get(opened.id)!, answer.sessionId, answer.repository, {
+					userId: answer.userId,
+					handle: answer.resolver,
+				}),
+			remember: (opened, trigger, context) =>
+				conversationRuntime.contexts.remember(opened, trigger, context),
+			wake: opened => conversationRuntime.wake(opened),
+			handOff: (channelId, id, generation, saver) =>
+				handOffAnswer(channelId, id, generation, saver),
+			canRun: opened =>
+				!!config.agent && (!plannerAttachments || plannerAttachments.attached(opened.id)),
+			keep: opened => {
+				let held = Rooms.hold(opened.id);
+				return {
+					loaded: () => Rooms.get(opened.id) === held.room && held.room.plan === opened,
+					release: () => {
+						held.release();
+						evict(held.room);
+					},
+				};
+			},
+			holds: inboxHolds,
+			conversationPlan: !!config.conversationPlan,
+		}, input),
+});
 /**
  * The log line of one catalog launch: its document and machine, what came of it and how long it
  * took, by step. Ids and durations only, never anything of a credential.
@@ -4072,15 +6041,54 @@ function catalogLaunchLine(
 		})`;
 }
 
+/**
+ * Whether `userId` has no Copilot their own GitHub sign-in reaches: none in this process, or Copilot
+ * refusing the account. Copilot that can't be asked now says nothing of it.
+ */
+async function copilotless(userId: string): Promise<boolean> {
+	let login = await hostedAuth.sessions.forUser(userId);
+	return !login || await copilotRefuses(login.access.token);
+}
+
+let copilotRefuses = heldCopilotRefusals(copilotTokenCheck());
+
+/**
+ * The documents whose background work waits for each person to sign in again (under the Copilot SDK,
+ * whose models run on their payer's own GitHub sign-in), woken once they do (`onSignedIn`).
+ */
+let signedOutWork = new Map<string, Set<string>>();
+
+function waitForSignIn(userId: string, channelId: string): void {
+	let channels = signedOutWork.get(userId) ?? new Set();
+	channels.add(channelId);
+	signedOutWork.delete(userId);
+	signedOutWork.set(userId, channels);
+	for (let oldest of signedOutWork.keys()) {
+		if (signedOutWork.size <= 1_000) break;
+		signedOutWork.delete(oldest);
+	}
+}
+
+/** Whose AI accounts a background job's worker runs on under the remote harness (`jobPayer`). */
+function workerPayer(job: { id: string; channelId: string; type: string; input: JsonValue }) {
+	return jobPayer(job, storage);
+}
+
+/** The jobs whose work nobody could be named for, said once each in the log. */
+let unpaidJobs = new Set<string>();
+
 /** The AI launches a Planner session of this process holds now: those its owner still owns. */
 let heldPlannerLaunches = new Set<string>();
 let connectedAi = new AiCredentials({
 	storage,
+	machineMay,
+	hold: credentialHold,
 	key: config.auth.encryptionKey,
+	...(config.auth.credentialVault ? { vault: config.auth.credentialVault } : {}),
 	origin: config.auth.origin,
 	clock: hostedAuth.clock,
 	githubToken: githubSignIn(hostedAuth),
-	copilotToken: copilotTokenExchange(),
+	copilotToken: copilotTokenCheck({ clock: () => hostedAuth.clock().getTime() }),
 	writer: () => writerLease.holds(),
 	lease: heldLease,
 	// A run's launch lasts while Chopin still has the run; a session's while a session of this
@@ -4088,7 +6096,7 @@ let connectedAi = new AiCredentials({
 	// that link is attached to this process.
 	ownerLive: async ({ launchId, owner, channelId }) => {
 		if (owner?.startsWith("run:")) {
-			return await experiments?.runLive(owner.slice("run:".length), channelId) ?? false;
+			return await experiments?.ownerRunLive(owner, channelId) ?? false;
 		}
 		if (owner?.startsWith("session:") || catalogOnly(owner)) {
 			return heldPlannerLaunches.has(launchId);
@@ -4111,14 +6119,14 @@ if (config.agent && config.harness === "remote") {
 	});
 }
 plannerAi = {
-	launch: ({ sessionId, ...input }) =>
+	launch: ({ sessionId, accounts, ...input }) =>
 		handOut(connectedAi, {
 			...input,
 			owner: `session:${sessionId}`,
 			expiresAt: new Date(hostedAuth.clock().getTime() + PLANNER_AI_LAUNCH_MS),
-		}),
+		}, { accounts }),
 	// Each catalog launch says in the log how long it took and which step took it.
-	catalog: async ({ linkId, ...input }) => {
+	catalog: async ({ linkId, accounts, ...input }) => {
 		let steps = launchSteps();
 		let started = performance.now();
 		let outcome = "handed out";
@@ -4127,7 +6135,7 @@ plannerAi = {
 				...input,
 				owner: `${CATALOG_OWNER}${linkId}`,
 				expiresAt: new Date(hostedAuth.clock().getTime() + PLANNER_AI_LAUNCH_MS),
-			}, steps);
+			}, { steps, accounts });
 		} catch (error) {
 			outcome = error instanceof AiLaunchRefused ? `refused (${error.code})` : "failed";
 			throw error;
@@ -4137,16 +6145,14 @@ plannerAi = {
 	},
 	end: launchId => endLaunch(connectedAi, launchId),
 	onChanged: listener => connectedAi.onChanged(listener),
+	onStaleCatalog: listener => connectedAi.onStaleCatalog(listener),
 	held: (launchId, holding) => {
 		if (holding) heldPlannerLaunches.add(launchId);
 		else heldPlannerLaunches.delete(launchId);
 	},
+	person: userId => connectedAi.personId(userId),
 };
-hostedAuth.machines.onEnded(machineId => {
-	void connectedAi.machineEnded(machineId).catch(err =>
-		console.error("chopin: could not end a machine's AI placeholders -", err)
-	);
-});
+registerIssuers(hostedAuth.machines, launchIssuers(connectedAi, repositoryStores));
 let recordedAi = new AiUsage({
 	storage,
 	lease: () => writerLease.held,
@@ -4177,11 +6183,15 @@ registerConnectorScript(router, {
 	bundle: join(import.meta.dir, "../../connector/dist/connector.js"),
 	source: join(import.meta.dir, "../../connector/src/main.ts"),
 });
-registerMachinesPath(router);
-registerHealthRoutes(router, readiness);
+registerHealthRoutes(router, readiness, () => credentialHold.status());
 
 try {
-	await storage.health();
+	await untilReachable(() => storage.health(), {
+		where: config.storage.driver === "postgres" ? databaseHost(config.storage.url) : "SQLite",
+	});
+	// Base keys kept without the deployment ID they are bound to, as after a partial restore: never
+	// started.
+	if (snapshotKeys) await checkSnapshotDeployment(storage.machines);
 } catch (err) {
 	await storage.close().catch(() => {});
 	let reason = err instanceof Error ? err.message : String(err);
@@ -4201,6 +6211,36 @@ let timed = async <T>(name: string, step: () => Promise<T>): Promise<T> => {
 };
 
 let listening: Server<SocketData> | undefined;
+/** Until this process takes the writer lease, when it next unwraps stored credentials' keys. */
+let warming: ReturnType<typeof setTimeout> | undefined;
+/**
+ * Unwraps, in standby, the data keys of the sign-ins and AI credentials this process opens as it
+ * takes over, where Key Vault sealed them, so the handover waits on no Key Vault; again before
+ * they expire, while the wait goes on.
+ */
+function warmCredentials(): void {
+	let started = performance.now();
+	let over = () => !!writerLease.held || !!leaseWait?.signal.aborted;
+	void hostedAuth.sessions.warm(over)
+		.then(people => aiCredentials?.warm(people, over))
+		.then(() =>
+			console.info(
+				`chopin: unwrapped the keys of stored credentials in standby (${
+					Math.round(performance.now() - started)
+				} ms)`,
+			)
+		)
+		.catch(err =>
+			console.warn(
+				"chopin: could not unwrap the keys of stored credentials in standby -",
+				err instanceof Error ? err.message : String(err),
+			)
+		)
+		.finally(() => {
+			if (writerLease.held || leaseWait?.signal.aborted) return;
+			warming = setTimeout(warmCredentials, UNWRAPPED_FOR_MS / 2);
+		});
+}
 if (config.handover.wait) {
 	// Before the wait, so a stop that arrives in standby leaves at once with nothing to release.
 	process.on("SIGINT", signal);
@@ -4210,9 +6250,15 @@ if (config.handover.wait) {
 	console.log(
 		`chopin: standby on ${config.host}:${config.port}, waiting for the writer lease`,
 	);
+	// Sealing under Key Vault off, there is nothing to unwrap, and Key Vault is asked nothing.
+	if (config.auth.credentialVault) warmCredentials();
+	standbyWarmup = new StandbyWarmup(storage);
+	standbyWarmup.start();
 }
 
 let acquiredAt = 0;
+let waitedForLease = false;
+let resetLease!: Lease;
 try {
 	let owner = crypto.randomUUID();
 	let acquired: Lease | undefined;
@@ -4224,11 +6270,22 @@ try {
 			ttlMs: LEASE_TTL_MS,
 			pollMs: LEASE_POLL_MS,
 			signal: leaseWait.signal,
-			waiting: holder =>
+			waiting: holder => {
+				waitedForLease = true;
 				console.log(
 					`chopin: the writer lease is held until ${holder.expiresAt.toISOString()}; waiting for its release`,
+				);
+			},
+			failed: err =>
+				console.warn(
+					`chopin: could not read the writer lease; trying again - ${leaseReadFailure(err)}`,
 				),
-			failed: err => console.warn("chopin: could not read the writer lease; trying again -", err),
+			watchFailed: err =>
+				console.warn(
+					`chopin: lease release listener unavailable; falling back to polling every ${LEASE_POLL_MS} ms - ${
+						leaseReadFailure(err)
+					}`,
+				),
 		});
 		if (!acquired && draining) {
 			// A stop arrived in standby: its drain ends the process, with nothing here to undo.
@@ -4236,9 +6293,44 @@ try {
 			await new Promise<never>(() => {});
 		}
 	} else {
-		acquired = await storage.leases.acquire("chopin:writer", owner, LEASE_TTL_MS);
+		// A server that stopped without warning keeps the lease until it expires, as nothing renews
+		// it: one started by hand right after waits that out, and only a running writer refuses it.
+		// While the database can't be reached at all, the start waits for it (`untilReachable`), as for
+		// the health check: a restart during a database failover then serves once it is back.
+		acquired = await untilReachable(() =>
+			outlastStoppedHolder(storage.leases, {
+				name: "chopin:writer",
+				owner,
+				ttlMs: LEASE_TTL_MS,
+				pollMs: LEASE_POLL_MS,
+				graceMs: LEASE_GRACE_MS,
+				waiting: (left, holder) =>
+					console.log(
+						`chopin: waiting up to ${
+							Math.ceil(left / 1000)
+						}s for the previous server's writer lease to expire (held until ${holder.expiresAt.toISOString()}); `
+							+ `if a running server still renews it, this one exits ${
+								LEASE_GRACE_MS / 1000
+							} seconds after that`,
+					),
+				failed: err =>
+					console.warn(
+						`chopin: could not read the writer lease; trying again - ${leaseReadFailure(err)}`,
+					),
+			}), {
+			where: config.storage.driver === "postgres" ? databaseHost(config.storage.url) : "SQLite",
+		}).catch(err => {
+			console.warn(`chopin: could not read the writer lease - ${leaseReadFailure(err)}`);
+			return undefined;
+		});
 	}
-	if (!acquired) throw new Error("another Chopin instance owns the database");
+	if (warming) clearTimeout(warming);
+	if (!acquired) {
+		standbyWarmup?.stop();
+		let found = await storage.leases.peek("chopin:writer").catch(() => undefined);
+		throw new Error(writerRefusal(found, LEASE_TTL_MS));
+	}
+	standbyWarmup?.takeover();
 	acquiredAt = performance.now();
 	readiness.acquired();
 	writerLease.hold(acquired);
@@ -4256,23 +6348,10 @@ try {
 	});
 	resettingLease = resetting;
 	let reset = await resetting;
-	// Before any room opens, so no child Conversation is ever loaded or served.
-	let children = await timed(
-		"children",
-		() => storage.collaboration.dropChildConversations(reset.lease),
-	);
-	if (children.cleared.length) {
-		console.info(`chopin: cleared ${children.cleared.length} child conversation(s)`);
-	}
-	if (children.kept.length) {
-		console.warn(
-			`chopin: kept ${children.kept.length} child conversation(s) cited by decisions: ${
-				children.kept.join(", ")
-			}`,
-		);
-	}
+	resetLease = reset.lease;
 } catch (err) {
 	await shutdownHarnesses();
+	standbyWarmup?.stop();
 	if (writerLease.held) await storage.leases.release(writerLease.held).catch(() => {});
 	if (listening) await listening.stop(true).catch(() => {});
 	await storage.close().catch(() => {});
@@ -4281,15 +6360,137 @@ try {
 	process.exit(1);
 }
 writerLease.start();
-cleanSessions();
 sessionCleanup = setInterval(cleanSessions, SESSION_CLEANUP_MS);
+refusalRecheck = setInterval(() => {
+	recheckingRefusals ??= hostedAuth.sessions.recheckRefusals().catch(err => {
+		console.error(
+			"chopin: could not read again which people GitHub refused -",
+			err instanceof Error ? err.message : String(err),
+		);
+	}).finally(() => {
+		recheckingRefusals = undefined;
+	});
+}, REFUSAL_RECHECK_MS);
+// Apart from the clean-up above, so a slow GitHub holds up nothing else.
+pendingSweep = setInterval(() => {
+	settlingPending ??= hostedAuth.sessions.settlePending().catch(err => {
+		console.error("chopin: could not ask GitHub again about pending refusals -", err);
+	}).finally(() => {
+		settlingPending = undefined;
+	});
+}, PENDING_SWEEP_MS);
+machineWaitSweep = setInterval(() => {
+	for (let room of Rooms.all()) {
+		let opened = room.plan;
+		if (!opened || opened.chat.closed || opened.parentChannelId) continue;
+		let at = Date.now();
+		let chats = [opened.chat, ...opened.chat.childChats?.values() ?? []];
+		if (!chats.some(chat => chat.entries.some(entry => Chat.machineWaitOver(entry, at)))) continue;
+		void checkMachineWait(room.id).catch(err =>
+			console.error("chopin: could not end messages that waited an hour for their machine -", err)
+		);
+	}
+}, MACHINE_WAIT_SWEEP_MS);
+/**
+ * An AI connection's row, keyed by its person and provider: moved only while its `column` still
+ * holds the value the job read, and only its values under a form being retired.
+ */
+let movesAi = async (
+	{ column, key, bytes }: { column: SealedColumn; key: string; bytes: Uint8Array },
+	retiring: readonly CredentialForm[],
+) => {
+	let [userId, provider] = key.split("\n");
+	let listed = {
+		column: column === "ai_credentials.tokens" ? "tokens" as const : "ciphertext" as const,
+		bytes,
+	};
+	return userId && provider && isAiProvider(provider)
+		? await connectedAi.moveStored(userId, provider, listed, retiring)
+		: "unopenable" as const;
+};
+/**
+ * Moves stored credentials off the forms an operator is retiring (`bun run credentials retire`), as
+ * the writer, every ten minutes: each store opens its own values for their records. A form new
+ * values are sealed under is read from one seal made ready, which is all a sealer of any kind needs.
+ */
+let credentialMoves = new CredentialMoves({
+	storage,
+	movers: {
+		"ai_credentials.ciphertext": movesAi,
+		"ai_credentials.tokens": movesAi,
+		"web_sessions.credential_ciphertext": value => hostedAuth.sessions.moveStored(value),
+		"web_sessions.held_ciphertext": value => hostedAuth.sessions.moveStored(value),
+		"revocations_owed.ciphertext": value => hostedAuth.sessions.moveStored(value),
+		...(repositoryStores
+			? {
+				"repository_logins.ciphertext": value => repositoryStores!.moveStored(value),
+			}
+			: {}),
+	},
+	target: async () =>
+		(await new CredentialSealer(
+			config.auth.encryptionKey,
+			"chopin:credential-form:v1",
+			config.auth.credentialVault,
+		).prepare()).form,
+	writer: () => writerLease.holds() && !draining,
+});
+credentialMoveSweep = setInterval(() => {
+	if (!writerLease.holds() || draining) return;
+	movingCredentials ??= credentialMoves.pass().catch(err => {
+		console.error(
+			"chopin: could not move stored credentials off the forms being retired -",
+			err instanceof Error ? err.message : String(err),
+		);
+	}).finally(() => {
+		movingCredentials = undefined;
+	});
+}, CREDENTIAL_MOVE_EVERY_MS);
 
 try {
+	// Independent pre-ready steps overlap while keeping every security and ownership dependency
+	// intact: all four branches join strictly before readiness and request release, and `holds`
+	// waits for `logins` before rebuilding Planner holds so session callbacks observe every login.
+	let childrenStep = timed("children", async () => {
+		// Before any room opens, so no child Conversation is ever loaded or served.
+		let children = await storage.collaboration.dropChildConversations(resetLease);
+		if (children.cleared.length) {
+			for (let id of children.cleared) standbyWarmup?.evict(id);
+			console.info(`chopin: cleared ${children.cleared.length} child conversation(s)`);
+		}
+		if (children.kept.length) {
+			console.warn(
+				`chopin: kept ${children.kept.length} child conversation(s) cited by decisions: ${
+					children.kept.join(", ")
+				}`,
+			);
+		}
+	});
+	// Before anything is served or attaches, with the lease renewing meanwhile: every login storage
+	// keeps sealed works again for its person's Planners and background work, whether or not their
+	// browser is open, once their admission is checked again, and each is told in the log. A browser
+	// request still needs its own cookie.
+	let loginsStep = timed("logins", () =>
+		hostedAuth.sessions.restoreSealed().catch(error => {
+			console.error(
+				"chopin: could not restore stored sign-ins; each comes back as its browser calls -",
+				error,
+			);
+			return 0;
+		}));
 	// Before anything attaches or is served, so a client that returns finds its hold.
-	if (plannerAttachments && !config.auth.local) {
-		await timed("holds", async () => {
+	let holdsStep = plannerAttachments && !config.auth.local
+		? timed("holds", async () => {
 			let rows = await storage.plannerHolds.list();
-			await plannerAttachments!.restore(rows);
+			let heldMachineRows = rows.filter(row => row.machineId);
+			let heldChannels = await restoreHeldChannels({
+				logins: loginsStep,
+				channels: () =>
+					heldMachineRows.length > 0
+						? storage.channels.getMany(heldMachineRows.map(row => row.channelId))
+						: Promise.resolve(new Map<string, ChannelRecord>()),
+				restore: () => plannerAttachments!.restore(rows),
+			});
 			// A document already open has had its chance to ask the rebuilt holds' questions again.
 			for (let row of rows) {
 				let opened = Rooms.get(row.channelId)?.plan;
@@ -4298,33 +6499,59 @@ try {
 				}
 			}
 			// Which documents are in use lived in the process that has gone, and a machine is asked to
-			// run only the Planners of documents in use: one told it runs none stops its backend.
-			for (let row of rows) if (row.machineId) await experiments!.plannerUsed(row.channelId);
-		});
-	}
-	await timed("experiments", () => experiments!.service.recover(true));
+			// run only the Planners of documents in use: one told it runs none stops its backend. Read
+			// their channels in one batch so startup holds never stall behind N channel reads.
+			await Promise.all(
+				heldMachineRows.map(row =>
+					experiments!.plannerSeen(row.channelId, heldChannels.get(row.channelId))
+				),
+			);
+		})
+		: Promise.resolve();
+	let experimentsStep = timed("experiments", () => experiments!.restoreInvestigations());
+	let settledStartup = await Promise.allSettled([
+		childrenStep,
+		loginsStep,
+		holdsStep,
+		experimentsStep,
+	]);
+	let startupFailure = settledStartup.find(result => result.status === "rejected");
+	if (startupFailure && startupFailure.status === "rejected") throw startupFailure.reason;
+	// Until the builds an earlier process left are found, nothing starts on any machine: what is
+	// asked for meanwhile waits in line, and those found join it by when they were asked for.
+	experiments!.connections.recovering();
 	server = listening ??= listen();
-	experimentTimer = setInterval(() => {
-		void experiments!.sweep().catch(error =>
-			console.error("chopin: experiment recovery failed", error)
-		);
-	}, 15_000);
-	experimentTimer.unref();
+	if (!draining) {
+		stopExperimentSweeps = startExperimentSweeps(() => experiments!.sweep(), SWEEP_MS);
+		// Only now, with every Planner hold and handed-over turn a restart brought back rebuilt, does
+		// anything judge whether work resting on a login still runs, counted from this process's looks.
+		restSweep = setInterval(sweepRests, REST_SWEEP_MS);
+		restSweep.unref();
+	}
 	jobRunner.start();
 	// Ready is decided here, once, from state the process already holds, so a check never
 	// runs a query: the lease, a finished start, a transaction that completes and the client.
 	await storage.health();
+	// A build still waiting for a slot on its machine was never claimed, so nothing else brings it
+	// back: found from here, off the readiness path, as a long scan must not hold a hand-over.
+	if (implementations) void implementations.restore(() => storage.channels.building());
+	else experiments!.connections.recovered();
 	let index = join(CLIENT, "index.html");
 	if (!config.devClient && !existsSync(index)) {
 		console.error(`chopin: ${index} does not exist, so this process stays not ready`);
 	} else {
 		readiness.started();
-		// Off the readiness path: a message an earlier release held is left as an ordinary one.
-		void retireHeldMessages().catch(err =>
-			console.error("chopin: could not close the messages an earlier release held -", err)
-		);
-		void retireAiRequests().catch(err =>
-			console.error("chopin: could not mark an earlier release's unfinished AI requests -", err)
+		// Each allowed team is bound now, not at its first use, and entries no longer listed forgotten.
+		void hostedAuth.teams?.sync();
+		// Turns an earlier process handed over are held open first, so nothing waiting in their
+		// Chats' lines starts beside them; then the messages an earlier process kept waiting in line,
+		// through a restart or a hand-over.
+		void adoptHandedTurns().catch(err =>
+			console.error("chopin: could not hold open the turns an earlier process handed over -", err)
+		).then(() => resumeWaitingChats()).catch(err =>
+			console.error("chopin: could not start the messages an earlier process kept waiting -", err)
+		).then(() => buildHoldService?.resume()).catch(err =>
+			console.error("chopin: could not resume the Build presses an earlier process kept -", err)
 		);
 		// Holds are rebuilt and runs recovered: an AI launch an earlier process left with no run or
 		// session, its end lost with it, ends now, and with each sweep from here on.
@@ -4332,6 +6559,11 @@ try {
 		void connectedAi.retire().catch(err =>
 			console.error("chopin: could not end the AI launches nothing owns -", err)
 		);
+		// Defer speculative account-model warming off the immediate handover reconnect burst so
+		// reconnect opens and edits get the database pool first; explicit composer reads still run.
+		if (waitedForLease && !draining) {
+			accountWarm.defer(HANDOVER_MAINTENANCE_DELAY_MS, HANDOVER_ACCOUNT_WARM_STEP_MS);
+		}
 		let held = requests.release();
 		console.log(
 			`chopin: ready ${
@@ -4344,38 +6576,70 @@ try {
 					: ""
 			}`,
 		);
-		// After readiness, because it grows with the work a document left unfinished and a
-		// proxy must not wait for that. A failure stops the process, as it did before readiness.
-		let recovering: Promise<void> = (async () => {
-			let recovery = await researchService.recoverPendingPlannerInline(placeResearchReference);
-			scheduleResearchRecovery(recovery.deferred);
-			await researchService.recoverTerminalPlannerInline();
-		})().catch(err => {
-			console.error("chopin: research recovery failed -", err);
-			abandon();
-		}).finally(() => {
-			if (recoveringResearch === recovering) recoveringResearch = undefined;
-		});
-		recoveringResearch = recovering;
+		// Non-urgent maintenance sweeps stay off the handover reconnect burst for a few seconds when
+		// taking over from a live writer so they never starve client opens and edits on the DB pool.
+		let runStartupMaintenance = () => {
+			if (draining || !writerLease.holds()) return;
+			cleanSessions();
+			// Off the readiness path: a message an earlier release held is left as an ordinary one.
+			void retireHeldMessages().catch(err =>
+				console.error("chopin: could not close the messages an earlier release held -", err)
+			);
+			void retireAiRequests().catch(err =>
+				console.error("chopin: could not mark an earlier release's unfinished AI requests -", err)
+			);
+			void fillOpenCardSummaries().catch(err =>
+				console.error("chopin: could not fill open decision summaries -", err)
+			);
+			void fillDecisionHistory().catch(err =>
+				console.error("chopin: could not fill settled decisions for search -", err)
+			);
+			// After readiness, because it grows with the work a document left unfinished and a
+			// proxy must not wait for that. A failure stops the process, as it did before readiness,
+			// unless the database could not be reached.
+			recoverResearch();
+		};
+		if (waitedForLease) {
+			maintenanceTimer = setTimeout(() => {
+				maintenanceTimer = undefined;
+				runStartupMaintenance();
+			}, HANDOVER_MAINTENANCE_DELAY_MS);
+			maintenanceTimer.unref();
+		} else {
+			runStartupMaintenance();
+		}
 	}
 } catch (err) {
+	let expiring = experiments?.connections.stopExpiring();
+	let sweeping = stopExperimentSweeps?.(expiring) ?? expiring;
 	if (listening) await listening.stop(true).catch(() => {});
 	if (researchRecoveryTimer) clearTimeout(researchRecoveryTimer);
+	if (maintenanceTimer) clearTimeout(maintenanceTimer);
 	if (sessionCleanup) clearInterval(sessionCleanup);
+	if (refusalRecheck) clearInterval(refusalRecheck);
+	if (pendingSweep) clearInterval(pendingSweep);
+	if (machineWaitSweep) clearInterval(machineWaitSweep);
+	if (restSweep) clearInterval(restSweep);
+	await sweeping;
 	let stoppingLease = writerLease.stop();
 	await cleaningSessions;
 	await stoppingLease;
 	summaryCoordinator?.close();
-	liveSync?.close();
-	buildReadiness?.close();
-	spikeScout?.close();
+	planStateWake?.close();
 	let stoppingJobs = jobRunner.shutdown();
 	ownerBindings.revokeAll();
 	await stoppingJobs.catch(() => {});
 	await shutdownHarnesses();
+	standbyWarmup?.stop();
 	if (writerLease.held) await storage.leases.release(writerLease.held).catch(() => {});
 	await storage.close().catch(() => {});
 	throw err;
 }
 
 console.log(describe(config));
+// Once, off the readiness path: whether Azure hands Chopin a key and a credential it signs works.
+if (snapshotStore) {
+	void snapshotStore.check().then(({ ready, line }) => {
+		if (line) (ready ? console.info : console.error)(line);
+	});
+}

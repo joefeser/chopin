@@ -1,13 +1,43 @@
 import { expect, test } from "bun:test";
 import {
+	allowedEntry,
 	allowedHosts,
 	BUILT_IN_HOST_LIST,
 	HOST_GROUPS,
+	loopbackName,
 	matchingEntry,
 	ownerEntry,
 	validAllowedEntry,
 	validHostEntry,
 } from "./sandbox-policy";
+
+/** The loopback, in every form a URL's host may write it, which in a sandbox is its own. */
+const LOOPBACKS = [
+	"localhost",
+	"LocalHost.",
+	"localhost..",
+	"app.localhost",
+	"127.0.0.1",
+	"127.1",
+	"127.0.0.1.",
+	"2130706433",
+	"0177.0.0.1",
+	"0x7f.1",
+	"0x7F000001",
+	"%31%32%37.0.0.1",
+	"0",
+	"0.0.0.0",
+	"[::1]",
+	"::1",
+	"[0:0:0:0:0:0:0:1]",
+	"[0000::0001]",
+	"[::]",
+	"[::0]",
+	"[::ffff:127.0.0.1]",
+	"[::ffff:7f00:1]",
+	"[::ffff:7f12:3456]",
+	"[::ffff:0:0]",
+];
 
 test("the proxy lets a run reach Chopin, GitHub, the model providers and every common language's registries", () => {
 	let hosts = allowedHosts("https://chopin.example.com");
@@ -119,10 +149,51 @@ test("Chopin's origin carries its port, a loopback one included, and the owner's
 	}
 });
 
+test("the loopback is told in every form a URL's host may write it, and nothing else is", () => {
+	for (let host of LOOPBACKS) expect(loopbackName(host), host).toBe(true);
+	for (
+		let host of [
+			"host.chopin.internal",
+			"10.0.0.1",
+			"128.0.0.1",
+			"126.255.255.255",
+			"1.0.0.0",
+			"localhost.example.com",
+			"localhostx",
+			"[::2]",
+			"[::ffff:8000:1]",
+			"[::ffff:1:0]",
+			"[::7f00:1]",
+			"[1::1]",
+			"github.com",
+			"",
+			"[",
+			"a:b",
+		]
+	) {
+		expect(loopbackName(host), host).toBe(false);
+	}
+});
+
 test("a host the owner adds is a name, a *. name or a name with a port, and nothing else", () => {
-	for (let good of ["example.com", "*.example.com", "example.com:8443", "a-b.c1.io"]) {
+	for (
+		let good of [
+			"example.com",
+			"*.example.com",
+			"example.com:8443",
+			"a-b.c1.io",
+			"host.chopin.internal:5432",
+		]
+	) {
 		expect(validHostEntry(good)).toBe(true);
 	}
+	// The loopback in a sandbox is its own: the host's is host.chopin.internal.
+	for (let loopback of LOOPBACKS.filter(host => !/[[\]:%]/.test(host))) {
+		for (let entry of [loopback, `${loopback}:5432`]) {
+			expect(validHostEntry(entry), entry).toBe(false);
+		}
+	}
+	expect(validHostEntry("*.localhost")).toBe(false);
 	for (
 		let bad of [
 			"https://example.com",
@@ -145,11 +216,23 @@ test("a host the connector allows as it runs may also be an IPv6 address in brac
 			"db.example.com:5432",
 			"10.0.0.5:5432",
 			"[2001:db8::1]:5432",
-			"[::1]:65535",
-			"[::1]",
+			"host.chopin.internal:5432",
 		]
 	) {
 		expect(validAllowedEntry(good), good).toBe(true);
+	}
+	for (
+		let loopback of [
+			"[::1]:65535",
+			"[::1]",
+			"[0:0::1]:5432",
+			"[::ffff:7f00:1]:5432",
+			"127.0.0.1:5432",
+			"localhost:5432",
+			"2130706433:5432",
+		]
+	) {
+		expect(validAllowedEntry(loopback), loopback).toBe(false);
 	}
 	for (
 		let bad of [
@@ -164,5 +247,59 @@ test("a host the connector allows as it runs may also be an IPv6 address in brac
 		]
 	) {
 		expect(validAllowedEntry(bad), bad).toBe(false);
+	}
+});
+
+test("a database the connector allows on this machine's loopback keeps the address it names, which a sandbox reaches only by the host's name", () => {
+	expect(allowedEntry("[::1]:5432")).toBe("[::1]:5432");
+	expect(allowedEntry("[0:0::1]:5432")).toBe("[::1]:5432");
+	expect(allowedEntry("2130706433:5432")).toBe("127.0.0.1:5432");
+	expect(allowedEntry("localhost:8872")).toBe("localhost:8872");
+	expect(allowedEntry("db.example.com:5432")).toBe("db.example.com:5432");
+	for (
+		let bad of ["[::1]:0", "[::1]:65536", "https://db.example.com:5432", "[db.example.com]:5432"]
+	) {
+		expect(allowedEntry(bad), bad).toBeUndefined();
+	}
+});
+
+test("certificate revocation and AIA entries are exact public CA hosts, port-scoped where HTTP-only, without retired or broad hosts", () => {
+	let hosts = allowedHosts("https://chopin.example.com");
+	for (let entry of HOST_GROUPS.certificates) {
+		expect(entry.startsWith("*."), entry).toBe(false);
+		expect(ownerEntry(entry), entry).toBe(false);
+	}
+	for (
+		let host of [
+			"c.pki.goog",
+			"i.pki.goog",
+			"crt.sectigo.com",
+			"ocsp2.globalsign.com",
+			"secure.globalsign.com",
+			"crl2.microsoft.com",
+			"caissuers.microsoft.com",
+			"cacerts.digicert.com",
+			"ye1.c.lencr.org",
+			"ye1.i.lencr.org",
+			"yr2.c.lencr.org",
+			"yr2.i.lencr.org",
+			"x2.c.lencr.org",
+			"ocsp.r2m04.amazontrust.com",
+			"crl.r2m04.amazontrust.com",
+			"crt.r2m04.amazontrust.com",
+			"ocsp.rootca1.amazontrust.com",
+			"crl.rootca1.amazontrust.com",
+			"ocsp.rootg2.amazontrust.com",
+			"crl.rootg2.amazontrust.com",
+		]
+	) {
+		expect(matchingEntry(hosts, host, 80), `${host}:80`).toBe(`${host}:80`);
+		expect(matchingEntry(hosts, host, 443), `${host}:443`).toBeUndefined();
+	}
+	for (let retiredOrBroad of ["r10.o.lencr.org", "r11.o.lencr.org", "www.microsoft.com"]) {
+		for (let port of [80, 443]) {
+			expect(matchingEntry(hosts, retiredOrBroad, port), `${retiredOrBroad}:${port}`)
+				.toBeUndefined();
+		}
 	}
 });

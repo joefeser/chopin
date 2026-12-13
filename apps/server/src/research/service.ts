@@ -9,7 +9,12 @@ import {
 	parseResearchEvidenceArtifact,
 } from "../jobs/research-workspace";
 import { RESEARCH_REPOSITORY_WORKSPACE_LIMIT, researchAttemptDisposition } from "../storage/model";
-import { StorageError } from "../storage/errors";
+import {
+	ChannelArchived,
+	ChannelEpochChanged,
+	ChannelMissing,
+	StorageError,
+} from "../storage/errors";
 import { MAX_TITLE_LENGTH } from "../channels/title";
 import { publishInitialResearchChild } from "./publication";
 import { projectRequestView } from "./request-view";
@@ -597,7 +602,16 @@ export class ResearchWorkspaceService {
 					if (!detail.workspace.inlineReference) return "skipped";
 					let channel = await this.#storage.channels.get(workspace.channelId);
 					if (!channel || channel.archivedAt) return "skipped";
-					let placement = await placeReference(workspace.channelId, workspace.id);
+					let placement: "placed" | "deferred";
+					try {
+						placement = await placeReference(workspace.channelId, workspace.id);
+					} catch (err) {
+						if (
+							err instanceof ChannelArchived || err instanceof ChannelMissing
+							|| err instanceof ChannelEpochChanged
+						) return "skipped";
+						throw err;
+					}
 					if (placement === "deferred") return "deferred";
 					if (detail.workspace.inlineReference === "pending") {
 						await this.#storage.research.markReferencePlaced({

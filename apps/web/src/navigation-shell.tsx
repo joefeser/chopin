@@ -14,13 +14,18 @@ import {
 	useSyncExternalStore,
 } from "react";
 import type { Dispatch, SetStateAction } from "react";
+import { flushSync } from "react-dom";
 import { safeLocalStorage } from "@chopin/editor/browser-storage";
 import { usePhone } from "@chopin/editor/pointer";
 import { useTransitionPresence } from "@chopin/editor/transition-presence";
 import { documentPath, documentsPath } from "@chopin/protocol/document-url";
 
 import * as Api from "./api";
-import { newestDocument, updateDocumentMetadata } from "./document-actions";
+import {
+	newestDocument,
+	onlyDocumentTimeChanged,
+	updateDocumentMetadata,
+} from "./document-actions";
 import { WorkspaceNotice } from "./workspace-notice";
 import { documentRouteIdentity } from "./document-route-swap";
 import type { DocumentAction } from "./document-actions-menu";
@@ -48,12 +53,17 @@ import {
 	SidebarTrigger,
 } from "./project-sidebar-chrome";
 import { clearRepositoryCache } from "./repository-cache";
+import { DecisionInboxContext } from "./decisions/inbox-context";
+import { cardKey } from "./decisions/inbox-path";
+import { readSidebarMode, writeSidebarMode } from "./decisions/sidebar-mode";
 import { NavigationError } from "./navigation-error";
 import { unreached } from "./navigation-failure";
 import type { NavigationFailure } from "./navigation-failure";
 import { useProjectDocuments } from "./use-project-documents";
 import { useDocumentCreation } from "./use-document-creation";
 import { requestTitleEdit } from "./title-edit";
+import { onNewDocumentRequest } from "./new-document-request";
+import type { RunnerOs } from "./chat/os-chip";
 
 import type { Research } from "@chopin/protocol";
 import type { ResearchOpener } from "@chopin/editor";
@@ -67,6 +77,10 @@ import type {
 import type { DocumentMetadata } from "./document-actions";
 import type { DocumentRouteIdentity } from "./document-route-swap";
 import type { ShortcutActions } from "./global-shortcuts";
+import type { SidebarDecisions } from "./decisions/decision-list";
+import type { SidebarMode } from "./decisions/sidebar-mode";
+import type { DecisionHistory } from "./decisions/use-decision-history";
+import type { DecisionInbox } from "./decisions/use-decision-inbox";
 import type { NavigationMode, NavigationRoute } from "./navigation-model";
 
 export type Navigate = (
@@ -95,6 +109,8 @@ class LazyDialogBoundary extends Component<
 }
 
 let NavigationNotice = lazy(() => import("./navigation-notice-view"));
+// Asks which apps were connected from another browser after first paint, and says so only then.
+let ConnectedAppsNotice = lazy(() => import("./connected-apps/notice"));
 // Once prefetched, the sheet renders directly: lazy() would still suspend its first render.
 let documentsSheet: typeof import("./documents-sheet") | undefined;
 export let loadDocumentsSheet = () =>
@@ -122,6 +138,7 @@ let ProjectSidebar = lazy(() =>
 	import("./project-sidebar").then(module => ({ default: module.ProjectSidebar }))
 );
 let SidebarDecisionCounts = lazy(() => import("./sidebar-decision-counts"));
+let DecisionInboxKeeper = lazy(() => import("./decisions/inbox-keeper"));
 let SidebarResizeHandle = lazy(() =>
 	import("./sidebar-resize-handle").then(module => ({ default: module.SidebarResizeHandle }))
 );
@@ -139,6 +156,11 @@ let DocumentSearchDialog = lazy(() =>
 );
 let DeleteDocumentDialog = lazy(() =>
 	import("./delete-document-dialog").then(module => ({ default: module.DeleteDocumentDialog }))
+);
+let SignOutEverywhereDialog = lazy(() =>
+	import("./sign-out-everywhere-dialog").then(module => ({
+		default: module.SignOutEverywhereDialog,
+	}))
 );
 let KeyboardShortcutsDialog = lazy(() =>
 	import("./keyboard-shortcuts-dialog").then(module => ({
@@ -232,15 +254,21 @@ function useSidebarWidth() {
 export function NavigationShell(
 	{
 		children,
+		connectedApps = false,
 		navigate,
 		navigationRevision,
 		route,
+		signOutEverywhere = false,
 		user,
 	}: {
 		children?: ReactNode;
+		/** People connect apps to this Chopin with OAuth: Connected apps, and the new-app notice. */
+		connectedApps?: boolean;
 		navigate: Navigate;
 		navigationRevision: number;
 		route: NavigationRoute;
+		/** People sign in with GitHub, so they can end every sign-in of theirs at once. */
+		signOutEverywhere?: boolean;
 		user: Api.User;
 	},
 ) {
@@ -267,8 +295,9 @@ export function NavigationShell(
 		channel: Api.Channel;
 		routeKey: DocumentRouteIdentity;
 	}>();
+	// Set wherever the state is, and ahead of it by the times of saves, which render nothing: a document
+	// read later merges with the newest time the room has told, not the one last shown.
 	let resolvedDocumentRef = useRef(resolvedDocument);
-	resolvedDocumentRef.current = resolvedDocument;
 	let [collapsed, setCollapsed] = useState(() =>
 		safeLocalStorage.getItem(`${SIDEBAR_STORAGE_KEY}:collapsed`) === "true"
 	);
@@ -283,11 +312,24 @@ export function NavigationShell(
 		};
 	}, []);
 	let [catalogueMode, setCatalogueMode] = useState<"active" | "archived">("active");
+	// Projects or Decisions, kept in this browser. Decisions always lists the active catalogue's.
+	let [sidebarMode, setSidebarModeState] = useState<SidebarMode>(readSidebarMode);
+	let setSidebarMode = useCallback((next: SidebarMode) => {
+		setSidebarModeState(next);
+		writeSidebarMode(next);
+		if (next === "decisions") setCatalogueMode("active");
+	}, []);
+	// Kept by a component loaded after first paint; until it is, the list reads as loading.
+	let [inbox, setInbox] = useState<DecisionInbox>();
+	let [decisionHistory, setDecisionHistory] = useState<DecisionHistory>();
+	let [decisionQuery, setDecisionQuery] = useState("");
+	let [decisionPages, setDecisionPages] = useState(1);
 	let [dialog, setDialog] = useState<
 		| "add"
 		| "new"
 		| "search"
 		| "shortcuts"
+		| "sign-out-everywhere"
 		| { channel: Api.Channel; type: "delete" }
 	>();
 	let [accountOpen, setAccountOpen] = useState(false);
@@ -295,6 +337,11 @@ export function NavigationShell(
 	let [settledRouteKey, setSettledRouteKey] = useState<DocumentRouteIdentity>();
 	let [focusProjectId, setFocusProjectId] = useState<string>();
 	let [notice, showNotice] = useState<NoticeOptions>();
+	// Whether the new-app notice is up: a first visit's Add project waits for its first check, so
+	// the picker never covers it.
+	let [appsNotice, setAppsNotice] = useState<boolean | undefined>(
+		connectedApps ? undefined : false,
+	);
 	let [reveal, setReveal] = useState<{ id: string; nonce: number }>();
 	let [width, resize, setSidebarWidth] = useSidebarWidth();
 	let sidebarFrame = useRef<HTMLDivElement>(null);
@@ -502,7 +549,9 @@ export function NavigationShell(
 			accepted = updateDocumentMetadata(current.channel, update);
 			let next = accepted === current.channel ? current : { ...current, channel: accepted };
 			resolvedDocumentRef.current = next;
-			setResolvedDocument(next);
+			// A save moves only the time: it is kept for the next merge, here and in the catalogue, and
+			// nothing is drawn again.
+			if (!onlyDocumentTimeChanged(current.channel, accepted)) setResolvedDocument(next);
 			upsertDocument(next.channel);
 			let activeRoute = currentRoute.current;
 			if (
@@ -538,16 +587,32 @@ export function NavigationShell(
 		if (mode === "inline") setDrawerOpen(false);
 	}, [mode]);
 
+	// The archived catalogue watches no repository, so the inbox may have missed changes.
+	let watchedCatalogue = useRef(catalogueMode);
+	useEffect(() => {
+		let previous = watchedCatalogue.current;
+		watchedCatalogue.current = catalogueMode;
+		if (previous === "archived" && catalogueMode === "active") inbox?.reload();
+	}, [catalogueMode, inbox?.reload]);
+
+	// Opening the inbox, by a link or a reload, shows the list it belongs to.
+	let inboxRoute = route.page === "decisions";
+	useEffect(() => {
+		if (inboxRoute) setSidebarMode("decisions");
+	}, [inboxRoute, setSidebarMode]);
+
 	useEffect(() => {
 		if (
 			route.page !== "channel" && route.page !== "document" && route.page !== "child"
-			&& route.page !== "machines"
+			&& route.page !== "runners"
 			&& route.page !== "ai-accounts"
+			&& route.page !== "connected-apps"
+			&& appsNotice === false
 			&& navigation?.projects.length === 0
 		) {
 			showDialog("add");
 		}
-	}, [navigation?.projects.length, route.page]);
+	}, [appsNotice, navigation?.projects.length, route.page]);
 
 	let navigateToDocument = (documentId: string, path?: string) => {
 		setError(undefined);
@@ -570,16 +635,29 @@ export function NavigationShell(
 		let destination = landingDocument(projects, navigation.lastDocumentId);
 		if (destination) navigate(documentDestination(projects, destination), { replace: true });
 	}, [creation.error, creation.pending.size, navigate, navigation, projects, route.page]);
-	let createDocument = (project: Api.NavigationProject) => {
+	let createDocument = (project: Pick<Api.NavigationProject, "repositoryId">, os?: RunnerOs) => {
 		let current = navigationRef.current?.projects.find(value =>
 			value.repositoryId === project.repositoryId
 		);
-		if (current) void creation.create(current);
+		if (current) void creation.create(current, os);
 	};
+	// A document whose OS is fixed asks for a new one on the other, made as New document makes one.
+	let createDocumentRef = useRef(createDocument);
+	createDocumentRef.current = createDocument;
+	useEffect(
+		() =>
+			onNewDocumentRequest(({ repositoryId, os }) =>
+				createDocumentRef.current({ repositoryId }, os)
+			),
+		[],
+	);
 	let retryProject = navigation?.projects.find(project =>
 		project.repositoryId === creation.error?.project.repositoryId
 		&& project.available && canManageProject(project)
 	);
+	// Trying a failed creation again asks for what it asked for, its OS included.
+	let retryCreation = retryProject
+		&& (() => void createDocument(retryProject, creation.error?.os));
 	let documentRouteSettled = useCallback((key: DocumentRouteIdentity) => {
 		if (currentRouteKey.current !== key) return;
 		setSettledRouteKey(key);
@@ -742,16 +820,33 @@ export function NavigationShell(
 						label: "Undo",
 						onAction: () => {
 							void Api.restoreChannel(detail.channel.id).then(restored => {
-								acceptChannel(restored.channel);
-								requestAnimationFrame(() =>
-									(document.querySelector<HTMLElement>(
-										`[data-project-sidebar] [data-document-id="${restored.channel.id}"] .project-sidebar-document-link`,
-									)
-										?? document.querySelector<HTMLElement>(
-											"[aria-label^='Document:'] button[aria-label^='Actions for ']",
-										))
-										?.focus({ preventScroll: true })
-								);
+								flushSync(() => acceptChannel(restored.channel));
+								let documentId = CSS.escape(restored.channel.id);
+								let focusRestored = (tries = 0) => {
+									if (
+										tries > 0 && document.activeElement && document.activeElement !== document.body
+									) return;
+									let link = document.querySelector<HTMLElement>(
+										`[data-project-sidebar] [data-document-id="${documentId}"] .project-sidebar-document-link`,
+									);
+									if (link) {
+										link.focus({ preventScroll: true });
+										return;
+									}
+									// An entering DocumentRow arms its disclosure on an animation frame before
+									// mounting the link; wait for that row to open instead of falling back early.
+									let enteringRow = document.querySelector<HTMLElement>(
+										`[data-project-sidebar] [data-document-id="${documentId}"]`,
+									);
+									if (enteringRow && tries < 6) {
+										requestAnimationFrame(() => focusRestored(tries + 1));
+										return;
+									}
+									document.querySelector<HTMLElement>(
+										"[aria-label^='Document:'] button[aria-label^='Actions for ']",
+									)?.focus({ preventScroll: true });
+								};
+								focusRestored();
 							}, reason => setError({ reason }));
 						},
 					},
@@ -843,14 +938,61 @@ export function NavigationShell(
 		[mode, showSidebar],
 	);
 
-	let signOut = async () => {
-		try {
-			await Api.logout();
-			clearRepositoryCache(user.id);
-			location.assign("/");
-		} catch (reason) {
+	// Signing out until a server has: it may wait out a writer's takeover, saying so where the page
+	// shows it, with the menu and the drawer closed. One sign-out at a time, of this browser or
+	// everywhere: pressing either again while one runs waits on that one, so no second one starts,
+	// nor fails while the first may still land.
+	let [signingOut, setSigningOut] = useState(false);
+	let signingOutRun = useRef<Promise<void> | undefined>(undefined);
+	let leave = (
+		everywhere: boolean,
+		options: { onWait?: (milliseconds: number) => void; retried?: boolean } = {},
+	) =>
+		signingOutRun.current ??= (async () => {
+			try {
+				// Every document kept in this browser goes before the session does: the room's
+				// connection, refused once it is, reloads the page, which can come before anything after
+				// this. The sign-in page clears again in case this one could not.
+				await import("./document-cache").then(cache => cache.clearDocumentCache(), () => {});
+				// The apps this browser approved go with its sign-out, every app the person approved with
+				// signing out everywhere, and the sign-in page says which: kept before the sign-out for the
+				// same reason, and forgotten if it fails.
+				if (connectedApps || everywhere) {
+					await import("./connected-apps/sign-out").then(
+						apps => apps.beforeSignOut(everywhere),
+						() => {},
+					);
+				}
+				let outcome = await Api.logout({
+					everywhere,
+					...everywhere ? { as: user.id } : {},
+					...options,
+				});
+				if (everywhere) {
+					await import("./connected-apps/sign-out").then(
+						apps => apps.settleSignOutEverywhere(outcome),
+						() => {},
+					);
+				}
+				clearRepositoryCache(user.id);
+				location.assign("/");
+			} catch (reason) {
+				void import("./connected-apps/sign-out").then(
+					apps => apps.forgetSignedOutApps(),
+					() => {},
+				);
+				signingOutRun.current = undefined;
+				throw reason;
+			}
+		})();
+	let signOut = () => {
+		closeAccount(false);
+		setDrawerOpen(false);
+		setSigningOut(true);
+		return leave(false).catch(reason => {
+			setSigningOut(false);
 			setError({ reason, retry: "refresh" });
-		}
+		});
 	};
 
 	let retryError = () => {
@@ -873,6 +1015,7 @@ export function NavigationShell(
 	};
 	let dismissDialog = () => setDialog(undefined);
 	let [sidebarShortcut, setSidebarShortcut] = useState<string>();
+	let [modeShortcuts, setModeShortcuts] = useState<Partial<Record<SidebarMode, string>>>({});
 	let sidebarTrigger = useMemo(() => ({
 		buttonRef: openerRef,
 		claim: claimTrigger,
@@ -880,10 +1023,23 @@ export function NavigationShell(
 		shortcut: sidebarShortcut,
 	}), [claimTrigger, expandSidebar, openerRef, sidebarShortcut]);
 	let shortcutActions = useRef<ShortcutActions>({});
+	// The sidebar comes into view for a shortcut that acts in it.
+	let revealSidebar = () => {
+		if (mode === "drawer") setDrawerOpen(true);
+		else if (collapsed) showSidebar();
+	};
 	shortcutActions.current = {
 		search: () => showDialog("search"),
 		"new-document": newDocument,
 		shortcuts: () => showDialog("shortcuts"),
+		"show-decisions": () => {
+			revealSidebar();
+			setSidebarMode("decisions");
+		},
+		"show-projects": () => {
+			revealSidebar();
+			setSidebarMode("projects");
+		},
 		"toggle-sidebar": () => {
 			if (mode === "drawer") return setDrawerOpen(true);
 			if (collapsed) return showSidebar();
@@ -900,6 +1056,10 @@ export function NavigationShell(
 			if (!live) return;
 			stop = module.listenForShortcuts(() => shortcutActions.current);
 			setSidebarShortcut(module.shortcutHint("toggle-sidebar"));
+			setModeShortcuts({
+				decisions: module.shortcutHint("show-decisions"),
+				projects: module.shortcutHint("show-projects"),
+			});
 		});
 		return () => {
 			live = false;
@@ -928,9 +1088,10 @@ export function NavigationShell(
 		) return;
 		if (
 			destination.pathname !== "/"
-			&& !/^\/(?:ai-accounts|channels|connect|documents|machines|repositories)(?:\/|$)/.test(
-				destination.pathname,
-			)
+			&& !/^\/(?:ai-accounts|channels|connect|connected-apps|decisions|documents|machines|repositories|runners)(?:\/|$)/
+				.test(
+					destination.pathname,
+				)
 		) return;
 		event.preventDefault();
 		// Menu links must receive their click so the owning menu can close. Stop editor links
@@ -940,11 +1101,38 @@ export function NavigationShell(
 		navigate(`${destination.pathname}${destination.search}${destination.hash}`);
 	};
 	let sidebarLoading = <ProjectSidebarLoading onCollapse={collapseSidebar} user={user} />;
+	let inboxHost = useMemo(() => ({ inbox, navigate }), [inbox, navigate]);
 	// What the Projects sidebar and the phone documents sheet both read and do.
+	let decisions: SidebarDecisions = {
+		cards: inbox?.cards ?? [],
+		currentKey: route.page === "decisions" && !route.past && route.channelId && route.cardId
+			? cardKey({ channelId: route.channelId, id: route.cardId })
+			: undefined,
+		currentPastKey: route.page === "decisions" && route.past && route.channelId && route.cardId
+			? cardKey({ channelId: route.channelId, id: route.cardId })
+			: undefined,
+		history: decisionHistory,
+		onPages: setDecisionPages,
+		onQuery: query => {
+			setDecisionQuery(query);
+			setDecisionPages(1);
+		},
+		onRetry: () => inbox?.reload(),
+		// Along the list from the inbox, each card takes the one before it in history; from anywhere
+		// else the first step is a page of its own, so Back returns there.
+		onStep: path => navigate(path, { replace: route.page === "decisions" }),
+		pages: decisionPages,
+		query: decisionQuery,
+		status: inbox?.status ?? "loading",
+		unseen: card => inbox?.unseen(card) ?? false,
+	};
 	let catalogue = {
 		catalogueMode,
 		currentDocumentId,
-		machinesCurrent: route.page === "machines",
+		decisions,
+		onSidebarModeChange: setSidebarMode,
+		sidebarMode,
+		runnersCurrent: route.page === "runners",
 		aiAccountsCurrent: route.page === "ai-accounts",
 		onAddProject: () => showDialog("add"),
 		onCatalogueModeChange: setCatalogueMode,
@@ -963,8 +1151,12 @@ export function NavigationShell(
 					className: accountPresence.className,
 					closing: accountPresence.phase === "closing",
 					onDismiss: () => closeAccount(false),
+					...(connectedApps ? { onConnectedApps: () => closeAccount(false) } : {}),
 					onShortcuts: () => showDialog("shortcuts"),
 					onSignOut: () => void signOut(),
+					...(signOutEverywhere
+						? { onSignOutEverywhere: () => showDialog("sign-out-everywhere") }
+						: {}),
 				}}
 				accountMenuId={accountMenuId}
 				accountMenuOpen={accountOpen}
@@ -984,6 +1176,7 @@ export function NavigationShell(
 				onCollapse={collapseSidebar}
 				onNewDocument={newDocument}
 				onSearch={() => showDialog("search")}
+				sidebarModeShortcuts={modeShortcuts}
 			/>
 		</Suspense>
 	);
@@ -1003,10 +1196,24 @@ export function NavigationShell(
 					retryLabel="Reload"
 				/>
 			)}
+			{connectedApps && (
+				<Suspense>
+					<ConnectedAppsNotice
+						onReview={() => navigate("/connected-apps")}
+						onShown={setAppsNotice}
+						paused={route.page === "connected-apps"}
+					/>
+				</Suspense>
+			)}
 			{notice && (
 				<Suspense>
 					<NavigationNotice notice={notice} show={showNotice} />
 				</Suspense>
+			)}
+			{signingOut && (
+				<div className="navigation-creation-status" role="status">
+					<p>Signing out…</p>
+				</div>
 			)}
 			{!sidebarVisible && !drawerOpen && presentedDialog !== "new" && creation.pending.size > 0 && (
 				<div className="navigation-creation-status" role="status">
@@ -1021,7 +1228,7 @@ export function NavigationShell(
 			{creation.error && presentedDialog !== "new" && (
 				<NavigationError
 					message={creation.error.message}
-					onRetry={retryProject ? () => void createDocument(retryProject) : undefined}
+					onRetry={retryCreation}
 				/>
 			)}
 			{shownError !== undefined && (
@@ -1033,32 +1240,34 @@ export function NavigationShell(
 				/>
 			)}
 			<div className="navigation-body">
-				{children ?? (unknownRepository
-					? (
-						<WorkspaceNotice
-							actions={
-								<button
-									className="btn btn-md btn-primary"
-									onClick={() => showDialog("add")}
-									type="button"
-								>
-									Add project
-								</button>
-							}
-							body="Add it to open its documents."
-							title={`${unknownRepository} isn't one of your projects`}
-						/>
-					)
-					: (
-						<Suspense fallback={null}>
-							<EmptyWorkspace
-								disabled={creationTarget.type === "loading" || creation.pending.size > 0}
-								hasProjects={navigation?.projects.length !== 0}
-								onAddProject={() => showDialog("add")}
-								onNewDocument={newDocument}
+				<DecisionInboxContext.Provider value={inboxHost}>
+					{children ?? (unknownRepository
+						? (
+							<WorkspaceNotice
+								actions={
+									<button
+										className="btn btn-md btn-primary"
+										onClick={() => showDialog("add")}
+										type="button"
+									>
+										Add project
+									</button>
+								}
+								body="Add it to open its documents."
+								title={`${unknownRepository} isn't one of your projects`}
 							/>
-						</Suspense>
-					))}
+						)
+						: (
+							<Suspense fallback={null}>
+								<EmptyWorkspace
+									disabled={creationTarget.type === "loading" || creation.pending.size > 0}
+									hasProjects={navigation?.projects.length !== 0}
+									onAddProject={() => showDialog("add")}
+									onNewDocument={newDocument}
+								/>
+							</Suspense>
+						))}
+				</DecisionInboxContext.Provider>
 			</div>
 		</>
 	);
@@ -1068,9 +1277,23 @@ export function NavigationShell(
 			<SidebarTrigger.Provider value={sidebarTrigger}>
 				{countsReady && (
 					<SidebarFeatureBoundary>
+						<DecisionInboxKeeper
+							onHistory={setDecisionHistory}
+							onInbox={setInbox}
+							query={decisionQuery}
+							shown={sidebarMode === "decisions" && catalogueMode === "active"}
+						/>
+					</SidebarFeatureBoundary>
+				)}
+				{countsReady && (
+					<SidebarFeatureBoundary>
 						<SidebarDecisionCounts
 							archived={catalogueMode === "archived"}
+							onCards={change => inbox?.documentChanged(change.channelId)}
+							onCatalogueChanged={() => inbox?.reload()}
 							onCounts={updateDecisionCounts}
+							onReconnect={() => inbox?.reload()}
+							onUnwatched={repositoryIds => inbox?.dropRepositories(repositoryIds)}
 							onSnapshot={updateDecisionSnapshot}
 							priorityRepositoryId={active?.repositoryId}
 							projects={projects}
@@ -1132,7 +1355,18 @@ export function NavigationShell(
 											activeRepositoryId={active?.repositoryId}
 											onNavigate={navigateToDocument}
 											onOpenChange={setDrawerOpen}
+											{...(connectedApps
+												? {
+													onConnectedApps: () => {
+														setDrawerOpen(false);
+														navigate("/connected-apps");
+													},
+												}
+												: {})}
 											onSignOut={signOut}
+											{...(signOutEverywhere
+												? { onSignOutEverywhere: () => showDialog("sign-out-everywhere") }
+												: {})}
 											open={drawerOpen}
 											opener={drawerOpener}
 										/>
@@ -1206,7 +1440,7 @@ export function NavigationShell(
 											requestAnimationFrame(() => drawerOpener.current?.focus());
 										}
 									}}
-									onRetry={retryProject ? () => createDocument(retryProject) : undefined}
+									onRetry={retryCreation}
 									pending={creation.pending}
 									projects={navigation?.projects ?? []}
 								/>
@@ -1229,6 +1463,17 @@ export function NavigationShell(
 					{dialogMotion && presentedDialog === "shortcuts" && (
 						<LazyDialogBoundary onFailure={() => setDialogLoadFailed(true)}>
 							<KeyboardShortcutsDialog motion={dialogMotion} onDismiss={dismissDialog} />
+						</LazyDialogBoundary>
+					)}
+					{dialogMotion && presentedDialog === "sign-out-everywhere" && (
+						<LazyDialogBoundary onFailure={() => setDialogLoadFailed(true)}>
+							<SignOutEverywhereDialog
+								login={user.login}
+								motion={dialogMotion}
+								onDismiss={dismissDialog}
+								signOut={options =>
+									leave(true, options)}
+							/>
 						</LazyDialogBoundary>
 					)}
 					{dialogMotion && typeof presentedDialog === "object"

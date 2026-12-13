@@ -1,5 +1,6 @@
 import { classifyConnectorError } from "./machine";
 import type { Classify, ErrorClass } from "./machine";
+import { later } from "./background";
 
 /** The first retry waits up to a second; each later one doubles that ceiling. */
 export const BASE_MS = 1000;
@@ -10,6 +11,26 @@ export const CAP_MS = 300_000;
 export function backoff(attempt: number, random = Math.random) {
 	let ceiling = Math.min(CAP_MS, BASE_MS * 2 ** Math.min(attempt, 30));
 	return Math.floor(random() * ceiling);
+}
+
+/** The longest a timer waits: longer ones fire at once. */
+const LONGEST_TIMER_MS = 2 ** 31 - 1;
+
+/**
+ * How long until a credential is renewed on schedule: `ms`, brought up to a tenth sooner so the
+ * renewals of runs started together spread out, and never under `floorMs`, so one that arrived
+ * expired or about to, as when clocks disagree, is not asked for again at once.
+ */
+export function renewalDelay(ms: number, floorMs: number, random = Math.random) {
+	return Math.min(Math.max(ms - Math.max(ms, 0) * 0.1 * random(), floorMs), LONGEST_TIMER_MS);
+}
+
+/**
+ * How long until a failed renewal is tried again: `ms`, stretched by up to a quarter so runs that
+ * failed together don't all ask again together.
+ */
+export function retryDelay(ms: number, random = Math.random) {
+	return Math.min(Math.max(ms, 0) * (1 + 0.25 * random()), LONGEST_TIMER_MS);
 }
 
 /** How long only `forgotten` refusals may last before the connector stops trying. */
@@ -29,20 +50,47 @@ export function cancelled(signal?: AbortSignal) {
 		&& (signal.reason as { name?: unknown } | undefined)?.name !== "TimeoutError";
 }
 
-/** The message for a connection Chopin forgot: connecting again registers it anew. */
-export function forgottenMessage() {
-	return "Chopin no longer recognizes this connection (it may have restarted). " + (
-		typeof Bun !== "undefined" && Bun.isStandaloneExecutable
-			? "Run `chopin connect` again."
-			: "Run the connect command again."
-	);
-}
-
 /** How long one attempt to connect or register may go unanswered before it counts as failed. */
 export const CONNECT_TIMEOUT_MS = 15_000;
 
 /** A connection up this long has recovered; its next failure starts the backoff over. */
 export const HEALTHY_MS = 60_000;
+/** The longest a connector waits on Chopin's `Retry-After` before connecting again. */
+export const RETRY_AFTER_MOST_MS = 10 * 60_000;
+/**
+ * Chopin's refusals of a connection for now, because this machine's connections, or the pool's, are
+ * at their limit: tried again with the backoff, waits capped at `LIMITED_CAP_MS`, or as long as the
+ * refusal's `Retry-After` says.
+ */
+export const LIMITED_CODES = new Set([
+	"connection-limit",
+	"connection-rate-limited",
+	"pool-connections-full",
+]);
+/** The longest a connector's own backoff waits after a refusal for a connection limit. */
+export const LIMITED_CAP_MS = 60_000;
+
+/**
+ * When a connector may connect again, after Chopin asked it to wait: `hold` sets a wait every way
+ * of connecting waits out, as long as any set before it; `waited` resolves once every wait set,
+ * including one set while it waited, is over.
+ */
+export function connectHold(sleep: (ms: number) => Promise<void>) {
+	let held: Promise<void> | undefined;
+	return {
+		hold(ms: number) {
+			let until = sleep(ms);
+			let before = held;
+			held = before ? Promise.all([before, until]).then(() => {}) : until;
+			return held;
+		},
+		async waited() {
+			for (let current = held; current; current = held === current ? undefined : held) {
+				await current;
+			}
+		},
+	};
+}
 
 /** Wait `ms`, or less when `signal` aborts first. */
 export function delay(ms: number, signal: AbortSignal) {
@@ -52,7 +100,7 @@ export function delay(ms: number, signal: AbortSignal) {
 			signal.removeEventListener("abort", finish);
 			resolve();
 		};
-		let timer = setTimeout(finish, ms);
+		let timer = later("end a wait", ms, finish);
 		signal.addEventListener("abort", finish, { once: true });
 		if (signal.aborted) finish();
 	});
@@ -149,7 +197,7 @@ export function runReports(api: Caller, options: {
 				let kind = classify(error);
 				if (transient(kind) && lostAt === undefined && !gone.signal.aborted) {
 					lostAt = now();
-					timer = setTimeout(() => expire("grace"), graceMs);
+					timer = later("end the grace period", graceMs, () => expire("grace"));
 					options.lost?.();
 				}
 				// Any other failure, such as a network error, shows Chopin may only be out of reach.
@@ -158,7 +206,11 @@ export function runReports(api: Caller, options: {
 					clearTimeout(forgetting);
 				} else if (forgottenAt === undefined && !gone.signal.aborted) {
 					forgottenAt = now();
-					forgetting = setTimeout(() => expire("forgotten"), forgetMs);
+					forgetting = later(
+						"give up on a forgotten connection",
+						forgetMs,
+						() => expire("forgotten"),
+					);
 				}
 				throw error;
 			}
@@ -170,15 +222,19 @@ export function runReports(api: Caller, options: {
 			pending++;
 			let waiting = AbortSignal.any([options.stop, gone.signal]);
 			let result = queue.then(async () => {
-				for (let retry = 0;; retry++) {
-					try {
-						return await reports.attempt(name, args, waiting);
-					} catch (error) {
-						if (!reports.retryable(error) || waiting.aborted) throw error;
-						await delay(Math.min(backoff(retry, options.random), reports.remaining()), waiting);
+				try {
+					for (let retry = 0;; retry++) {
+						try {
+							return await reports.attempt(name, args, waiting);
+						} catch (error) {
+							if (!reports.retryable(error) || waiting.aborted) throw error;
+							await delay(Math.min(backoff(retry, options.random), reports.remaining()), waiting);
+						}
 					}
+				} finally {
+					pending--;
 				}
-			}).finally(() => pending--);
+			});
 			queue = result.catch(() => {});
 			return result;
 		},

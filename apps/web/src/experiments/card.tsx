@@ -2,10 +2,13 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { InvestigationCard, SidecarCard } from "@chopin/editor";
 import type { ExperimentStore } from "./store";
 import { ItemDecisions } from "./evidence";
-import { LocalAgentNote } from "../local-agent-note";
 import type { InvestigationChild, InvestigationState } from "@chopin/experiment/records";
 import { AI_ACCOUNTS_PATH, noAiAccountRun } from "@chopin/protocol/ai-credentials";
 import { navigateTo } from "../chat/navigate";
+import { NO_MACHINE } from "../build-model";
+import { runEnded } from "../run-ended";
+import { SessionStatusView } from "../session-status-view";
+import type { SessionStatus } from "../session-status";
 
 const ACTIVE: ReadonlySet<InvestigationState> = new Set(["queued", "running", "publishing"]);
 const SETTLED: ReadonlySet<InvestigationState> = new Set(["failed", "cancelled", "interrupted"]);
@@ -16,10 +19,11 @@ const REFUSALS: Record<string, string> = {
 	"document-locked": "This document is locked while it builds.",
 	"repository-forbidden": "You need push access to this repository.",
 	"invalid-state": "This investigation has already started or ended.",
-	"connection-forbidden": "That local agent isn’t yours to use.",
-	"connection-unavailable": "That local agent disconnected. Start it again, then retry.",
-	"workspace-busy": "Your local agent is busy. Try again when it finishes.",
+	"connection-forbidden": "No machine can run this investigation.",
+	"connection-unavailable": "Its session’s machine disconnected. Retry to run it on another.",
+	"workspace-busy": "Its machine is busy. Try again once it’s free.",
 	"child-document": "Investigations start only in a top-level document.",
+	"no-workspace": `${NO_MACHINE}.`,
 };
 
 /** The freshest state this browser knows, from the list or a loaded record. */
@@ -42,8 +46,10 @@ export function removableInvestigation(store: ExperimentStore, id: string): bool
 
 /** The inline card for one investigation, placed in the document by its id. */
 export function InvestigationReference(
-	{ store, id, userId, canEdit, locked, onRemove, onOpen, onApply }: {
+	{ store, id, userId, canEdit, locked, onRemove, onOpen, onApply, placement }: {
 		store: ExperimentStore;
+		/** Where the document's session stands while this waits for a machine, as Chat's strip says it. */
+		placement?: SessionStatus;
 		id: string;
 		userId: string;
 		canEdit: boolean;
@@ -55,7 +61,6 @@ export function InvestigationReference(
 	},
 ) {
 	useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
-	let [needsAgent, setNeedsAgent] = useState(false);
 	let [busy, setBusy] = useState(false);
 	let [error, setError] = useState("");
 	let summary = store.items.find(item => item.id === id);
@@ -70,13 +75,11 @@ export function InvestigationReference(
 	async function act(action: () => Promise<unknown>) {
 		setBusy(true);
 		setError("");
-		setNeedsAgent(false);
 		try {
 			await action();
 		} catch (error) {
 			let message = String((error as Error).message);
-			if (message === "no-workspace") setNeedsAgent(true);
-			else setError(REFUSALS[message] ?? message);
+			setError(REFUSALS[message] ?? message);
 		} finally {
 			setBusy(false);
 		}
@@ -105,6 +108,9 @@ export function InvestigationReference(
 			id={id}
 			notice={
 				<>
+					{state === "queued" && placement && (
+						<SessionStatusView density="line" status={placement} />
+					)}
 					{current?.buildBlocker && (
 						<p className="m-0 text-sm text-text-secondary">
 							<strong>Required before building:</strong> {current.buildBlocker}
@@ -144,7 +150,7 @@ export function InvestigationReference(
 							</a>
 						</div>
 					)}
-					{needsAgent ? <AgentHint /> : orphaned && (
+					{orphaned && (
 						<p className="m-0 text-sm text-text-secondary">
 							Its published document is no longer available.
 						</p>
@@ -171,7 +177,7 @@ export function InvestigationReference(
 			onStop={canEdit && stoppable
 				? () => void act(() => store.action(id, "cancel", {}))
 				: undefined}
-			progress={current?.progress}
+			progress={state === "failed" ? runEndedProgress(current?.progress) : current?.progress}
 			ready={child && {
 				title: child.title,
 				summary: child.summary,
@@ -184,6 +190,13 @@ export function InvestigationReference(
 	);
 }
 
-function AgentHint() {
-	return <LocalAgentNote action="Run" />;
+/**
+ * What a failed investigation's card says of why it ended: in a session's words where Chopin knows
+ * why, with that Retry runs it again, and otherwise as its run said.
+ */
+function runEndedProgress(progress: string | undefined): string | undefined {
+	let ended = runEnded(progress);
+	return ended
+		? `${ended.charAt(0).toUpperCase()}${ended.slice(1)}. Retry to run it again.`
+		: progress;
 }

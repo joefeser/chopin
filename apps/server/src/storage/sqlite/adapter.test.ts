@@ -52,7 +52,7 @@ it("refuses an incomplete checkpoint instead of silently forgetting a store", as
 	await storage.migrate();
 	await storage.close();
 	let db = new Database(path);
-	db.query("INSERT INTO local_checkpoint VALUES (1, 1, ?, ?)").run(
+	db.query("INSERT INTO local_checkpoint VALUES (1, 2, ?, ?)").run(
 		Bun.version,
 		serialize({ users: new Map() }),
 	);
@@ -63,4 +63,29 @@ it("refuses an incomplete checkpoint instead of silently forgetting a store", as
 	} finally {
 		await storage.close();
 	}
+});
+
+it("leaves the earlier PoC checkpoint untouched when refusing its format", async () => {
+	let { Database } = await import("bun:sqlite");
+	let path = join(dir, "previous.sqlite");
+	let store = new SqliteStorage(path);
+	await store.close();
+	let db = new Database(path);
+	db.query("INSERT INTO local_checkpoint VALUES (1, 1, ?, ?)").run(
+		Bun.version,
+		new Uint8Array([1, 2, 3]),
+	);
+	db.close();
+	store = new SqliteStorage(path);
+	try {
+		await expect(store.migrate()).rejects.toMatchObject({ failure: "corrupt" });
+	} finally {
+		await store.close();
+	}
+	db = new Database(path, { readonly: true });
+	expect(db.query("SELECT format, hex(body) AS bytes FROM local_checkpoint").get()).toEqual({
+		format: 1,
+		bytes: "010203",
+	});
+	db.close();
 });

@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { CONNECT_MACHINE_TO_BUILD } from "../build-model";
+import { NO_MACHINE } from "../build-model";
 import { BuildPlanButton } from "../build-plan-button";
+import { sessionReason } from "../session-status";
 import { AuditPlate } from "./frame";
 
 import type { BuildPlan } from "../build-plan-button";
@@ -10,11 +11,10 @@ let noop = () => {};
 let build: BuildPlan = {
 	look: { kind: "plan", blocked: "Waiting on investigations" },
 	tabReady: false,
-	needsAgent: false,
 	busy: false,
 	press: noop,
+	cancel: async () => {},
 	rebuild: noop,
-	rebuildNeedsAgent: false,
 	rebuilding: false,
 	reload: noop,
 };
@@ -48,20 +48,21 @@ export function BuildBlockerAudit() {
 				<BuildPlanButton
 					build={{
 						...build,
-						look: { kind: "plan", blocked: CONNECT_MACHINE_TO_BUILD },
+						look: {
+							kind: "plan",
+							blocked: sessionReason({ kind: "waiting", position: 2 }),
+						},
 					}}
 					canEdit
-					documentURL="http://localhost:8787/githubnext/chopin/cache-plan"
 					onHover={noop}
 					onOpen={noop}
 				/>
 				<BuildPlanButton
 					build={{
 						...build,
-						look: { kind: "agent", retry: true, tip: "Your local agent isn’t connected" },
+						look: { kind: "stopped", retry: true, tip: `${NO_MACHINE}.` },
 					}}
 					canEdit
-					documentURL="http://localhost:8787/githubnext/chopin/cache-plan"
 					onHover={noop}
 					onOpen={noop}
 				/>

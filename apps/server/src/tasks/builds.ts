@@ -1,14 +1,18 @@
 import { z } from "zod";
+import { POOL_CHOICE } from "@chopin/protocol/connector";
+import { POOL_OWNER } from "../experiments/connections";
 import { activityText } from "@chopin/protocol/activity";
+import { classifyIncoming } from "../incoming-reasons";
+import { BUILD_REASONS } from "./build-reasons";
+import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { changedBlocks } from "./changes";
 import { approveGraph, validate } from "./graphs";
-import { unapprovedContext } from "./open-decisions";
+import { unapprovedContext, unapprovedDecisions } from "./open-decisions";
 import { planningReadiness } from "./plan-graphs";
 import {
 	claimEligibility,
 	historyFor,
 	implementationLifecycle,
-	progressFor,
 	resumeLiveRun,
 	transition,
 } from "./lifecycle";
@@ -16,10 +20,9 @@ import { announceImplementation } from "./notifications";
 import { planSourceFor, planSourceSchema } from "./plan-source";
 import { endedReason } from "./build-ending";
 import { drain, exclusive, persistExclusive, source } from "../plan/service";
+import { StandingEnded } from "../storage/model";
 import { broadcast } from "../wire";
 import type { Plan } from "../plan/service";
-import { checkoutOf, serves } from "../experiments/connections";
-import type { Connection } from "../experiments/connections";
 import type { Lifecycle, LifecycleState, ProgressEvent } from "./lifecycle";
 import type { Graph, Run } from "./graphs";
 import type {
@@ -29,6 +32,12 @@ import type {
 	LiveSnapshot,
 	PlanSource,
 } from "@chopin/protocol/implementation";
+
+/**
+ * How long a build stays claimable before it must be claimed again: a queued build its machine
+ * hasn't taken, or renewed while a prototype finishes there first.
+ */
+export const BUILD_CLAIM_MS = 90_000;
 
 export let checkoutSchema = z.object({
 	repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
@@ -52,11 +61,24 @@ let buildSchema = z.object({
 	graphVersion: z.number().int().positive(),
 	graphRevision: z.number().int().positive(),
 	createdAt: z.string().datetime(),
+	/**
+	 * Its person's sign-out generation, read before their sign-in was last checked for it
+	 * (`signOutGeneration`): signing them out everywhere after that refuses it, whatever any clock
+	 * says. A build stored before generations were kept has none, and is judged by `createdAt`.
+	 */
+	signOutGeneration: z.number().int().nonnegative().optional(),
 	finishedAt: z.string().datetime().optional(),
 	expiresAt: z.number().int().nonnegative(),
 	state: z.enum(["queued", "starting", "running", "stopped", "failed"]),
 	session: z.string().min(1).max(128).optional(),
-	error: z.string().max(2000).optional(),
+	/**
+	 * Kept as it is only where it is exactly a reason Chopin writes on a build (`BUILD_REASONS`) or a
+	 * connector's: a build saved before Chopin checked what it kept may hold an agent's words.
+	 */
+	error: z.string().max(2000).transform(text =>
+		classifyIncoming(text, { from: "builds", known: BUILD_REASONS })
+	).optional(),
+	retryAt: z.number().int().positive().optional(),
 	stoppedAtRevision: z.number().int().nonnegative().optional(),
 	/** The login of the person who pressed Stop in Chopin. */
 	stoppedBy: z.string().min(1).max(128).optional(),
@@ -78,7 +100,20 @@ let buildSchema = z.object({
 	"invalid rebuild revisions",
 );
 
-/** Whose connection runs a build: its requester's, or the teammate's whose shared machine it went to. */
+/**
+ * Now, as a build's start is kept: no later than the database's clock says, which signing its person
+ * out everywhere is stamped on (`signedOutSince`), whatever this process's clock says. `asked`: when
+ * it was asked for, on that clock, before its person's standing was read; then that, whatever this
+ * process's clock says, so a process behind the database refuses no build asked for after a sign-out.
+ */
+async function startedNow(plan: Plan, asked?: Date): Promise<string> {
+	if (asked) return asked.toISOString();
+	let here = new Date();
+	let stored = await plan.persistence.storage.now?.();
+	return (stored && stored < here ? stored : here).toISOString();
+}
+
+/** Whose connection runs a build: its requester's, or the owner's of the machine the line gave it. */
 export function runner(build: Pick<BuildRequest, "user" | "machineOwner">): string {
 	return build.machineOwner ?? build.user;
 }
@@ -235,21 +270,47 @@ type BuildInput = {
 	user: string;
 	machineOwner?: string;
 	connectionId: string;
-	machineId: string;
+	/** None while it waits in the pool's line for a pool machine. */
+	machineId?: string;
 	machineService?: true;
 	repositoryId: string;
 	checkout: CheckoutContext;
 	/** The plan source `checkout` starts from, as it was when the build was asked for. */
 	planSource?: PlanSource;
+	/** Its person's sign-out generation, as `asked` was read (`signOutGeneration`). */
+	signOutGeneration?: number;
 	/** Approval provenance recorded on the graph version when transitioning draft -> approved. */
 	approvedBy?: string;
 	operationKey?: string;
 	/** When set, requires `plan.buildRequested?.by === requireBuildRequestedBy` atomically. */
 	requireBuildRequestedBy?: string;
+	/**
+	 * Whether the person it is for may still start it, asked inside the plan's lock just before
+	 * the build is recorded: false refuses `build-not-allowed`, unread `build-access-unchecked`. With
+	 * it and a time it was asked for, the record's own commit also refuses it, storing nothing, once
+	 * its person was signed out everywhere since then (`CommitChannel.standing`), so a sign-out written
+	 * after the read is never missed. Only a build kept for its person passes it, as it holds the lock
+	 * while it reads.
+	 */
+	mayCommit?: () => Promise<boolean | undefined>;
+	/** Refuses `open-decisions` while any decision is open, read inside the lock with the record. */
+	requireSettledDecisions?: boolean;
 };
 
-export async function queueBuild(plan: Plan, input: BuildInput): Promise<BuildRequest> {
-	let { approvedBy, operationKey, requireBuildRequestedBy, ...buildFields } = input;
+export async function queueBuild(
+	plan: Plan,
+	input: BuildInput,
+	/** When it was asked for, on the database's clock, before its person's standing was read. */
+	asked?: Date,
+): Promise<BuildRequest> {
+	let {
+		approvedBy,
+		operationKey,
+		requireBuildRequestedBy,
+		mayCommit,
+		requireSettledDecisions,
+		...buildFields
+	} = input;
 	let claiming = plan.claiming;
 	plan.claiming = true;
 	try {
@@ -281,9 +342,11 @@ export async function queueBuild(plan: Plan, input: BuildInput): Promise<BuildRe
 				&& existing.graphRevision === buildFields.graphRevision
 				&& existing.planRevision === buildFields.planRevision
 			) {
+				// Asked for again in the line: the same, wherever the line has placed it since.
+				let line = buildFields.connectionId === POOL_CHOICE;
 				let sameOwnerAndCheckout = existing.user === buildFields.user
-					&& existing.machineOwner === buildFields.machineOwner
-					&& existing.connectionId === buildFields.connectionId
+					&& (line || existing.machineOwner === buildFields.machineOwner
+							&& existing.connectionId === buildFields.connectionId)
 					&& existing.repositoryId === buildFields.repositoryId
 					&& existing.checkout.repository === buildFields.checkout.repository
 					&& existing.checkout.commit === buildFields.checkout.commit
@@ -320,18 +383,42 @@ export async function queueBuild(plan: Plan, input: BuildInput): Promise<BuildRe
 			let build: BuildRequest = buildSchema.parse({
 				...buildFields,
 				id,
-				createdAt: new Date().toISOString(),
-				expiresAt: Date.now() + 90_000,
+				createdAt: await startedNow(plan, asked),
+				expiresAt: Date.now() + BUILD_CLAIM_MS,
 				state: "queued",
 			});
 			if (plan.builds.length >= 100) throw new Error("build history is full");
+			if (requireSettledDecisions && unapprovedDecisions(plan.records.values()).length > 0) {
+				throw new Error("open-decisions");
+			}
+			// The last read before the record: nothing else of this plan commits while it waits.
+			if (mayCommit) {
+				let allowed = await mayCommit();
+				if (allowed === false) throw new Error("build-not-allowed");
+				if (allowed !== true) throw new Error("build-access-unchecked");
+			}
 			let previous = { graph: plan.graph, builds: plan.builds };
 			plan.graph = result.value;
 			plan.builds = [...plan.builds, build];
 			try {
-				await persistExclusive(plan, true);
+				// A build kept for its person is recorded only in a commit that reads their sign-out
+				// everywhere itself: one written since they asked refuses it, and nothing is stored.
+				await persistExclusive(
+					plan,
+					true,
+					mayCommit && asked
+						? {
+							userId: buildFields.user,
+							since: asked,
+							...(buildFields.signOutGeneration === undefined
+								? {}
+								: { generation: buildFields.signOutGeneration }),
+						}
+						: undefined,
+				);
 			} catch (error) {
 				Object.assign(plan, previous);
+				if (error instanceof StandingEnded) throw new Error("build-not-allowed");
 				throw error;
 			}
 			plan.buildRequested = undefined;
@@ -343,27 +430,15 @@ export async function queueBuild(plan: Plan, input: BuildInput): Promise<BuildRe
 	}
 }
 
-export type RebuildConnections = {
-	get: (id: string) => Connection | undefined;
-	list: (repositoryId: string, owner?: string) => Connection[];
-	assign: (connectionId: string, documentId: string) => void;
-	assigned: (connectionId: string) => string | undefined;
-	/** Whether the connection may take `person`'s work on this document: their machine choice. */
-	allows?: (documentId: string, connection: Connection, person: string) => boolean;
-	/**
-	 * The live connections of the teammate's shared machine that is `person`'s favorite, while they
-	 * chose no machine for the document: what Automatic prefers for work they press.
-	 */
-	favoriteShared?: (repositoryId: string, person: string, documentId: string) => Connection[];
-};
-
 export type RebuildResult =
 	| { kind: "queued"; build: BuildRequest }
 	| { kind: "busy" }
 	| { kind: "unchanged" }
 	| { kind: "unavailable" }
 	/** A person's Build waits, like Build plan, for accepted comments and required investigations. */
-	| { kind: "blocked"; blockers: string[] };
+	| { kind: "blocked"; blockers: string[] }
+	/** Its person was signed out everywhere since they asked: nothing was stored (`standing`). */
+	| { kind: "not-allowed" };
 
 /** Whether any build or claim is in flight, including rebuilds that leave editing open. */
 export function buildActive(plan: Plan): boolean {
@@ -378,46 +453,32 @@ export function stoppedForRevision(plan: Plan, revision = plan.revision): boolea
 }
 
 /**
- * Queue a rebuild of a built document's edits onto its pull requests.
- *
- * Under LIVE_BUILD the live build's user keeps ownership; its original connection is preferred,
- * and another of the same user's connections for this repository stands in once that one has gone.
- * A person who presses Build instead (`by`) builds the edits on their own connection, or on the
- * teammate's shared machine they chose for the document, or made their favorite while they chose
- * none, which comes before the original connection; automatic work never leaves its owner's
- * machines. A connection already holding another document's build is skipped so the rebuild cannot
- * strand that build.
+ * Queue a rebuild of a built document's edits onto its pull requests, as a person who presses
+ * Build asks (`by`, else the live build's user): it waits in the pool's line, as a build does, and
+ * starts from the first build's checkout, or from the plan's files the Planner pushed since. Nothing
+ * Chopin starts by itself runs on the pool: an `automatic` one is never queued.
  */
-/** The checkout a connection says it has of a repository, else `fallback`. */
-function checkoutFor(
-	connection: Connection,
-	repositoryId: string,
-	fallback: BuildRequest["checkout"],
-): BuildRequest["checkout"] {
-	let source = checkoutOf(connection, repositoryId);
-	if (!source) return structuredClone(fallback);
-	return {
-		repository: source.repository,
-		commit: source.commit,
-		...(source.branch ? { branch: source.branch } : {}),
-	};
-}
-
 export async function queueRebuild(
 	plan: Plan,
-	connections: RebuildConnections,
 	options: {
-		/** An automatic rebuild runs only on a connection whose owner opted in when pairing it. */
 		automatic?: boolean;
-		/** Who pressed Build; a pressed rebuild runs on the agent of the machine they chose. */
 		by?: string;
+		/** When it was asked for, on the database's clock, before its person's standing was read. */
+		asked?: Date;
+		/** Its person's sign-out generation, read with `asked` (`signOutGeneration`). */
+		signOutGeneration?: number;
+		/**
+		 * Recorded only in a commit that reads its person's sign-out everywhere itself
+		 * (`CommitChannel.standing`), as a kept build's is: one written since they asked refuses it
+		 * (`not-allowed`), and neither the rebuild nor its target is stored.
+		 */
+		standing?: boolean;
 	} = {},
 ): Promise<RebuildResult> {
 	await drain(plan);
 	return exclusive(plan, async () => {
 		let live = plan.live;
-		if (!live) return { kind: "unavailable" };
-		if (options.automatic && stoppedForRevision(plan)) return { kind: "unavailable" };
+		if (!live || options.automatic) return { kind: "unavailable" };
 		if (buildActive(plan)) return { kind: "busy" };
 		if (source(plan) === live.baseSource) return { kind: "unchanged" };
 		{
@@ -426,26 +487,7 @@ export async function queueRebuild(
 		}
 		let owner = options.by ?? live.user;
 		let original = plan.builds.find(build => build.id === live.buildId);
-		let usable = (connection: Connection | undefined) => {
-			let assigned = connection && connections.assigned(connection.id);
-			return !!connection
-				&& (connection.owner === owner
-					? connections.allows?.(plan.id, connection, owner) ?? true
-					: !options.automatic && !!connection.shared
-						&& !!connections.allows?.(plan.id, connection, owner))
-				&& serves(connection, live.repositoryId)
-				&& (!options.automatic || connection.autoRun === true)
-				&& (assigned === undefined || assigned === plan.id);
-		};
-		// Their favorite shared machine, where it can take the work, is what Automatic now prefers.
-		let connection = options.automatic
-			? undefined
-			: connections.favoriteShared?.(live.repositoryId, owner, plan.id).find(usable);
-		connection ??= original && connections.get(original.connectionId);
-		if (!usable(connection)) {
-			connection = connections.list(live.repositoryId, owner).find(usable);
-		}
-		if (!original || !connection) return { kind: "unavailable" };
+		if (!original) return { kind: "unavailable" };
 		// The history keeps at most 100 builds. Rebuilds that already ended give way, oldest first, so
 		// a long-lived document never stops rebuilding; the first build and active ones stay.
 		let history = plan.builds;
@@ -472,23 +514,23 @@ export async function queueRebuild(
 			id: crypto.randomUUID(),
 			kind: "rebuild",
 			user: owner,
-			...(connection.owner !== owner ? { machineOwner: connection.owner } : {}),
-			connectionId: connection.id,
-			machineId: connection.machineId,
-			...(connection.about?.service ? { machineService: true } : {}),
+			machineOwner: POOL_OWNER,
+			connectionId: POOL_CHOICE,
 			repositoryId: live.repositoryId,
-			// A machine without a checkout of the repository rebuilds from the first build's.
 			checkout: newer
 				? { repository: original.checkout.repository, branch: newer.branch, commit: newer.commit }
-				: checkoutFor(connection, live.repositoryId, original.checkout),
+				: structuredClone(original.checkout),
 			...(newer ? { planSource: newer } : {}),
 			planRevision: plan.revision,
 			baseRevision: live.baseRevision,
 			targetRevision: plan.revision,
 			graphVersion: original.graphVersion,
 			graphRevision: original.graphRevision,
-			createdAt: new Date().toISOString(),
-			expiresAt: Date.now() + 90_000,
+			createdAt: await startedNow(plan, options.asked),
+			...(options.signOutGeneration === undefined
+				? {}
+				: { signOutGeneration: options.signOutGeneration }),
+			expiresAt: Date.now() + BUILD_CLAIM_MS,
 			state: "queued",
 		});
 		let previous = { builds: plan.builds, live };
@@ -498,12 +540,24 @@ export async function queueRebuild(
 			target: { buildId: build.id, revision: plan.revision, source: source(plan) },
 		};
 		try {
-			await persistExclusive(plan, true);
+			await persistExclusive(
+				plan,
+				true,
+				options.standing && options.asked
+					? {
+						userId: owner,
+						since: options.asked,
+						...(options.signOutGeneration === undefined
+							? {}
+							: { generation: options.signOutGeneration }),
+					}
+					: undefined,
+			);
 		} catch (error) {
 			Object.assign(plan, previous);
+			if (error instanceof StandingEnded) return { kind: "not-allowed" };
 			throw error;
 		}
-		connections.assign(connection.id, plan.id);
 		announceImplementation(plan);
 		return { kind: "queued", build: structuredClone(build) };
 	});
@@ -565,7 +619,7 @@ export function renewQueued(plan: Plan, id: string): Promise<void> {
 		let build = plan.builds.at(-1);
 		if (build?.id !== id || build.state !== "queued") return;
 		let previous = plan.builds;
-		plan.builds = [...previous.slice(0, -1), { ...build, expiresAt: Date.now() + 90_000 }];
+		plan.builds = [...previous.slice(0, -1), { ...build, expiresAt: Date.now() + BUILD_CLAIM_MS }];
 		try {
 			await persistExclusive(plan, true);
 		} catch (error) {
@@ -577,7 +631,7 @@ export function renewQueued(plan: Plan, id: string): Promise<void> {
 
 /**
  * Persist pickup before the companion receives permission to spawn a process. `user` owns the
- * connection that picks it up: the build's requester, or the owner of the shared machine it runs on.
+ * connection that picks it up: the build's requester, or the owner of the machine the line gave it.
  */
 export function pickBuild(
 	plan: Plan,
@@ -644,6 +698,79 @@ export function rebindBuild(
 	});
 }
 
+/**
+ * Move a queued build, not claimed yet, between the pool and one of its machines: to the
+ * connection of the pool machine that admitted it, or back to the pool (`POOL_CHOICE`, with no
+ * machine) when that machine was lost before claiming it. False when the build isn't queued on
+ * `from` any more.
+ */
+export function placeBuild(
+	plan: Plan,
+	id: string,
+	from: string,
+	to: { connectionId: string; machineId?: string; machineOwner?: string },
+): Promise<boolean> {
+	return exclusive(plan, async () => {
+		let build = plan.builds.at(-1);
+		if (!build || build.id !== id || build.connectionId !== from || build.state !== "queued") {
+			return false;
+		}
+		let previous = plan.builds;
+		let { machineId: _machine, machineOwner: _owner, ...rest } = build;
+		// Back in the line, it is the pool's until a machine takes it; on a machine, whose machine
+		// it is when that isn't its requester's own.
+		let owner = to.connectionId === POOL_CHOICE ? POOL_OWNER : to.machineOwner;
+		plan.builds = [...previous.slice(0, -1), {
+			...rest,
+			connectionId: to.connectionId,
+			...(to.machineId ? { machineId: to.machineId } : {}),
+			...(owner ? { machineOwner: owner } : {}),
+			expiresAt: Date.now() + BUILD_CLAIM_MS,
+		}];
+		try {
+			await persistExclusive(plan, true);
+		} catch (error) {
+			plan.builds = previous;
+			throw error;
+		}
+		announceImplementation(plan);
+		return true;
+	});
+}
+
+/**
+ * Put a build its machine claimed on `from` but had no room to start back in line, as if never
+ * claimed: on the pool (`POOL_CHOICE`, with no machine) or on the same connection. False when it
+ * isn't starting there any more.
+ */
+export function unclaimBuild(plan: Plan, id: string, from: string, to: string): Promise<boolean> {
+	return exclusive(plan, async () => {
+		let build = plan.builds.at(-1);
+		if (!build || build.id !== id || build.connectionId !== from || build.state !== "starting") {
+			return false;
+		}
+		let previous = plan.builds;
+		let { machineId, resumable: _resumable, machineOwner, ...rest } = build;
+		let owner = to === POOL_CHOICE ? POOL_OWNER : machineOwner;
+		plan.builds = [...previous.slice(0, -1), {
+			...rest,
+			state: "queued",
+			connectionId: to,
+			...(to === from && machineId ? { machineId } : {}),
+			...(owner ? { machineOwner: owner } : {}),
+			expiresAt: Date.now() + BUILD_CLAIM_MS,
+		}];
+		try {
+			await persistExclusive(plan, true);
+		} catch (error) {
+			plan.builds = previous;
+			throw error;
+		}
+		announceImplementation(plan);
+		return true;
+	});
+}
+
 /** `user` owns the connection that reports it, as for pickBuild(). */
 export function reportBuild(
 	plan: Plan,
@@ -653,7 +780,9 @@ export function reportBuild(
 	report: {
 		state: "starting" | "running" | "stopped" | "failed";
 		session?: string;
-		error?: string;
+		error?: ClassifiedReason;
+		/** A failed build's: when its agent's model provider's wait ends. */
+		retryAt?: number;
 		expiresAt?: number;
 		reportKey?: string;
 		progress?: string;
@@ -704,9 +833,8 @@ export function reportBuild(
 			live: plan.live,
 		};
 		plan.builds = [...previous.builds.slice(0, -1), next];
-		// Only the agent's own stop goes live. A failure (a sweep, an expiry, a lost connection or the
-		// agent's error) may have cut a task short mid-change, so it waits for a person's Retry.
-		if (current.state !== next.state && next.state === "stopped") liveFromStopped(plan, next);
+		// A failure (a sweep, an expiry, a lost connection or the agent's error) may have cut a task
+		// short mid-change, so it waits for a person's Retry.
 		if (plan.graph && plan.execution?.id === next.id) {
 			let released = releaseEndedRun({
 				graph: plan.graph,
@@ -729,63 +857,9 @@ export function reportBuild(
 			|| current.activity?.text !== next.activity?.text
 		) announceImplementation(plan);
 		if (current.state !== next.state && (next.state === "stopped" || next.state === "failed")) {
-			plan.persistence.onBuildStopped?.(plan.id);
+			plan.persistence.onBuildStopped?.(plan.id, next.id);
 		}
 	});
-}
-
-/**
- * A first live build that stops short of its last task still goes live from what it delivered, so
- * later edits resume its outstanding tasks through a rebuild. It needs at least one pull request.
- */
-function liveFromStopped(plan: Plan, build: BuildRequest): void {
-	let run = plan.execution;
-	if (
-		!plan.persistence.liveBuild || plan.live || build.kind === "rebuild" || !plan.graph
-		|| run?.id !== build.id
-	) return;
-	let progress = progressFor(plan.graph, plan.lifecycle, run);
-	if (!progress) return;
-	let pullRequests = [
-		...new Set(
-			progress.tasks.flatMap(task =>
-				task.state !== "queued" && task.pullRequest ? [task.pullRequest.url] : []
-			),
-		),
-	];
-	let outstanding = progress.tasks.flatMap(task => task.state === "completed" ? [] : [task.id]);
-	// With no pull request yet, only a blocker makes it live, so an edit that answers it retries.
-	if (
-		outstanding.length === 0
-		|| pullRequests.length === 0 && !progress.tasks.some(task => task.state === "blocked")
-	) return;
-	let result = transition({
-		graph: plan.graph,
-		execution: run,
-		lifecycle: plan.lifecycle,
-	}, {
-		kind: "request_revision",
-		runId: run.id,
-		reason: "The build stopped with outstanding tasks. Later edits resume them.",
-		idempotencyKey: `${run.id}:live-stop`,
-	});
-	if (result.kind !== "accepted") return;
-	let archived = result.state.lifecycle.history.at(-1);
-	if (archived?.run.id !== run.id) return;
-	archived.live = true;
-	plan.graph = result.state.graph;
-	plan.execution = result.state.execution;
-	plan.lifecycle = result.state.lifecycle;
-	plan.live = {
-		buildId: build.id,
-		user: build.user,
-		repositoryId: build.repositoryId,
-		checkout: structuredClone(build.checkout),
-		baseRevision: plan.revision,
-		baseSource: source(plan),
-		pullRequests,
-		outstanding,
-	};
 }
 
 /**
@@ -925,7 +999,7 @@ export let rebuildReportSchema = z.object({
 }).strict();
 export type RebuildReport = z.infer<typeof rebuildReportSchema>;
 
-/** Completed tasks of every live run, in delivery order. */
+/** Completed tasks of the build a document is built from and its rebuilds, in delivery order. */
 function liveTasks(plan: Plan) {
 	if (!plan.graph) return [];
 	let graph = plan.graph;
@@ -933,7 +1007,8 @@ function liveTasks(plan: Plan) {
 	return plan.lifecycle.history.flatMap((archived, index) => {
 		let version = graph.versions.find(item => item.number === archived.run.graphVersion);
 		let progress = projected[index]?.progress.tasks ?? [];
-		if (!archived.live || !version) return [];
+		// The delivered build the document is built from, and each rebuild since.
+		if (!archived.live && archived.run.id !== plan.live?.buildId || !version) return [];
 		return progress.flatMap(item => {
 			let task = version.definition.tasks.find(task => task.id === item.id);
 			return item.state === "completed" && task
@@ -1094,8 +1169,7 @@ export function reportRebuild(
 			latest.state = "superseded";
 			// A rebuild's tasks are approved and completed by the coding agent's report alone, with no
 			// separate graph review. The approval is the person's: pressing Build (or Retry) on a built
-			// document without LIVE_BUILD, or, under LIVE_BUILD, the press of Build plan that made the
-			// document live and so asked for its later edits to build when editing settles.
+			// document.
 			// The version describes the sealed target it built, not edits made while it ran.
 			graph.versions.push({
 				number,
@@ -1194,7 +1268,7 @@ export function reportRebuild(
 				...implementationLifecycle({ graph, execution: plan.execution, lifecycle }),
 			});
 		}
-		plan.persistence.onBuildStopped?.(plan.id);
+		plan.persistence.onBuildStopped?.(plan.id, build.id);
 		return { kind: "accepted" };
 	});
 }
@@ -1213,8 +1287,7 @@ function changeCount(plan: Plan, base: string, current: string): number {
 /** What the browser needs to show whether a living document matches its pull requests. */
 export function liveSnapshot(
 	plan: Plan,
-	connections: Connection[],
-	/** Only the builder sees their checkout, connection and whether their agent is online. */
+	/** Only the builder sees their checkout and connection. */
 	viewer: string,
 ): LiveSnapshot | undefined {
 	let live = plan.live;
@@ -1252,14 +1325,7 @@ export function liveSnapshot(
 		...(rebuild ? { rebuild } : {}),
 		outOfSync: current !== baseSource,
 		changes: current === baseSource ? 0 : changeCount(plan, baseSource, current),
-		...(builder
-			? {
-				checkout: structuredClone(checkout),
-				builderConnected: connections.some(connection =>
-					connection.owner === live.user && serves(connection, live.repositoryId)
-				),
-			}
-			: {}),
+		...(builder ? { checkout: structuredClone(checkout) } : {}),
 	};
 }
 

@@ -10,6 +10,9 @@ export type SummaryCoordinatorOptions = {
 	completed?: (job: JobView) => Promise<void>;
 };
 
+/** How many revisions' causes are kept, newest last. */
+const MAX_CAUSES = 1_000;
+
 type Pending = {
 	target: DocumentTarget;
 	cancel: () => void;
@@ -23,6 +26,11 @@ export class DocumentSummaryCoordinator {
 	#chains = new Map<string, Promise<void>>();
 	#inflight = new Set<Promise<void>>();
 	#suspended = new Set<string>();
+	/**
+	 * Who caused each revision scheduled, by document and revision, nobody (null) included: its
+	 * description is theirs.
+	 */
+	#causes = new Map<string, string | null>();
 	#closed = false;
 
 	constructor(options: SummaryCoordinatorOptions) {
@@ -33,7 +41,28 @@ export class DocumentSummaryCoordinator {
 		}
 	}
 
+	/**
+	 * Who caused revision `revision` of a document, as a commit this process scheduled said: whose
+	 * AI accounts its description is written on, null for nobody. Undefined for one this process
+	 * never heard of.
+	 */
+	causeOf(channelId: string, revision: number): string | null | undefined {
+		return this.#causes.get(`${channelId}\n${revision}`);
+	}
+
+	#remember(target: DocumentTarget): void {
+		if (target.cause === undefined) return;
+		let key = `${target.channelId}\n${target.revision}`;
+		this.#causes.delete(key);
+		this.#causes.set(key, target.cause);
+		for (let oldest of this.#causes.keys()) {
+			if (this.#causes.size <= MAX_CAUSES) break;
+			this.#causes.delete(oldest);
+		}
+	}
+
 	schedule(target: DocumentTarget): void {
+		this.#remember(target);
 		if (this.#closed || this.#suspended.has(target.channelId)) return;
 		let previous = this.#pending.get(target.channelId);
 		if (
@@ -73,12 +102,16 @@ export class DocumentSummaryCoordinator {
 	}
 
 	async enqueueNow(target: DocumentTarget): Promise<void> {
+		this.#remember(target);
 		if (this.#closed || this.#suspended.has(target.channelId)) return;
 		let previous = this.#chains.get(target.channelId) ?? Promise.resolve();
 		let operation = previous.then(async () => {
 			if (this.#suspended.has(target.channelId)) return;
 			let current = await this.#options.current(target.channelId);
 			if (!current) return;
+			let cause = current.cause !== undefined
+				? current.cause
+				: this.causeOf(current.channelId, current.revision);
 			let result = await this.#options.service.enqueueScheduler({
 				channelId: current.channelId,
 				type: "document-summary",
@@ -90,6 +123,9 @@ export class DocumentSummaryCoordinator {
 					generatorVersion: 1,
 					output: "description",
 				},
+				// Nobody (null) is said too, so no one is guessed for a revision nobody caused, nor for one
+				// whose cause this process never heard (it restarted before the job was queued).
+				payerId: cause ?? null,
 			});
 			if (result.job.state === "completed") await this.#options.completed?.(result.job);
 		});

@@ -1,12 +1,19 @@
 import { afterEach, expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 
 import { ActiveOwnerBindings } from "../agent/active-owner";
 import { createPlannerAgent } from "../harness/agents";
 import { createRemoteAdapter } from "../harness/remote/adapter";
+import { refusal } from "@chopin/protocol/reasons";
 import {
-	disconnectedMessage,
-	notAttachedMessage,
+	answerBy,
+	askOnce,
+	notAttachedRefusal,
+	PlannerAsks,
 	PlannerAttachments,
+	RequestWait,
+	startingRefusal,
+	untilAnswer,
 } from "../harness/remote/attachments";
 import { openPlannerSession } from "../harness/session";
 import * as Plan from "../plan/service";
@@ -18,13 +25,10 @@ import {
 	holdingProxy,
 	linkAuth,
 	linkServer,
-	machineToken,
 	MEMBER_TOKEN,
 	RIVAL_TOKEN,
 	scriptedPlanner,
 } from "../testing/agent-link";
-import { Machines } from "../auth/machines";
-import { MachinePlanners } from "../harness/remote/machine-planners";
 import { tool } from "ai";
 import { GITHUB_TOOL_SCHEMAS } from "../harness/github-tools";
 import { AgentRefused, connectAgent } from "@chopin/agent-link/client";
@@ -32,15 +36,18 @@ import { GitHubError } from "../github/client";
 import { laterTimers } from "../testing/decisions";
 import { expectPlainStatusLines } from "../testing/plain-words";
 import * as Chat from "./service";
+import * as Threads from "./threads";
 import { ReferenceService } from "./references";
 import { sessionContextOf } from "./session-context";
 import { plannerCommands } from "../harness/harnesses";
 import { attachedLink } from "../harness/remote/registry";
+import { finishTurns } from "../handover/turns";
 import * as Question from "@chopin/question";
 import { answerTurns, plannerToActOn } from "../questions/answer-turns";
 import * as Questions from "../questions/service";
 import * as Store from "../questions/store";
 import { member } from "../questions/text-response.test-fixtures";
+import { holdsMachineMay } from "../testing/machine-may";
 
 import type { Server } from "bun";
 import type { Chat as Wire } from "@chopin/protocol";
@@ -100,7 +107,7 @@ async function remoteRoom(graceMs?: number, operationMs?: number) {
 			await server.attachments.confirmed(channel.id)
 				? undefined
 				: server.attachments.unavailable(channel.id)
-					?? notAttachedMessage(url, "octo-org/score"),
+					?? notAttachedRefusal(url, "octo-org/score"),
 		activeOwner: () => owners.resolve(channel.id),
 		persist: () => Plan.persist(plan),
 		openPlannerSession: (binding, options) =>
@@ -192,8 +199,9 @@ test("with no attached Planner, @chopin and invoke_planner are refused with how 
 		saves++;
 		await persist(chat);
 	};
-	let message = "Connect a machine to get a reply. Connect an agent client to "
-		+ `${room.url} over the agent connection from a session in a checkout of octo-org/score.`;
+	let message =
+		"This session has no agent client yet, so this message wasn't sent. Connect an agent "
+		+ `client to ${room.url} over the agent connection, from a checkout of octo-org/score.`;
 
 	expect(await room.send("@chopin draft the plan")).toMatchObject({
 		kind: "session:error",
@@ -229,8 +237,9 @@ test("a message to a machine whose link dropped is refused saying it was not sen
 	expect(refused).toMatchObject({
 		kind: "session:error",
 		code: "planner-not-attached",
-		message: "@member's machine is offline, so this message wasn't sent. "
-			+ "Send it again when it's back.",
+		reason: "offline",
+		message: "This session's machine is offline, so this message wasn't sent. "
+			+ "Send it again once it's back.",
 	});
 	expect(String(refused?.message)).not.toMatch(/kept|picks up/);
 	// The machine's own work is another matter: it is kept, and the refusal does not touch it.
@@ -246,19 +255,22 @@ test("a message sent in the hand-over window before the machine resumes is refus
 	let member = await attach(server.url, channel.id, scriptedPlanner().handlers);
 	cleanups.push(() => member.detach());
 	let rows = server.attachments.freeze(GRACE_MS);
-	let next = new PlannerAttachments(context.auth as never, GRACE_MS);
+	let next = new PlannerAttachments(context.auth as never, GRACE_MS, {
+		machineMay: holdsMachineMay(context.auth.storage),
+	});
 	cleanups.push(() => next.close());
 	await next.restore(rows.map(row => ({ ...row, fencing: 1 })));
 	context.plannerNotAttached = async () =>
 		await next.confirmed(channel.id)
 			? undefined
-			: next.unavailable(channel.id) ?? disconnectedMessage(next.holder(channel.id));
+			: next.unavailable(channel.id) ?? refusal("offline");
 	expect(next.status(channel.id)).toEqual({ state: "attached", login: "member" });
 	let refused = await room.send("@chopin outline the plan");
 	expect(refused).toMatchObject({
 		kind: "session:error",
 		code: "planner-not-attached",
-		message: "Still connecting to @member's machine, so this message wasn't sent. "
+		reason: "reconnecting",
+		message: "This session is reconnecting to its machine, so this message wasn't sent. "
 			+ "Send it again in a moment.",
 	});
 	expect(context.chat.entries).toEqual([]);
@@ -314,8 +326,9 @@ test("once the attached Planner's owner sign-in expires, @chopin is refused with
 	expect(await room.send("@chopin draft the plan")).toMatchObject({
 		kind: "session:error",
 		code: "planner-not-attached",
-		message: "Connect a machine to get a reply. Connect an agent client to "
-			+ `${room.url} over the agent connection from a session in a checkout of octo-org/score.`,
+		reason: "no-client",
+		message: "This session has no agent client yet, so this message wasn't sent. Connect an "
+			+ `agent client to ${room.url} over the agent connection, from a checkout of octo-org/score.`,
 	});
 	expect(context.chat.entries).toEqual([]);
 	expect(context.chat.waiting).toEqual([]);
@@ -409,6 +422,302 @@ test("@chopin and invoke_planner wait for a Planner that is starting, then run o
 	// A message to the room never waits for the Planner.
 	expect(await room.send("Just talking", "room")).toMatchObject({ kind: "chat:send" });
 	expect(started).toBe(2);
+});
+
+test("within the bound, @chopin waits in line for the Planner a machine is starting, and invoke_planner is refused as still starting, when it never attaches", async () => {
+	let room = await remoteRoom();
+	let { context } = room;
+	// A machine is starting the document's Planner, as the pool says, and it never attaches. The
+	// bound is a test's, so the wait it allows is short.
+	let bound = 200;
+	context.plannerStarting = async () => {
+		await untilAnswer(
+			room.server.attachments,
+			room.channel.id,
+			async () => true,
+			answerBy(performance.now(), bound),
+		);
+	};
+	context.plannerNotAttached = async () => startingRefusal();
+
+	let start = performance.now();
+	// A message to the Planner asked for the machine: it is kept, and waits for it (`Queued.machine`).
+	let kept = await room.send("@chopin draft the plan");
+	let sent = performance.now() - start;
+	expect(kept).toMatchObject({ kind: "chat:send" });
+	start = performance.now();
+	expect(await Chat.invoke(context, RIVAL, "Run the review")).toBe("planner-not-attached");
+	let invoked = performance.now() - start;
+	for (let waited of [sent, invoked]) {
+		expect(waited).toBeGreaterThanOrEqual(bound - 20);
+		expect(waited).toBeLessThan(bound + 800);
+	}
+	expect(context.chat.entries.map(entry => entry.queued?.machine)).toEqual([true]);
+});
+
+test("time a Planner request spent before it asked counts against its bound", async () => {
+	let room = await remoteRoom();
+	// It began 180 ms ago, of a 200 ms bound: only what is left is waited.
+	let start = performance.now();
+	await untilAnswer(
+		room.server.attachments,
+		room.channel.id,
+		async () => true,
+		answerBy(performance.now() - 180, 200),
+	);
+	expect(performance.now() - start).toBeLessThan(150);
+	// Already past it: nothing is waited at all.
+	start = performance.now();
+	await untilAnswer(
+		room.server.attachments,
+		room.channel.id,
+		async () => true,
+		answerBy(performance.now() - 500, 200),
+	);
+	expect(performance.now() - start).toBeLessThan(50);
+});
+
+test("a Planner request is let go at its bound even when asking for the Planner itself does not answer", async () => {
+	let room = await remoteRoom();
+	// The pool's reads that asking makes hang: the request still goes on at its bound.
+	let start = performance.now();
+	await untilAnswer(
+		room.server.attachments,
+		room.channel.id,
+		() => new Promise<boolean>(() => {}),
+		answerBy(performance.now(), 150),
+	);
+	let waited = performance.now() - start;
+	expect(waited).toBeGreaterThanOrEqual(130);
+	expect(waited).toBeLessThan(1_000);
+});
+
+test("a Planner request whose wait ran out is answered at once, without waiting on the lookups that would word a refusal: @chopin waits in line, and invoke_planner is refused", async () => {
+	let room = await remoteRoom();
+	let { context } = room;
+	let bound = 150;
+	// Asking for the Planner hangs, and so do the lookups a refusal would read.
+	let stalled = () => new Promise<never>(() => {});
+	let request = () => {
+		let wait = new RequestWait();
+		context.plannerStarting = () =>
+			wait.starting(() =>
+				untilAnswer(
+					room.server.attachments,
+					room.channel.id,
+					stalled,
+					answerBy(performance.now(), bound),
+				)
+			);
+		context.plannerNotAttached = () =>
+			wait.refusal(room.server.attachments, room.channel.id, stalled);
+	};
+
+	request();
+	let start = performance.now();
+	expect(await room.send("@chopin draft the plan")).toMatchObject({ kind: "chat:send" });
+	let sent = performance.now() - start;
+	request();
+	start = performance.now();
+	expect(await Chat.invoke(context, RIVAL, "Run the review")).toBe("planner-not-attached");
+	let invoked = performance.now() - start;
+	for (let waited of [sent, invoked]) {
+		expect(waited).toBeGreaterThanOrEqual(bound - 20);
+		expect(waited).toBeLessThan(bound + 800);
+	}
+	expect(context.chat.entries.map(entry => entry.queued?.machine)).toEqual([true]);
+});
+
+test("one ask of a document's Planner runs at a time: requests that time out while it is held join it instead of starting another", async () => {
+	let room = await remoteRoom();
+	let asks = new PlannerAsks();
+	let started = 0;
+	let held = Promise.withResolvers<boolean>();
+	let ask = () => {
+		started++;
+		return held.promise;
+	};
+	let request = () =>
+		untilAnswer(
+			room.server.attachments,
+			room.channel.id,
+			signal => asks.ask(room.channel.id, ask, signal),
+			answerBy(performance.now(), 50),
+		);
+	// Three requests, each let go at its bound while the first ask is still held.
+	expect(await request()).toBe(false);
+	expect(await request()).toBe(false);
+	expect(await request()).toBe(false);
+	expect(started).toBe(1);
+	// Once it settles, the next request asks again.
+	held.resolve(false);
+	await Bun.sleep(0);
+	expect(await request()).toBe(true);
+	expect(started).toBe(2);
+});
+
+test("a message whose starting Planner never attaches within its bound is answered at once through Chat, and waits in line for it", async () => {
+	let room = await remoteRoom();
+	let { context } = room;
+	let bound = 150;
+	let wait = new RequestWait();
+	// A machine is starting it, as asking says at once, and it never attaches; the lookups that would
+	// word the refusal hang.
+	context.plannerStarting = () =>
+		wait.starting(() =>
+			untilAnswer(
+				room.server.attachments,
+				room.channel.id,
+				async () => true,
+				answerBy(performance.now(), bound),
+			)
+		);
+	context.plannerNotAttached = () =>
+		wait.refusal(room.server.attachments, room.channel.id, () => new Promise<never>(() => {}));
+	let start = performance.now();
+	expect(await room.send("@chopin draft the plan")).toMatchObject({ kind: "chat:send" });
+	expect(performance.now() - start).toBeLessThan(bound + 800);
+	expect(context.chat.entries.map(entry => entry.queued?.machine)).toEqual([true]);
+});
+
+test("a request whose bound is already spent still asks for its Planner, and waits for none of it", async () => {
+	let room = await remoteRoom();
+	let asks = new PlannerAsks();
+	let started = 0;
+	let start = performance.now();
+	expect(
+		await untilAnswer(
+			room.server.attachments,
+			room.channel.id,
+			signal =>
+				asks.ask("doc", async () => {
+					started++;
+					return true;
+				}, signal),
+			answerBy(performance.now() - 500, 200),
+		),
+	).toBe(false);
+	expect(performance.now() - start).toBeLessThan(50);
+	expect(started).toBe(1);
+	// Ran out too when asking says no machine is starting it: nothing more is looked up for it.
+	expect(
+		await untilAnswer(
+			room.server.attachments,
+			room.channel.id,
+			signal => asks.ask("doc", async () => false, signal),
+			answerBy(performance.now() - 500, 200),
+		),
+	).toBe(false);
+});
+
+test("an ask that fails answers its requests at once, as if no machine were starting the Planner", async () => {
+	let room = await remoteRoom();
+	let asks = new PlannerAsks();
+	let start = performance.now();
+	expect(
+		await untilAnswer(
+			room.server.attachments,
+			room.channel.id,
+			signal =>
+				asks.ask("doc", async () => {
+					throw new Error("the database is not there");
+				}, signal),
+			answerBy(performance.now(), 10_000),
+		),
+	).toBe(true);
+	expect(performance.now() - start).toBeLessThan(1_000);
+});
+
+test("a request whose asking answers only once its bound is spent ran out, and looks nothing up", async () => {
+	let wait = new RequestWait();
+	// Answered before the bound's timer fires, but after the bound.
+	await wait.asking(async () => true, answerBy(performance.now() - 500, 200));
+	let looked = false;
+	let answer = await wait.refusal(
+		{ attached: () => false, unavailable: () => undefined },
+		"doc",
+		async () => {
+			looked = true;
+			return undefined;
+		},
+	);
+	expect(looked).toBe(false);
+	expect(answer).toMatchObject({ reason: "still-starting" });
+});
+
+test("a request that ran out waiting for its Planner, which attached meanwhile, is answered by the lookups", async () => {
+	let wait = new RequestWait();
+	await wait.starting(async () => false);
+	let looked = false;
+	let answer = await wait.refusal(
+		{ attached: () => true, unavailable: () => undefined },
+		"doc",
+		async () => {
+			looked = true;
+			return undefined;
+		},
+	);
+	expect(looked).toBe(true);
+	expect(answer).toBeUndefined();
+});
+
+test("a request that did not run out is refused with the reason the lookups give, such as no machine", async () => {
+	let attachments = { attached: () => false, unavailable: () => refusal("reconnecting") };
+	let diagnose = async () => refusal("no-machine");
+	let waited = new RequestWait();
+	await waited.starting(async () => true);
+	expect(await waited.refusal(attachments, "doc", diagnose)).toMatchObject({
+		reason: "no-machine",
+	});
+	// Nor did one that never waited.
+	expect(await new RequestWait().refusal(attachments, "doc", diagnose)).toMatchObject({
+		reason: "no-machine",
+	});
+	// Nor one that only asked, in time.
+	let asked = new RequestWait();
+	await asked.asking(async () => true, answerBy(performance.now(), 10_000));
+	expect(await asked.refusal(attachments, "doc", diagnose)).toMatchObject({ reason: "no-machine" });
+});
+
+test("asking for a Planner that is there, or back from a restart, records the ask and starts nothing", async () => {
+	for (
+		let attachments of [
+			{ attached: () => true, reconnecting: () => false, resumed: async () => true },
+			{ attached: () => false, reconnecting: () => true, resumed: async () => true },
+		]
+	) {
+		let asked = 0;
+		let started = 0;
+		let starting = await askOnce(attachments, "doc", async () => void asked++, async () => {
+			started++;
+			return true;
+		});
+		expect([starting, asked, started]).toEqual([false, 1, 0]);
+	}
+});
+
+test("an explicit Retry, or another person's request, is asked on its own instead of joining another's", async () => {
+	let asks = new PlannerAsks();
+	let started: string[] = [];
+	let held = Promise.withResolvers<boolean>();
+	let ask = (key: string) =>
+		asks.ask(key, () => {
+			started.push(key);
+			return held.promise;
+		});
+	let pending = [
+		ask("doc\nchat-send\nU_ana"),
+		ask("doc\nchat-send\nU_ana"),
+		ask("doc\nchat-retry\nU_ana"),
+		ask("doc\nchat-send\nU_bo"),
+	];
+	expect(started).toEqual([
+		"doc\nchat-send\nU_ana",
+		"doc\nchat-retry\nU_ana",
+		"doc\nchat-send\nU_bo",
+	]);
+	held.resolve(true);
+	expect(await Promise.all(pending)).toEqual([true, true, true, true]);
 });
 
 test("saving a decision the Planner left open starts one turn on the attached Planner carrying the answer", async () => {
@@ -761,7 +1070,7 @@ test("a dropped link's open question stays open and answerable for as long as it
 	}
 	// Nobody else can take the Planner while its account's client may return.
 	expect(await Chat.invoke(context, RIVAL, "Anything?")).toBe("planner-not-attached");
-	expect(await context.plannerNotAttached!()).toContain("machine is offline");
+	expect(await context.plannerNotAttached!()).toMatchObject({ reason: "offline" });
 
 	lines = down.said();
 	await down.reconnect();
@@ -817,9 +1126,11 @@ test("a dropped link's grace period only leases ownership: a Stop that ends a qu
 	expect(down.said().at(-1)).toBe("@rival stopped chopin and withdrew its open question.");
 	await until(() => server.attachments.status(down.channel.id).state === "held");
 	// The machine stepped away: a message to it is refused as one to a machine that is offline.
-	expect(await context.plannerNotAttached!()).toBe(
-		"@member's machine is offline, so this message wasn't sent. Send it again when it's back.",
-	);
+	expect(await context.plannerNotAttached!()).toEqual({
+		reason: "offline",
+		message: "This session's machine is offline, so this message wasn't sent. Send it again once "
+			+ "it's back.",
+	});
 	await clock.pass(GRACE_MS - 1);
 	expect(server.attachments.status(down.channel.id)).toMatchObject({ state: "held" });
 	await clock.pass(1);
@@ -883,6 +1194,14 @@ test("a Stop pressed while the attached Planner's link is down withdraws a quest
 	expect(said().at(-1)).toBe("@rival stopped chopin and withdrew its open question.");
 	expect(context.chat.retained).toBeUndefined();
 	await until(() => context.plan.records.get(id)?.status === "cancelled");
+	// Saved as it is said: no turn is running whose saves would carry it.
+	let loaded = await down.storage.collaboration.load(down.channel.id, new Date());
+	let saved = (loaded?.sidecar ?? loaded?.snapshot?.sidecar) as {
+		transcript: Array<{ text: string }>;
+	};
+	expect(saved.transcript.at(-1)?.text).toBe(
+		"@rival stopped chopin and withdrew its open question.",
+	);
 
 	await down.reconnect();
 	expect(await down.asked()).toMatchObject({ status: "cancelled" });
@@ -1043,7 +1362,7 @@ test("a drop in the middle of a reply keeps the question, and Chat does not invi
 	expect(context.plan.records.get(id)?.status).toBe("open");
 	expect(down.said().some(text => /try again/i.test(text))).toBe(false);
 	expect(down.said()).toContain(
-		"The machine's connection dropped during this reply. Its open questions are kept; ask again once it has reconnected.",
+		"This session's machine disconnected during this reply. Its open questions are kept, and whoever sent the message can retry it once the machine is back.",
 	);
 });
 
@@ -1431,7 +1750,8 @@ test("a Stop while an attached Planner's image is uploading waits for it, keeps 
 	let holders = context.chat.entries.filter(entry => entry.images);
 	expect(holders.map(entry => ({
 		author: entry.author,
-		tools: entry.tools?.map(tool => [tool.name, tool.result]),
+		// The image the Stop let finish was stored, and its line says so ahead of its result.
+		tools: entry.tools?.map(tool => [tool.name, tool.status, tool.result?.split("\n")[0]]),
 		images: entry.images?.map(({ alt, width, height, generated }) => ({
 			alt,
 			width,
@@ -1441,15 +1761,16 @@ test("a Stop while an attached Planner's image is uploading waits for it, keeps 
 	}))).toEqual([
 		{
 			author: { kind: "agent" },
-			tools: [["upload_plan_image", "Turn stopped."]],
+			tools: [["upload_plan_image", "done", "Applied before @rival stopped the turn."]],
 			images: [{ alt: "Stopped mid-upload", width: 40, height: 30, generated: true }],
 		},
 		{
 			author: { kind: "agent" },
-			tools: [["draw", "Drew it\n1 image"]],
+			tools: [["draw", "done", "Drew it"]],
 			images: [{ alt: "Ground floor", width: 800, height: 600, generated: true }],
 		},
 	]);
+	expect(holders[1]?.tools?.[0]?.result).toBe("Drew it\n1 image");
 	let stopped = context.chat.entries.findIndex(entry => entry.text === "@rival stopped the turn.");
 	let next = context.chat.entries.findIndex(entry => entry.text.includes("draw it"));
 	expect(context.chat.entries.indexOf(holders[0]!)).toBeLessThan(stopped);
@@ -1540,6 +1861,176 @@ test("a turn that ends while its tool's image is still being stored waits for it
 	]);
 	expect(saved()).toEqual(holders.map(entry => [entry.id, entry.images!.map(item => item.alt)]));
 });
+
+test("a host tool whose input streamed under the model's own id and was called under the client's is one tool line, done with the edit it applied", async () => {
+	let room = await remoteRoom();
+	let { context } = room;
+	let client = await attach(
+		room.server.url,
+		room.channel.id,
+		scriptedPlanner({
+			async turn(turn) {
+				let input = JSON.stringify({
+					revision: context.plan.revision,
+					operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
+				});
+				turn.emit({ type: "tool-input-start", id: "toolu_model_1", toolName: "edit_plan" });
+				turn.emit({ type: "tool-input-delta", id: "toolu_model_1", delta: input });
+				turn.emit({ type: "tool-input-end", id: "toolu_model_1" });
+				await turn.callHostTool("edit_plan", JSON.parse(input));
+				finishTurn(turn);
+			},
+		}).handlers,
+	);
+	cleanups.push(() => client.detach());
+
+	expect(await room.send("@chopin write it")).toMatchObject({ kind: "chat:send" });
+	await context.chat.running;
+
+	expect(Plan.source(context.plan)).toContain("Applied once.");
+	let tools = context.chat.entries.flatMap(entry => entry.tools ?? []);
+	expect(tools.map(tool => [tool.name, tool.status, tool.args !== undefined])).toEqual([
+		["edit_plan", "done", true],
+	]);
+	expect(tools[0]?.result).toContain('"ok": true');
+});
+
+test("a restart that cuts a turn off while its edit's input is still streaming says the edit was not applied, and why", async () => {
+	let room = await remoteRoom();
+	let { context } = room;
+	let streaming = Promise.withResolvers<void>();
+	let client = await attach(
+		room.server.url,
+		room.channel.id,
+		scriptedPlanner({
+			async turn(turn) {
+				turn.emit({ type: "tool-input-start", id: "toolu_model_1", toolName: "edit_plan" });
+				turn.emit({ type: "tool-input-delta", id: "toolu_model_1", delta: '{"revision":' });
+				streaming.resolve();
+				await new Promise(resolve =>
+					turn.signal.addEventListener("abort", resolve, { once: true })
+				);
+			},
+		}).handlers,
+	);
+	cleanups.push(() => client.detach());
+
+	expect(await room.send("@chopin write it")).toMatchObject({ kind: "chat:send" });
+	await streaming.promise;
+	await until(() => context.chat.entries.some(entry => entry.tools?.length));
+	let before = Plan.source(context.plan);
+	Chat.interrupt(context.chat, chopinWords("A restart interrupted this reply."));
+	await context.chat.running;
+
+	expect(Plan.source(context.plan)).toBe(before);
+	expect(
+		context.chat.entries.flatMap(entry => entry.tools ?? []).map(tool => [
+			tool.name,
+			tool.status,
+			tool.result,
+		]),
+	).toEqual([[
+		"edit_plan",
+		"failed",
+		"Not applied: a restart interrupted the turn before the call was made.",
+	]]);
+});
+
+test("a client that ends its turn before its own tool reports says so on that tool's line", async () => {
+	let room = await remoteRoom();
+	let { context } = room;
+	let client = await attach(
+		room.server.url,
+		room.channel.id,
+		scriptedPlanner({
+			async turn(turn) {
+				turn.offerTools(["codemode"]);
+				turn.emit({
+					type: "tool-call",
+					toolCallId: "code-1",
+					toolName: "codemode",
+					input: "{}",
+					providerExecuted: true,
+				});
+				finishTurn(turn);
+			},
+		}).handlers,
+	);
+	cleanups.push(() => client.detach());
+
+	expect(await room.send("@chopin run it")).toMatchObject({ kind: "chat:send" });
+	await context.chat.running;
+
+	expect(
+		context.chat.entries.flatMap(entry => entry.tools ?? []).map(tool => [
+			tool.name,
+			tool.status,
+			tool.result,
+		]),
+	).toEqual([["codemode", "failed", "No result: the turn ended before this call reported one."]]);
+});
+
+for (
+	let [how, note] of [
+		["a Stop", "Applied before @rival stopped the turn."],
+		["a restart", "Applied before a restart interrupted the turn."],
+		// The turn is not stopped when the edit reports: its link went first, and the edit stands.
+		["its link dropping", undefined],
+	] as const
+) {
+	test(`${how} while an attached Planner's edit is on its way to the room lets the edit apply whole, and its line says it did`, async () => {
+		let room = await remoteRoom();
+		let { context, server, storage } = room;
+		let armed = false;
+		let holding = Promise.withResolvers<void>();
+		let gate = Promise.withResolvers<void>();
+		// `edit_plan` reads where the document lives before it takes the room.
+		let earlier = storage.channels.earlierSlugs.bind(storage.channels);
+		storage.channels.earlierSlugs = async id => {
+			if (armed) {
+				armed = false;
+				holding.resolve();
+				await gate.promise;
+			}
+			return earlier(id);
+		};
+		let client = await attach(
+			room.server.url,
+			room.channel.id,
+			scriptedPlanner({
+				async turn(turn) {
+					armed = true;
+					void turn.callHostTool("edit_plan", {
+						revision: context.plan.revision,
+						operations: [{ op: "replace_root", source: "# Plan\n\nAfter, whole.\n" }],
+					});
+					await new Promise(resolve =>
+						turn.signal.addEventListener("abort", resolve, { once: true })
+					);
+				},
+			}).handlers,
+		);
+		cleanups.push(() => client.detach());
+
+		expect(await room.send("@chopin write it")).toMatchObject({ kind: "chat:send" });
+		await holding.promise;
+		let running = context.chat.running;
+		if (how === "a Stop") await Chat.abort(context, room.ws);
+		else if (how === "a restart") {
+			Chat.interrupt(context.chat, chopinWords("A restart interrupted this reply."));
+		} else for (let socket of server.sockets) socket.close(1001, "network failed");
+		await Bun.sleep(20);
+		gate.resolve();
+		await running;
+
+		expect(Plan.source(context.plan)).toContain("After, whole.");
+		let line = context.chat.entries.flatMap(entry => entry.tools ?? [])
+			.find(tool => tool.name === "edit_plan");
+		expect(line?.status).toBe("done");
+		if (note) expect(line?.result?.split("\n")[0]).toBe(note);
+		expect(line?.result).toContain('"ok": true');
+	});
+}
 
 test("a remote client that reuses a tool call id in a later turn keeps each turn's image and tool result on that turn's message", async () => {
 	let room = await remoteRoom();
@@ -1846,24 +2337,27 @@ test("a message sent while the attached Planner's turn waits on its open decisio
 	expect(room.failures()).toEqual([]);
 });
 
-test("a client that takes no message mid-turn refuses one sent while its turn waits on an open decision, saving nothing, and once the decision is answered the next message starts a turn", async () => {
+test("a client that takes no message mid-turn keeps one sent while its turn waits on an open decision in line, and once the decision is answered and the turn ends, it starts a turn of its own", async () => {
 	let room = await decidingPlanner({ steers: false });
 	let { context } = room;
 	await room.send("@chopin which store?");
 	let id = await room.decision();
 
-	expect(await room.send("@chopin also cover the rollback")).toMatchObject({
-		kind: "session:error",
-		code: "planner-busy",
-		message: "chopin can't take messages while it works on this machine. Stop it to ask now.",
-	});
-	expect(room.said()).toEqual(["which store?"]);
+	expect(await room.send("@chopin also cover the rollback")).toMatchObject({ kind: "chat:send" });
+	expect(room.said()).toEqual(["which store?", "also cover the rollback"]);
+	expect(context.chat.queue.map(item => item.text)).toEqual(["also cover the rollback"]);
+	expect(context.chat.entries[1]!.queued).toEqual({ rev: 1, position: 1 });
 
 	await answerChoice(context, id, 0);
-	await until(() => !context.chat.busy);
-	expect(room.said()).toEqual(["which store?", "Going with Postgres."]);
-	expect(await room.send("@chopin also cover the rollback")).toMatchObject({ kind: "chat:send" });
 	await until(() => !context.chat.busy && room.said().at(-1) === "Done.");
+	expect(room.said()).toEqual([
+		"which store?",
+		"also cover the rollback",
+		"Going with Postgres.",
+		"Done.",
+	]);
+	expect(context.chat.entries[1]!.queued).toMatchObject({ started: expect.any(Number) });
+	expect(room.said().some(text => /did not read/.test(text))).toBe(false);
 	expect(room.failures()).toEqual([]);
 });
 
@@ -1999,38 +2493,46 @@ async function waitingPlanner(steers: boolean) {
 
 for (let steers of [true, false]) {
 	let client = steers ? "a client that takes messages mid-turn" : "a client that takes none";
-	test(`while ${client} waits on its open decision, a message ends in a stated state, the answer reaches the turn, and the next message is not held`, async () => {
-		let room = await waitingPlanner(steers);
-		let { context } = room;
-		expect(await room.send("@chopin which store?")).toMatchObject({ kind: "chat:send" });
-		let id = await room.decision();
+	test(
+		`while ${client} waits on its open decision, a message is kept at once, the answer reaches the turn, and the message is read ${
+			steers ? "by that turn" : "by a turn of its own after it"
+		}`,
+		async () => {
+			let room = await waitingPlanner(steers);
+			let { context } = room;
+			expect(await room.send("@chopin which store?")).toMatchObject({ kind: "chat:send" });
+			let id = await room.decision();
 
-		let first = await room.send("@chopin also cover the rollback");
-		if (steers) {
-			expect(first).toMatchObject({ kind: "chat:send" });
-			await until(() => room.steered.length === 1);
-			expect(room.steered[0]).toContain("also cover the rollback");
-		} else {
-			expect(first).toMatchObject({ kind: "session:error", code: "planner-busy" });
-			expect(room.said()).not.toContain("also cover the rollback");
-		}
+			expect(await room.send("@chopin also cover the rollback")).toMatchObject({
+				kind: "chat:send",
+			});
+			expect(room.said()).toContain("also cover the rollback");
+			if (steers) {
+				await until(() => room.steered.length === 1);
+				expect(room.steered[0]).toContain("also cover the rollback");
+			} else {
+				expect(context.chat.queue.map(item => item.text)).toEqual(["also cover the rollback"]);
+			}
 
-		await answerChoice(context, id, 0);
-		await until(() => room.answers.length === 1);
-		expect(room.answers[0]).toMatchObject({ status: "answered", value: true });
-		await until(() => !context.chat.busy);
+			await answerChoice(context, id, 0);
+			await until(() => room.answers.length === 1);
+			expect(room.answers[0]).toMatchObject({ status: "answered", value: true });
+			await until(() => !context.chat.busy);
+			let read = steers ? 1 : 2;
+			if (!steers) expect(room.script.turns[1]!.prompt).toContain("also cover the rollback");
 
-		expect(await room.send("@chopin and then?")).toMatchObject({ kind: "chat:send" });
-		await until(() => room.script.turns.length === 2);
-		expect(room.script.turns[1]!.prompt).toContain("and then?");
-		await until(() => !context.chat.busy);
-		expect(context.chat.entries.filter(entry => entry.turnFailure)).toEqual([]);
-	});
+			expect(await room.send("@chopin and then?")).toMatchObject({ kind: "chat:send" });
+			await until(() => room.script.turns.length === read + 1);
+			expect(room.script.turns[read]!.prompt).toContain("and then?");
+			await until(() => !context.chat.busy);
+			expect(context.chat.entries.filter(entry => entry.turnFailure)).toEqual([]);
+		},
+	);
 
 	test(
-		`while ${client} has not ended a stopped turn, a message is kept and starts the next turn, and the one after it is ${
-			steers ? "given to that turn" : "refused for good"
-		}, never held`,
+		`while ${client} has not ended a stopped turn, a message waits in line and starts the next turn, and one sent while that turn runs is ${
+			steers ? "given to it" : "kept in line and starts the turn after it"
+		}, never refused`,
 		async () => {
 			let room = await waitingPlanner(steers);
 			let { context } = room;
@@ -2040,18 +2542,18 @@ for (let steers of [true, false]) {
 			expect(context.chat.busy).toBe(true);
 
 			expect(await room.send("@chopin keep it short")).toMatchObject({ kind: "chat:send" });
-			let second = await room.send("@chopin and name an owner");
-			if (steers) expect(second).toMatchObject({ kind: "chat:send" });
-			else expect(second).toMatchObject({ kind: "session:error", code: "planner-starting" });
 			expect(room.script.turns).toHaveLength(1);
 
 			await until(() => room.script.turns.length === 2);
 			expect(room.script.turns[1]!.prompt).toContain("keep it short");
+			if (steers) await until(() => context.chat.steering !== undefined);
+			expect(await room.send("@chopin and name an owner")).toMatchObject({ kind: "chat:send" });
 			if (steers) {
 				await until(() => room.steered.length === 1);
 				expect(room.steered[0]).toContain("and name an owner");
 			} else {
-				expect(room.said()).not.toContain("and name an owner");
+				await until(() => room.script.turns.length === 3);
+				expect(room.script.turns[2]!.prompt).toContain("and name an owner");
 			}
 			await until(() => !context.chat.busy);
 			expect(room.said().some(text => /did not read/.test(text))).toBe(false);
@@ -2060,7 +2562,194 @@ for (let steers of [true, false]) {
 	);
 }
 
-test("an unplanned disconnect mid-turn with no open input-request keeps the Retry failure banner", async () => {
+/**
+ * An attached client, with or without `steer-turn`, whose every turn writes a line and then works
+ * until Chopin stops it or `finish()` ends it. Each turn records its prompt and whether the abort
+ * Chopin sent reached it. `instruct` sends an instruction as another document's orchestration does,
+ * from the rival, and says where Chat placed it.
+ */
+async function workingPlanner(steers: boolean) {
+	let room = await remoteRoom();
+	room.context.steers = () => attachedLink(room.channel.id)?.steers === true;
+	let turns: Array<{ prompt: string; aborted: boolean }> = [];
+	let steered: string[] = [];
+	let finishing: Array<() => void> = [];
+	let client = await attach(room.server.url, room.channel.id, {
+		async turn(turn) {
+			let seen = { prompt: turn.message.prompt, aborted: false };
+			turns.push(seen);
+			turn.emit({ type: "stream-start", modelId: "scripted" });
+			let id = crypto.randomUUID();
+			turn.emit({ type: "text-start", id });
+			turn.emit({ type: "text-delta", id, delta: `Working on turn ${turns.length}.` });
+			let finished = Promise.withResolvers<void>();
+			finishing.push(finished.resolve);
+			let aborted = new Promise<void>(resolve => {
+				if (turn.signal.aborted) resolve();
+				turn.signal.addEventListener("abort", () => resolve(), { once: true });
+			});
+			await Promise.race([finished.promise, aborted]);
+			if (turn.signal.aborted) return void (seen.aborted = true);
+			turn.emit({ type: "text-end", id });
+			finishTurn(turn);
+		},
+		...(steers
+			? { steer: (message: { prompt: string }) => void steered.push(message.prompt) }
+			: {}),
+	} as AgentHandlers);
+	cleanups.push(() => client.detach());
+	expect(attachedLink(room.channel.id)?.steers).toBe(steers);
+	let instruct = async (text: string, from = "Whole app") => {
+		let placed: Chat.Placed | undefined;
+		let code = await Chat.invoke(
+			room.context,
+			RIVAL,
+			text,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				entryId: crypto.randomUUID(),
+				orchestrated: { source: `doc:${from}`, from, interrupt: where => placed = where },
+			},
+		);
+		expect(code).toBeUndefined();
+		return placed!;
+	};
+	return {
+		...room,
+		turns,
+		steered,
+		instruct,
+		finish: () => finishing.at(-1)?.(),
+		said: () => room.context.chat.entries.map(entry => entry.text),
+	};
+}
+
+for (let steers of [false, true]) {
+	let client = steers ? "a client that takes messages mid-turn" : "a client that takes none";
+	test(`an orchestrated instruction stops a turn no person asked for on ${client}, the abort reaches the client, and the instruction starts next as its own turn`, async () => {
+		let room = await workingPlanner(steers);
+		let { context } = room;
+		let first = await room.instruct("Draft the plan.", "Launch plan");
+		expect(first).toMatchObject({ kind: "next", interrupted: false });
+		await until(() => room.turns.length === 1);
+		await until(() => room.said().includes("Working on turn 1."));
+
+		let second = await room.instruct("Add rate limiting.");
+		expect(second).toMatchObject({ kind: "next", interrupted: true });
+		expect(await (second as Extract<Chat.Placed, { kind: "next" }>).started).toBe(true);
+		await until(() => room.turns.length === 2);
+		expect(room.turns[0]!.aborted).toBe(true);
+		expect(room.turns[1]!.prompt).toContain("Add rate limiting.");
+		expect(room.steered).toEqual([]);
+		await until(() => room.said().includes("Working on turn 2."));
+		expect(room.said()).toEqual([
+			"Draft the plan.",
+			"Working on turn 1.",
+			"Add rate limiting.",
+			"@rival's instruction from Whole app stopped the turn.",
+			"Working on turn 2.",
+		]);
+		expect(context.chat.entries.filter(entry => entry.turnFailure)).toEqual([]);
+
+		room.finish();
+		await until(() => !context.chat.busy);
+		expect(room.turns).toHaveLength(2);
+		expect(room.turns[1]!.aborted).toBe(false);
+	});
+
+	test(`an orchestrated instruction never cuts short a person's own message on ${client}: it starts right after that turn ends`, async () => {
+		let room = await workingPlanner(steers);
+		let { context } = room;
+		expect(await room.send("@chopin plan the rollout")).toMatchObject({ kind: "chat:send" });
+		await until(() => room.turns.length === 1);
+
+		expect(await room.instruct("Add rate limiting.")).toEqual({ kind: "queued", behind: "rival" });
+		await Bun.sleep(50);
+		expect(room.turns).toHaveLength(1);
+		expect(room.turns[0]!.aborted).toBe(false);
+		expect(room.steered).toEqual([]);
+
+		room.finish();
+		await until(() => room.turns.length === 2);
+		expect(room.turns[0]!.aborted).toBe(false);
+		expect(room.turns[1]!.prompt).toContain("Add rate limiting.");
+		room.finish();
+		await until(() => !context.chat.busy);
+		expect(context.chat.entries.filter(entry => entry.turnFailure)).toEqual([]);
+	});
+}
+
+for (let where of ["Chat", "a thread"] as const) {
+	test(`a reply on the machine in ${where} that a restart cuts off says so there, as one in the server does, and the call it was writing ends with it`, async () => {
+		let room = await remoteRoom();
+		let { context, server } = room;
+		let aborted = Promise.withResolvers<void>();
+		let client = await attach(server.url, room.channel.id, {
+			async turn(turn) {
+				let id = crypto.randomUUID();
+				turn.emit({ type: "text-start", id });
+				turn.emit({ type: "text-delta", id, delta: "Working on it." });
+				turn.emit({ type: "tool-input-start", id: "edit-1", toolName: "edit_plan" });
+				await new Promise(resolve =>
+					turn.signal.addEventListener("abort", resolve, { once: true })
+				);
+				aborted.resolve();
+			},
+		} as AgentHandlers);
+		cleanups.push(() => client.detach());
+		let chat = context.chat;
+		if (where === "a thread") {
+			expect(await room.send("Here is the plan.", "room")).toMatchObject({ kind: "chat:send" });
+			let root = context.chat.entries[0]!.id;
+			await Threads.sendMessage(context, room.ws, {
+				kind: "chat:send",
+				rid: crypto.randomUUID(),
+				requestId: crypto.randomUUID(),
+				thread: root,
+				to: "planner",
+				text: "@chopin write a long reply",
+				ts: 0,
+			});
+			chat = context.chat.childChats!.get(root)!;
+		} else {
+			expect(await room.send("@chopin write a long reply")).toMatchObject({ kind: "chat:send" });
+		}
+		await until(() => chat.entries.some(entry => entry.tools?.length));
+
+		// main.ts's drain at its deadline: the links hear the server is going down, then turns are cut.
+		expect(
+			await finishTurns({
+				busy: () => Chat.busyChats(context.chat),
+				interrupt: busy => Chat.interrupt(busy, chopinWords("A restart interrupted this reply.")),
+				settled: Chat.settled,
+				beforeInterrupt: () => server.attachments.shutdown(),
+			}, { waitMs: 0 }),
+		).toBe(1);
+		await aborted.promise;
+
+		let request = chat.entries[0]!;
+		expect(chat.entries.map(entry => entry.text)).toEqual([
+			"write a long reply",
+			"Working on it.",
+			"A restart interrupted this reply.",
+		]);
+		expect(chat.entries[2]).toMatchObject({
+			author: { kind: "system" },
+			turnFailure: { kind: "error", request: request.id },
+		});
+		expect(chat.entries.flatMap(entry => entry.tools ?? [])).toMatchObject([{
+			name: "edit_plan",
+			status: "failed",
+			result: "Not applied: a restart interrupted the turn before the call was made.",
+		}]);
+		expect(chat.busy).toBe(false);
+	});
+}
+
+test("an unplanned disconnect mid-turn with no open input-request ends the turn as dropped, which its sender may ask again once the Planner is back", async () => {
 	let room = await remoteRoom();
 	let { context, server } = room;
 	let turning = Promise.withResolvers<void>();
@@ -2083,10 +2772,12 @@ test("an unplanned disconnect mid-turn with no open input-request keeps the Retr
 	await context.chat.running;
 	let failed = context.chat.entries.filter(entry => entry.turnFailure);
 	expect(failed).toHaveLength(1);
-	expect(failed[0]!.turnFailure).toMatchObject({
-		kind: "error",
-		detail: "The machine disconnected during the turn.",
-	});
+	let ask = context.chat.entries.find(entry => entry.author.kind === "member")!;
+	expect(failed[0]!.turnFailure).toEqual({ kind: "dropped", request: ask.id });
+	// The link closed for good: nothing of the session is kept, so its words don't say so.
+	expect(failed[0]!.text).toBe(
+		"This session's machine disconnected during this reply. Whoever sent the message can retry it once the machine is back.",
+	);
 });
 
 test("a fast reconnect that clears suspended before turn catch runs still classifies the interrupted turn as dropped", async () => {
@@ -2250,13 +2941,20 @@ test("rebinds a running remote Planner turn across consecutive GitHub credential
 			plan.chat,
 			sessionId,
 			revision,
-			"GitHub credentials refreshed, so chopin's session was restarted. Ask it to continue.",
+			chopinWords(
+				"GitHub credentials refreshed, so chopin's session was restarted. Ask it to continue.",
+			),
 		);
 	});
 	revocations.add(async sessionId => {
 		owners.revokeSession(sessionId);
 		server.attachments.sessionRevoked(sessionId);
-		await Chat.resetAgent(plan.chat, sessionId, undefined, "Your GitHub sign-in ended.");
+		await Chat.resetAgent(
+			plan.chat,
+			sessionId,
+			undefined,
+			chopinWords("Your GitHub sign-in ended."),
+		);
 	});
 
 	let repoTokens: string[] = [];
@@ -2297,7 +2995,7 @@ test("rebinds a running remote Planner turn across consecutive GitHub credential
 			await server.attachments.confirmed(channel.id)
 				? undefined
 				: server.attachments.unavailable(channel.id)
-					?? notAttachedMessage(url, "octo-org/score"),
+					?? notAttachedRefusal(url, "octo-org/score"),
 		activeOwner: () => owners.resolve(channel.id),
 		persist: () => Plan.persist(plan),
 		openPlannerSession: (binding, options) =>
@@ -2469,189 +3167,6 @@ test("rebinds a running remote Planner turn across consecutive GitHub credential
 	).toBe(true);
 });
 
-test("keeps host tools working through a delegated machine-token rotation before beforeRefresh fires", async () => {
-	let { auth, storage, sessions, channel, logins, rotations } = await linkAuth();
-	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
-	let sourceGate:
-		| ReturnType<
-			typeof Promise.withResolvers<{
-				accessToken: string;
-				accessExpiresIn: number;
-				refreshToken: string;
-				refreshExpiresIn: number;
-			}>
-		>
-		| undefined;
-	let machines = new Machines(storage, () => new Date(), {
-		key: new Uint8Array(32).fill(7),
-		origin: auth.config.origin,
-		clientId: "client",
-		authorize: async (userId, token) => (await auth.admission.user(token)).id === userId,
-		refresh: async () => {
-			sourceGate = Promise.withResolvers();
-			return sourceGate.promise;
-		},
-		lease: () => lease,
-	});
-	let planners = new MachinePlanners({
-		machines,
-		sessions,
-		storage,
-		github: auth.github,
-		config: auth.config,
-		clock: () => new Date(),
-	});
-	let server = linkServer(auth, 2_000, undefined, 2_000, undefined, planners);
-	cleanups.push(server.stop);
-	let publisher = { publish() {} } as unknown as Server<SocketData>;
-	let plan = await Plan.open(channel.id, {
-		storage,
-		lease: () => lease,
-		fatal: error => {
-			throw error;
-		},
-	}, publisher);
-	let owners = new ActiveOwnerBindings(auth as unknown as HostedAuth);
-	rotations.add(async (sessionId, revision) => {
-		owners.revokeCredential(sessionId, revision);
-		await Chat.resetAgent(
-			plan.chat,
-			sessionId,
-			revision,
-			"GitHub credentials refreshed, so chopin's session was restarted. Ask it to continue.",
-		);
-	});
-
-	let repoTokens: string[] = [];
-	let originalFetch = globalThis.fetch;
-	globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-		let url = String(input);
-		if (url.startsWith("https://api.github.com/repos/octo-org/score/")) {
-			let bearer = (new Headers(init?.headers).get("authorization") ?? "").replace(/^Bearer /, "");
-			repoTokens.push(bearer);
-			return Response.json({
-				type: "file",
-				encoding: "base64",
-				content: Buffer.from(`delegated:${bearer}`).toString("base64"),
-			});
-		}
-		return originalFetch(input, init);
-	}) as typeof fetch;
-	cleanups.push(() => {
-		globalThis.fetch = originalFetch;
-	});
-
-	let agent = createPlannerAgent(createRemoteAdapter());
-	let url = `https://chopin.test/documents/octo-org/score/${channel.slug}`;
-	let context: Chat.Room = {
-		decide: decideReplying({ input: { type: "noul", noul: 0 } }),
-		chat: plan.chat,
-		plan,
-		room: channel.id,
-		server: publisher,
-		auth: auth as unknown as HostedAuth,
-		repository: { id: "R_score", owner: "octo-org", name: "score", defaultBranch: "main" },
-		config: configured(REMOTE),
-		claimantSessionId: logins.get("rival"),
-		plannerNotAttached: async () =>
-			await server.attachments.confirmed(channel.id)
-				? undefined
-				: server.attachments.unavailable(channel.id)
-					?? notAttachedMessage(url, "octo-org/score"),
-		activeOwner: () => owners.resolve(channel.id),
-		persist: () => Plan.persist(plan),
-		openPlannerSession: (binding, options) =>
-			openPlannerSession(binding, options, {
-				githubTools: async () => ({ ok: true, value: {} }),
-				createSandbox: async () =>
-					({
-						defaultWorkingDirectory: "/tmp",
-						run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
-						destroy: async () => {},
-					}) as never,
-				registerCredential: () => () => {},
-				agent,
-			}),
-	};
-	cleanups.push(async () => {
-		owners.revokeAll();
-		await Chat.close(plan.chat);
-		await Plan.close(plan);
-	});
-
-	let { machine } = await machines.pair({
-		userId: "U_member",
-		label: "member-laptop",
-		repositories: [],
-		autoRun: false,
-		grant: {
-			accessToken: machineToken("member", 1),
-			accessExpiresIn: 28_800,
-			refreshToken: "member-machine-refresh-1",
-			refreshExpiresIn: 15_897_600,
-		},
-	});
-	let issued = await planners.issue(machine, channel.id);
-
-	let turnStarted = Promise.withResolvers<void>();
-	let callDuringSource = Promise.withResolvers<void>();
-	let toolStarted = Promise.withResolvers<void>();
-	let toolOutput: unknown;
-	let revisionAfterTool: number | undefined;
-	let client = await connectAgent({
-		url: server.url,
-		token: issued.token,
-		document: channel.id,
-		handlers: {
-			...scriptedPlanner().handlers,
-			async turn(turn) {
-				turnStarted.resolve();
-				await callDuringSource.promise;
-				let pending = turn.callHostTool("read_repository_file", { path: "delegated.ts" });
-				toolStarted.resolve();
-				toolOutput = (await pending).output;
-				revisionAfterTool = context.chat.owner?.revision;
-				finishTurn(turn);
-			},
-		} as AgentHandlers,
-		resumable: true,
-	});
-	cleanups.push(() => client.detach());
-
-	expect(await Chat.invoke(context, RIVAL, "Read delegated file")).toBeUndefined();
-	await turnStarted.promise;
-	let delegatedId = (await storage.channels.readAgent(channel.id, new Date()))!.agent!
-		.ownerSessionId!;
-
-	// Trigger delegated rotation: machine.access() -> machines.refresh() is pending and
-	// beforeRefresh has NOT fired yet.
-	let snap = (await sessions.resolve(delegatedId))!;
-	let rotating = sessions.use(snap, async token => {
-		if (token === machineToken("member", 1)) throw new GitHubError("expired", 401);
-		return token;
-	});
-	await until(() => sourceGate !== undefined);
-	expect(sessions.token(delegatedId, 1)).toBeUndefined();
-
-	// Invoke read_repository_file right inside the pre-beforeRefresh delegated source() window.
-	callDuringSource.resolve();
-	await toolStarted.promise;
-	await Bun.sleep(10);
-	sourceGate!.resolve({
-		accessToken: machineToken("member", 2),
-		accessExpiresIn: 28_800,
-		refreshToken: "member-machine-refresh-2",
-		refreshExpiresIn: 15_897_600,
-	});
-	expect((await rotating).value).toBe(machineToken("member", 2));
-	await context.chat.running;
-
-	expect(context.chat.entries.some(entry => entry.turnFailure !== undefined)).toBe(false);
-	expect(repoTokens).toEqual([machineToken("member", 2)]);
-	expect(String(toolOutput)).toContain(`delegated:${machineToken("member", 2)}`);
-	expect(revisionAfterTool).toBe(2);
-});
-
 test("keeps a retained session alive when its credential finishes rebinding between repositorySession and ownerSignal or mid-revalidate", async () => {
 	let revision = 1;
 	let { auth, storage, sessions, channel, logins, rotations } = await linkAuth(undefined, {
@@ -2683,7 +3198,9 @@ test("keeps a retained session alive when its credential finishes rebinding betw
 			plan.chat,
 			sessionId,
 			rev,
-			"GitHub credentials refreshed, so chopin's session was restarted. Ask it to continue.",
+			chopinWords(
+				"GitHub credentials refreshed, so chopin's session was restarted. Ask it to continue.",
+			),
 		);
 	});
 	let agent = createPlannerAgent(createRemoteAdapter());
@@ -2702,7 +3219,7 @@ test("keeps a retained session alive when its credential finishes rebinding betw
 			await server.attachments.confirmed(channel.id)
 				? undefined
 				: server.attachments.unavailable(channel.id)
-					?? notAttachedMessage(url, "octo-org/score"),
+					?? notAttachedRefusal(url, "octo-org/score"),
 		activeOwner: () => owners.resolve(channel.id),
 		persist: () => Plan.persist(plan),
 		openPlannerSession: (binding, options) =>

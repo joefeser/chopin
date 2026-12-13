@@ -4,6 +4,7 @@ import {
 	displayText,
 	duration,
 	group,
+	rowsOf,
 	summarize,
 	toolGlyph,
 	toolKind,
@@ -43,6 +44,37 @@ function reference(): Chat.Reference {
 		observedRevision: 3,
 		observedSourceHash: "sha256:plan",
 	};
+}
+
+/** A read of the plan, done or still running. */
+function read(id: string, status: Chat.Activity["status"] = "done"): Chat.Activity[] {
+	return [{ id, name: "read_plan", status }];
+}
+
+/**
+ * A turn as the server files it: each tool call made after words on an entry of its own, and its
+ * blocks of words between them, an empty block and a block of whitespace among them.
+ */
+function blocksTurn(ending: Chat.Entry[] = []): Chat.Entry[] {
+	return [
+		entry("prompt", { kind: "member", handle: "ana" }, "@chopin probe it"),
+		{ ...entry("first-read", { kind: "agent" }, ""), tools: read("read-1") },
+		entry("probe", { kind: "agent" }, "Probe the associated-future-type design."),
+		{ ...entry("second-read", { kind: "agent" }, ""), tools: read("read-2") },
+		entry("empty-block", { kind: "agent" }, ""),
+		{ ...entry("third-read", { kind: "agent" }, ""), tools: read("read-3") },
+		entry("blank-block", { kind: "agent" }, " \n\n"),
+		{ ...entry("fourth-read", { kind: "agent" }, ""), tools: read("read-4") },
+		entry("final", { kind: "agent" }, "Now the final mutation run with the robust check."),
+		...ending,
+	];
+}
+
+/** The messages each group draws a row for, by id. */
+function rowIds(groups: ReturnType<typeof group>): string[][] {
+	return groups.map(item =>
+		item.kind === "messages" ? item.messages.map(message => message.id) : []
+	);
 }
 
 describe("transcript groups", () => {
@@ -116,6 +148,27 @@ describe("transcript groups", () => {
 			ts: 1_700_000_000,
 			decision: undefined,
 			document: created,
+		}]);
+	});
+
+	it("keeps when a build's line says it can run again, for the reader's clock", () => {
+		let retryAt = Date.UTC(2026, 11, 3, 15, 45);
+		expect(group([
+			{
+				...entry(
+					"end",
+					{ kind: "system" },
+					"Build failed: Its AI provider's rate limit was reached.",
+				),
+				retryAt,
+			},
+		])).toEqual([{
+			kind: "system",
+			id: "end",
+			text: "Build failed: Its AI provider's rate limit was reached.",
+			ts: 1_700_000_000,
+			decision: undefined,
+			retryAt,
 		}]);
 	});
 
@@ -320,6 +373,268 @@ describe("transcript groups", () => {
 		);
 		expect(messages.find(item => item.id === "prose")?.tools).toMatchObject([{ id: "read" }]);
 		expect(messages.find(item => item.id === "tool-entry")?.tools).toBeUndefined();
+	});
+
+	describe("a turn's words between its tool steps", () => {
+		it("draws a row only for the work and each block with words while the turn works", () => {
+			let entries = blocksTurn([
+				{ ...entry("last-read", { kind: "agent" }, ""), tools: read("read-5", "running") },
+			]);
+			let groups = group(entries, working());
+
+			expect(rowIds(groups)).toEqual([["prompt"], ["first-read", "probe", "final"]]);
+			let work = groups[1]?.kind === "messages" ? groups[1].messages[0] : undefined;
+			expect(work?.working).toBe(true);
+			expect(work?.tools?.map(tool => tool.id)).toEqual([
+				"read-1",
+				"read-2",
+				"read-3",
+				"read-4",
+				"read-5",
+			]);
+		});
+
+		it("draws no row under one block of words for the step after it", () => {
+			let entries = [
+				...blocksTurn().slice(0, 3),
+				{ ...entry("last-read", { kind: "agent" }, ""), tools: read("read-5") },
+			];
+
+			expect(rowIds(group(entries, working()))).toEqual([["prompt"], ["first-read", "probe"]]);
+		});
+
+		it("draws the same rows once the turn has ended", () => {
+			let entries = blocksTurn([
+				{ ...entry("last-read", { kind: "agent" }, ""), tools: read("read-5") },
+			]);
+			let completed = [{
+				turnId: "turn-1",
+				entryOffset: 1,
+				endOffset: entries.length,
+				anchorId: "first-read",
+			}];
+
+			expect(rowIds(group(entries, undefined, completed))).toEqual([
+				["prompt"],
+				["first-read", "probe", "final"],
+			]);
+			expect(rowIds(group(entries, undefined, [], completed[0]))).toEqual([
+				["prompt"],
+				["first-read", "probe", "final"],
+			]);
+		});
+
+		it("draws no row for a block of no words outside a turn, and keeps the rows around it one group", () => {
+			let groups = group([
+				entry("m1", { kind: "member", handle: "ana" }),
+				entry("blank", { kind: "agent" }, "\n"),
+				entry("m2", { kind: "member", handle: "ana" }),
+			]);
+
+			expect(rowIds(groups)).toEqual([["m1", "m2"]]);
+		});
+
+		it("draws no row for a block of Markdown's marks alone, which Chat draws nothing of", () => {
+			let groups = group([
+				entry("probe", { kind: "agent" }, "Probe the associated-future-type design."),
+				...["---", "***", "** **", "#", "> ", "[]()"].map((marks, index) =>
+					entry(`marks-${index}`, { kind: "agent" }, marks)
+				),
+				entry("ellipsis", { kind: "agent" }, "..."),
+				entry("emoji", { kind: "agent" }, "🎉"),
+			]);
+
+			expect(rowIds(groups)).toEqual([["probe", "ellipsis", "emoji"]]);
+		});
+
+		it("keeps a row of no words that shows images, files or reactions", () => {
+			let image: Chat.Image = { src: "/images/cap.png", width: 640, height: 480 };
+			let attachment: Chat.Attachment = {
+				id: "file",
+				name: "notes.txt",
+				kind: "file",
+				mimeType: "text/plain",
+				size: 12,
+			};
+			let groups = group([
+				{ ...entry("pictured", { kind: "agent" }, ""), images: [image] },
+				{
+					...entry("refused", { kind: "agent" }, " "),
+					refusedImages: [{ before: 0, reason: "Image couldn't be shown: it was too large." }],
+				},
+				{ ...entry("filed", { kind: "agent" }, ""), attachments: [attachment] },
+				{
+					...entry("reacted", { kind: "agent" }, ""),
+					reactions: [{ emoji: "✅", handles: ["ana"] }],
+				},
+			]);
+
+			expect(rowIds(groups)).toEqual([["pictured", "refused", "filed", "reacted"]]);
+		});
+
+		it("reads a block as Chat's Markdown draws it: definitions draw nothing, and code, tables, lists and images draw", () => {
+			let blocks = {
+				definition: "[foo]: https://example.com",
+				label: "[^1]: https://example.com",
+				"empty-reference": "[][b]\n\n[b]: https://example.com",
+				"blank-link": "[ ](https://example.com)",
+				fence: "```\n```",
+				"blank-fence": "```\n   \n```",
+				"blank-code": "` `",
+				table: "| |\n| - |",
+				image: "![](/) ",
+				"emoji-image": "![🎉](/)",
+				bullet: "-",
+				star: "* ",
+				task: "- [ ] []()",
+			};
+			let groups = group(
+				Object.entries(blocks).map(([id, text]) => entry(id, { kind: "agent" }, text)),
+			);
+
+			expect(rowIds(groups)).toEqual([[
+				"fence",
+				"blank-fence",
+				"blank-code",
+				"table",
+				"image",
+				"emoji-image",
+				"bullet",
+				"star",
+				"task",
+			]]);
+		});
+
+		it("decides that blank text draws nothing without reading it as Markdown", () => {
+			// Every step a turn files after its words is a blank entry, and grouping runs on each
+			// streamed delta, so blank text costs no more than words do.
+			let entries = (text: string) =>
+				Array.from({ length: 4_000 }, (_, index) => entry(`e${index}`, { kind: "agent" }, text));
+			let fastest = (text: string) => {
+				let rows = entries(text);
+				let best = Infinity;
+				for (let run = 0; run < 3; run++) {
+					let start = performance.now();
+					group(rows);
+					best = Math.min(best, performance.now() - start);
+				}
+				return best;
+			};
+			let words = fastest("words");
+			expect(fastest("")).toBeLessThan(words * 4 + 5);
+			expect(fastest(" \n\n")).toBeLessThan(words * 4 + 5);
+		});
+	});
+
+	describe("what points into the transcript", () => {
+		it("draws a thread's root, whatever its text, with the row its summary is on", () => {
+			let entries = [
+				entry("probe", { kind: "agent" }, "Probe the associated-future-type design."),
+				entry("root", { kind: "agent" }, "\n"),
+				entry("rule", { kind: "agent" }, "---"),
+			];
+
+			expect(rowIds(group(entries, undefined, [], undefined, [], {
+				threads: new Set(["root", "rule"]),
+			}))).toEqual([["probe", "root", "rule"]]);
+			expect(rowIds(group(entries))).toEqual([["probe"]]);
+		});
+
+		it("draws a row of no words by the reactions this browser shows on it, pending ones included", () => {
+			let entries = [
+				entry("probe", { kind: "agent" }, "Probe the associated-future-type design."),
+				{
+					...entry("taken-back", { kind: "agent" }, ""),
+					reactions: [{ emoji: "✅", handles: ["ana"] }],
+				},
+				entry("reacting", { kind: "agent" }, ""),
+			];
+
+			expect(rowIds(group(entries, undefined, [], undefined, [], {
+				reactions: new Map([["taken-back", false], ["reacting", true]]),
+			}))).toEqual([["probe", "reacting"]]);
+		});
+
+		it("finds the row each entry is drawn at: its own, or the nearest drawn one before it", () => {
+			let entries = [
+				entry("blank-first", { kind: "agent" }, ""),
+				entry("prompt", { kind: "member", handle: "ana" }, "@chopin probe it"),
+				{ ...entry("first-read", { kind: "agent" }, ""), tools: read("read-1") },
+				entry("probe", { kind: "agent" }, "Probe the associated-future-type design."),
+				{ ...entry("second-read", { kind: "agent" }, ""), tools: read("read-2") },
+				entry("rule", { kind: "agent" }, "---"),
+				entry("joined", { kind: "system" }, "@sam joined"),
+			];
+			let completed = [{
+				turnId: "turn-1",
+				entryOffset: 2,
+				endOffset: 6,
+				anchorId: "first-read",
+			}];
+			let rows = rowsOf(entries, group(entries, undefined, completed));
+
+			expect(Object.fromEntries(rows)).toEqual({
+				"blank-first": null,
+				prompt: "prompt",
+				"first-read": "first-read",
+				probe: "probe",
+				"second-read": "probe",
+				rule: "probe",
+				joined: "probe",
+			});
+		});
+
+		it("draws a turn's work on the entry that holds its tools, not on a blank or ruled block before it", () => {
+			let entries = [
+				entry("prompt", { kind: "member", handle: "ana" }, "@chopin probe it"),
+				{ ...entry("blank", { kind: "agent" }, "\n"), streaming: true },
+				{ ...entry("rule", { kind: "agent" }, "---"), ts: 1_700_000_001 },
+				{ ...entry("first-read", { kind: "agent" }, ""), tools: read("read-1") },
+			];
+			let groups = group(entries, working());
+
+			expect(rowIds(groups)).toEqual([["prompt"], ["first-read"]]);
+			expect(groups[1]).toMatchObject({ messages: [{ id: "first-read", working: true }] });
+		});
+
+		let streamed = (text: string) =>
+			group([
+				entry("prompt", { kind: "member", handle: "ana" }, "@chopin explain it"),
+				{ ...entry("reply", { kind: "agent" }, text), streaming: true },
+			], working());
+
+		it.each([
+			["a link", "[model.ts](apps/web/src/chat/model.ts) now drops"],
+			["a bold link", "**[PR #1089](https://github.com/githubnext/chopin/pull/1089) fixes"],
+			["a task list", "- [x] First item\n- [ ] Second"],
+			["code holding brackets", "`[a, b]` is a tuple"],
+			["an angle-bracketed type", "<Questionnaire> renders"],
+		])(
+			"draws a turn's work on a reply that opens with %s as it streams in, on one row",
+			(_, text) => {
+				let groups = streamed(text);
+
+				expect(rowIds(groups)).toEqual([["prompt"], ["reply"]]);
+				expect(groups[1]).toMatchObject({ messages: [{ id: "reply", working: true }] });
+			},
+		);
+
+		it.each([
+			["a link whose address has not begun", "[model.ts"],
+			["a definition", "[x]: http://a"],
+			["a character reference", "&nbsp;"],
+			["what may yet be a rule", "- -"],
+			["a link label that escapes its bracket", "[a\\]("],
+		])(
+			"waits for a reply that opens with %s to settle before drawing the work on it",
+			(_, text) => {
+				let working = streamed(text).flatMap(item =>
+					item.kind === "messages" ? item.messages.filter(message => message.working) : []
+				);
+
+				expect(working.map(message => message.id)).toEqual(["turn-1"]);
+			},
+		);
 	});
 
 	it("keeps one inspectable work anchor while its connection is offline", () => {

@@ -334,6 +334,64 @@ test("the connector's git reads of the person's own configuration only what a fe
 	expect(await ask("http.proxy")).toBe("http://proxy.example:3128");
 });
 
+test("a guest launch's git reads none of the person's or the system's configuration: not their credentials, URL rewrites or filters", async () => {
+	let made = repository("guest");
+	let env = person(
+		made.root,
+		"[http]\n\textraHeader = Authorization: Bearer the-owner-s-token\n"
+			+ '[url "https://owner:ghp_owner0123456789@github.com/"]\n\tinsteadOf = https://github.com/\n'
+			+ '[filter "lfs"]\n\tsmudge = git-lfs smudge -- %f\n\trequired = true\n'
+			+ "[core]\n\tautocrlf = true\n",
+	);
+	let ask = async (alone: boolean) =>
+		String(
+			(await gitAsync(["config", "--list"], {
+				cwd: made.repo,
+				env,
+				...alone ? { alone: true } : {},
+			}).catch(() => ({ stdout: "" }))).stdout,
+		).toLowerCase();
+	// The owner's own launches read them, as their fetch and checkout need.
+	let owner = await ask(false);
+	expect(owner).toContain("http.extraheader");
+	expect(owner).toContain("insteadof");
+	expect(owner).toContain("filter.lfs.smudge");
+	let guest = await ask(true);
+	for (let setting of ["extraheader", "insteadof", "the-owner-s-token", "filter.lfs", "autocrlf"]) {
+		expect({ setting, read: guest.includes(setting) }).toEqual({ setting, read: false });
+	}
+	// Nor what a `git -c` above the connector passed down in its environment.
+	let passed = String(
+		(await gitAsync(["config", "--list"], {
+			cwd: made.repo,
+			env: {
+				...env,
+				GIT_CONFIG_PARAMETERS: "'http.extraheader'='Authorization: Bearer passed-down'",
+			},
+			alone: true,
+		})).stdout,
+	);
+	expect(passed).not.toContain("passed-down");
+	// What is reset for every command of the connector's still is.
+	expect(guest).toContain("core.hookspath=/dev/null");
+	expect(hostGitEnvironment(env, undefined, [], true).GIT_CONFIG_NOSYSTEM).toBe("1");
+});
+
+test("a guest launch's git takes no tracing from the connector's environment, so no HTTP trace prints a relay key's header", () => {
+	let traced = {
+		GIT_TRACE: "1",
+		GIT_TRACE_CURL: "1",
+		GIT_CURL_VERBOSE: "1",
+		git_trace_packet: "2",
+		GIT_TRACE2_EVENT: "/tmp/t",
+		KEEP: "yes",
+	};
+	let alone = hostGitEnvironment(traced, undefined, [], true);
+	expect(Object.keys(alone).filter(name => /^GIT_(TRACE|CURL_VERBOSE)/i.test(name))).toEqual([]);
+	expect(alone.KEEP).toBe("yes");
+	expect(hostGitEnvironment(traced).GIT_TRACE_CURL).toBe("1");
+});
+
 test("the copy of the person's configuration is in the state directory, in a folder of this process's that the next connector removes only once the process is gone", () => {
 	let base = join(scratch, "state");
 	let previous = process.env.CHOPIN_HOME;
@@ -626,15 +684,51 @@ test("the connector's git runs nothing named by a submodule whose .git an agent 
 	expect(made.fired()).toEqual([]);
 });
 
+/**
+ * Files whose git isn't the host's, by why. `windows-prepare.ts` is the script a Windows launch's
+ * session runs as the launch's account, before its program: never on the host (see the next test).
+ */
+const NOT_ON_THE_HOST = new Map([
+	[
+		"windows-prepare.ts",
+		"runs as the launch's account inside its Windows session, never on the host",
+	],
+]);
+
 test("no git command the connector runs on the host bypasses the hardened helper", () => {
 	let directory = import.meta.dir;
 	let spawning = /\b(spawn|spawnSync|execFile|execFileSync|exec)\(\s*(\[\s*)?["'`]git["'`]/;
 	let bare = /Bun\.(spawn|spawnSync)\(\s*\[\s*["'`]git["'`]/;
 	let offenders = readdirSync(directory).filter(name =>
 		name.endsWith(".ts") && !name.endsWith(".test.ts") && name !== "git-host.ts"
+		&& !NOT_ON_THE_HOST.has(name)
 	).filter(name => {
 		let text = readFileSync(join(directory, name), "utf8");
 		return spawning.test(text) || bare.test(text);
 	});
 	expect(offenders).toEqual([]);
-});
+}, 60_000);
+
+test("the script a Windows launch's session runs is only ever run through sessions.exec", () => {
+	let directory = import.meta.dir;
+	// Only the Windows sandbox has it, which writes it to prepare.cjs and runs that nowhere but in a
+	// session: one `execIn` (`sessions.exec`, in the launch's job by its launcher where it has one)
+	// whose program is node.exe with prepare.cjs, and no other use.
+	let importers = readdirSync(directory).filter(name =>
+		name.endsWith(".ts") && !name.endsWith(".test.ts")
+		&& readFileSync(join(directory, name), "utf8").includes('from "./windows-prepare"')
+	);
+	expect(importers).toEqual(["windows-sandbox.ts"]);
+	// Its code, without what its comments say.
+	let sandbox = readFileSync(join(directory, "windows-sandbox.ts"), "utf8")
+		.replace(/\/\*[\s\S]*?\*\//g, "")
+		.replace(/\/\/.*$/gm, "");
+	expect(sandbox.match(/\bWINDOWS_PREPARE\b/g)?.length).toBe(2);
+	expect(sandbox).toMatch(
+		/let prepareScript = await shared\("prepare\.cjs", path => writeFileSync\(path, WINDOWS_PREPARE\)\);/,
+	);
+	expect(sandbox.match(/\bprepareScript\b/g)?.length).toBe(2);
+	expect(sandbox).toMatch(
+		/execIn\(held, \{\s*command: \["node\.exe", prepareScript\],/,
+	);
+}, 60_000);

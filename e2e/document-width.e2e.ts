@@ -7,6 +7,7 @@
 
 import AxeBuilder from "@axe-core/playwright";
 
+import { seedEarlierVersion } from "./database";
 import { authenticate, content, expect, ready, test, written } from "./room";
 
 import type { Page } from "@playwright/test";
@@ -52,6 +53,14 @@ function fullWidth(page: Page) {
 }
 
 async function expectAccessible(page: Page, selector: string): Promise<void> {
+	// Read once it has arrived: a menu still fading in has its words at a part of their contrast.
+	await page.evaluate(() =>
+		Promise.all(
+			document.getAnimations()
+				.filter(animation => animation.effect?.getComputedTiming().endTime !== Infinity)
+				.map(animation => animation.finished.catch(() => {})),
+		)
+	);
 	let result = await new AxeBuilder({ page }).include(selector).analyze();
 	expect(
 		result.violations.map(violation =>
@@ -133,7 +142,7 @@ test("Full width keeps the reader's place as the column moves", async ({ join, s
 		.toBeCloseTo(before, -1);
 });
 
-test("Wrap lines wraps one block for every reader, and stays", async ({ join, room, seed }) => {
+test("code wraps, and Wrap lines makes one block scroll for every reader, and stays", async ({ join, room, seed }) => {
 	await seed(DOCUMENT);
 	let ana = await join("ana");
 	let bo = await join("bo");
@@ -142,53 +151,51 @@ test("Wrap lines wraps one block for every reader, and stays", async ({ join, ro
 		content(page).locator(".planCode").nth(index).locator("[data-plan-source]").evaluate(source =>
 			getComputedStyle(source).whiteSpace.startsWith("pre-wrap") ? "wrap" : "scroll"
 		);
-	await expect.poll(() => wraps(ana, 0)).toBe("scroll");
+	let sideways = () =>
+		blocks.first().locator("[data-plan-source]").evaluate(view =>
+			view.scrollWidth - view.clientWidth
+		);
+	await expect.poll(() => wraps(ana, 0)).toBe("wrap");
+	// A wrapped block scrolls nothing sideways.
+	await expect.poll(sideways).toBeLessThanOrEqual(1);
 
 	await blocks.first().hover();
 	let toggle = blocks.first().getByRole("button", { name: "Wrap lines", exact: true });
-	await expect(toggle).toHaveAttribute("aria-pressed", "false");
+	await expect(toggle).toHaveAttribute("aria-pressed", "true");
 	await expectAccessible(ana, ".planCode .plan-code-chrome");
 	await toggle.click();
-	await expect(toggle).toHaveAttribute("aria-pressed", "true");
+	await expect(toggle).toHaveAttribute("aria-pressed", "false");
 
-	await expect.poll(() => wraps(ana, 0)).toBe("wrap");
-	await expect.poll(() => wraps(ana, 1)).toBe("scroll");
-	await expect.poll(() => wraps(bo, 0)).toBe("wrap");
-	await expect.poll(() => wraps(bo, 1)).toBe("scroll");
-	// A wrapped block scrolls nothing sideways.
-	await expect.poll(() =>
-		blocks.first().locator("[data-plan-source]").evaluate(view =>
-			view.scrollWidth - view.clientWidth
-		)
-	).toBeLessThanOrEqual(1);
-	await written(ana, room, /^```ts wrap\n/m);
+	await expect.poll(() => wraps(ana, 0)).toBe("scroll");
+	await expect.poll(() => wraps(ana, 1)).toBe("wrap");
+	await expect.poll(() => wraps(bo, 0)).toBe("scroll");
+	await expect.poll(() => wraps(bo, 1)).toBe("wrap");
+	await expect.poll(sideways).toBeGreaterThan(1);
+	await written(ana, room, /^```ts nowrap\n/m);
 
 	await bo.reload();
-	await expect.poll(() => wraps(bo, 0)).toBe("wrap");
-	await expect.poll(() => wraps(bo, 1)).toBe("scroll");
+	await expect.poll(() => wraps(bo, 0)).toBe("scroll");
+	await expect.poll(() => wraps(bo, 1)).toBe("wrap");
 
-	// Off from the keyboard: the button is reachable by Tab in the block's controls.
+	// On again from the keyboard: the button is reachable by Tab in the block's controls.
 	await toggle.focus();
 	await ana.keyboard.press("Space");
-	await expect(toggle).toHaveAttribute("aria-pressed", "false");
-	await expect.poll(() => wraps(bo, 0)).toBe("scroll");
+	await expect(toggle).toHaveAttribute("aria-pressed", "true");
+	await expect.poll(() => wraps(bo, 0)).toBe("wrap");
 	await written(ana, room, /^```ts\nlet unreasonablyLongName/m);
 });
 
-test("an earlier version is read at the document's width, with its blocks wrapped", async ({ join, room, seed }) => {
-	await seed(DOCUMENT.replace("```ts\n", "```ts wrap\n"));
+test("an earlier version is read at the document's width, each block wrapped as its fence says", async ({ baseURL, join, room, seed }) => {
+	let source = DOCUMENT.replace("```ts\n", "```ts nowrap\n");
+	await seed(source);
+	// A session that ended long ago, so Ana's edit starts one of its own after it.
+	await seedEarlierVersion(Number(new URL(baseURL!).port), room, source, 30);
 	let ana = await join("ana");
 	await ana.setViewportSize({ width: 1600, height: 900 });
 	await content(ana).getByText("A paragraph long enough").click();
 	await ana.keyboard.press("End");
 	await ana.keyboard.type(" Edited.");
 	await written(ana, room, /Edited\./);
-	// A second person's edit makes Ana's an earlier session.
-	let bo = await join("bo");
-	await content(bo).getByText("A paragraph long enough").click();
-	await bo.keyboard.press("End");
-	await bo.keyboard.type(" Again.");
-	await written(bo, room, /Again\./);
 	await menuButton(ana).click();
 	await fullWidth(ana).click();
 	await ana.keyboard.press("Escape");
@@ -205,17 +212,17 @@ test("an earlier version is read at the document's width, with its blocks wrappe
 	await expect.poll(() => version.evaluate(element => element.getBoundingClientRect().width))
 		.toBeCloseTo(whole, 0);
 	await expect(ana.locator(".history-version .planCode").first()).toHaveAttribute(
-		"data-plan-wrap",
+		"data-plan-nowrap",
 		"",
 	);
 	await expect(ana.locator(".history-version .planCode").nth(1)).not.toHaveAttribute(
-		"data-plan-wrap",
+		"data-plan-nowrap",
 		"",
 	);
 });
 
 test("a phone keeps its own column and offers neither setting", async ({ baseURL, join, room, seed }) => {
-	await seed(DOCUMENT.replace("```ts\n", "```ts wrap\n"));
+	await seed(DOCUMENT.replace("```ts\n", "```ts nowrap\n"));
 	let ana = await join("ana", PHONE);
 	let set = await ana.request.patch(`/api/channels/${room}`, {
 		data: { fullWidth: true },

@@ -26,8 +26,11 @@ import {
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { retryAtAfter } from "@chopin/protocol/provider-wait";
+import { textOutput } from "../../chat/activity";
+import { ProviderFailure } from "../turn-errors";
 import { fullPlanner } from "./full";
-import { atomicThinkingLevels } from "../catalog";
+import { atomicThinkingLevels, contextLabel } from "../catalog";
 import { THREAD_NOTE_TOOL_NAME } from "../tool-names";
 
 import type {
@@ -369,11 +372,6 @@ function providerAllowed(
 		|| Object.hasOwn(settings.providers ?? {}, provider);
 }
 
-function contextLabel(tokens: number): string {
-	if (tokens >= 1_000_000) return `${+(tokens / 1_000_000).toFixed(1)}M token context`;
-	return `${Math.round(tokens / 1_000)}K token context`;
-}
-
 /** Looks up `provider/model` without letting Atomic substitute a default. */
 export function resolveModel(
 	runtime: Pick<ModelRuntime, "getModel">,
@@ -614,6 +612,51 @@ export function inputParts(
 	return [{ type: "tool-input-end", id }];
 }
 
+/** How a turn's last reply ended, as Atomic told it. */
+export type LastReply = {
+	stopReason: string;
+	errorMessage?: string;
+	/** How long the model's provider asked Atomic to wait (`Retry-After`), where it did. */
+	retryAfterMs?: number;
+	/** What Atomic recorded of a failure, the HTTP status a provider answered with among it. */
+	diagnostics?: readonly { type: string; details?: unknown }[];
+	usage?: {
+		input?: number;
+		output?: number;
+		cacheRead?: number;
+		cacheWrite?: number;
+		totalTokens?: number;
+	};
+};
+
+/**
+ * What a turn whose last reply ended without finishing fails with, in Atomic's words with any
+ * credential they echo masked, as every log that keeps them shows them (`textOutput`). A reply its
+ * model's provider failed is a `ProviderFailure`, told apart without those words by the HTTP status
+ * Atomic recorded (`provider_response_failure`), the Planner's own `model`, and when a wait the
+ * provider asked for ends. A reply Atomic aborted itself is its words alone, with no wait to keep.
+ */
+export function replyFailure(
+	reply: LastReply,
+	model: { provider: string; id: string } | undefined,
+	now: number,
+): Error {
+	let words = textOutput(reply.errorMessage ?? "Atomic turn failed.");
+	if (reply.stopReason !== "error") return new Error(words);
+	let status = reply.diagnostics
+		?.filter(diagnostic => diagnostic.type.endsWith("_response_failure"))
+		.map(diagnostic => (diagnostic.details as { status?: unknown } | undefined)?.status)
+		.find(value =>
+			typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599
+		);
+	let retryAt = retryAtAfter(reply.retryAfterMs, now);
+	return new ProviderFailure(words, {
+		...typeof status === "number" ? { status } : {},
+		...model ? { provider: model.provider, model: model.id } : {},
+		...retryAt !== undefined ? { retryAt } : {},
+	});
+}
+
 type Run = {
 	emit: (part: HarnessV1StreamPart) => void;
 	pending: Map<string, (outcome: ToolOutcome) => void>;
@@ -621,17 +664,7 @@ type Run = {
 	inputs: Map<number, string>;
 	stopped: boolean;
 	failure?: Error;
-	last?: {
-		stopReason: string;
-		errorMessage?: string;
-		usage?: {
-			input?: number;
-			output?: number;
-			cacheRead?: number;
-			cacheWrite?: number;
-			totalTokens?: number;
-		};
-	};
+	last?: LastReply;
 	stop: () => void;
 	/** Gives the model a person's message at its next step, between a step's tool calls and its next call. */
 	steer: (text: string) => Promise<void>;
@@ -848,7 +881,10 @@ export function createAtomicAdapter(
 					}
 					return;
 				}
-				if (!("message" in event) || event.message.role !== "assistant") return;
+				if (
+					!("message" in event) || typeof event.message !== "object" || event.message === null
+					|| event.message.role !== "assistant"
+				) return;
 				if (event.type === "message_start") {
 					run.blocks.clear();
 					run.inputs.clear();
@@ -949,6 +985,7 @@ export function createAtomicAdapter(
 						settingsManager,
 						...(full ? { additionalExtensionPaths: [...settings.extensions ?? []] } : {
 							noExtensions: true,
+							noBuiltinExtensions: true,
 							noSkills: true,
 							noPromptTemplates: true,
 							noThemes: true,
@@ -1143,7 +1180,7 @@ export function createAtomicAdapter(
 							if (run.failure) throw run.failure;
 							if (run.stopped) return;
 							if (run.last?.stopReason === "error" || run.last?.stopReason === "aborted") {
-								throw new Error(run.last.errorMessage ?? "Atomic turn failed.");
+								throw replyFailure(run.last, agent.model, Date.now());
 							}
 							if (structured) {
 								if (!policy.result) {

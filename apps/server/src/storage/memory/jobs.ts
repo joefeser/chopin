@@ -1,4 +1,4 @@
-import { conflict, missing } from "../errors";
+import { conflict, missing, TargetMovedOn } from "../errors";
 import { appendProgress, progress } from "../progress";
 
 import type {
@@ -139,6 +139,12 @@ export class MemoryBackgroundJobStore implements BackgroundJobStore {
 		}
 		let targetKey = key(input.channelId, input.targetKey);
 		let previousTarget = this.#targets.get(targetKey);
+		if (
+			input.whileGeneration !== undefined
+			&& (previousTarget?.generation ?? 0) !== input.whileGeneration
+		) {
+			throw new TargetMovedOn(`background job target ${input.targetKey} has moved on`);
+		}
 		let targetGeneration = (previousTarget?.generation ?? 0) + 1;
 		let revision = this.#bump(input.channelId);
 		this.#targets.set(targetKey, {
@@ -387,6 +393,14 @@ export class MemoryBackgroundJobStore implements BackgroundJobStore {
 		channelId: string,
 		jobId: string,
 	): Promise<BackgroundJobDetail | undefined> => this.detail(channelId, jobId);
+
+	readonly target = async (
+		channelId: string,
+		targetKey: string,
+	): Promise<BackgroundJobTarget | undefined> => {
+		let found = this.#targets.get(key(channelId, targetKey));
+		return found && { ...found };
+	};
 
 	detail(channelId: string, jobId: string): BackgroundJobDetail | undefined {
 		if (!this.#options.channelExists(channelId)) return undefined;

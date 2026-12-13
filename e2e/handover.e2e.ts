@@ -18,6 +18,7 @@ import { SQL } from "bun";
 
 import { connectAgent } from "../packages/agent-link/src/client";
 import {
+	CONNECTOR_CAPABILITIES_HEADER,
 	CONNECTOR_PLANNER_COMMAND_HEADER,
 	CONNECTOR_PLATFORM_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
@@ -34,27 +35,38 @@ import {
 	startProxy,
 	watchLease,
 } from "../scripts/overlap";
+import { isSafeProcessGroupId, signalProcessGroup } from "../scripts/process-group";
 import { backgroundBrowser } from "./background-browser";
 import { reconnectGaps, reconnectProblems } from "./reconnect-gaps";
 import { chatInput, expectChatValue, fillChat } from "./chat-input";
 import { createChannel, readSource, registerTestDatabase, seedChannel } from "./database";
 import { startHoldingProxy } from "./holding-proxy";
-import { expectPlannerAttached, machineButton, strip } from "./planner-status";
+import { expectPlannerAttached, strip } from "./planner-status";
 import { RELEASE } from "./release";
 import { authenticate, content, expect, ready, roomPath, status, test } from "./room";
+import { GITHUB_APP_ENV } from "./github-app";
+import { connectAi, operatorPage, POOL_OPERATOR } from "./pool";
 import { e2eDatabaseName, e2ePort } from "./ports";
 import { HOST, ROOT } from "./servers";
 
 import type { Locator, Page } from "@playwright/test";
 import type { AgentHandlers, TurnContext } from "../packages/agent-link/src/client";
+import type { CapabilityCatalog } from "../packages/agent-link/src/protocol";
 import type { Slot } from "./holding-proxy";
 import type { SocketEvent } from "./reconnect-gaps";
 
-const PROXY_PORT = e2ePort(8801);
-const SLOT_PORTS: Record<Slot, number> = { a: e2ePort(8802), b: e2ePort(8803) };
+const PROXY_PORT = e2ePort("handover-proxy");
+const SLOT_PORTS: Record<Slot, number> = { a: e2ePort("handover-a"), b: e2ePort("handover-b") };
 const ORIGIN = `http://${HOST}:${PROXY_PORT}`;
 const DATABASE = e2eDatabaseName("chopin_handover");
 const HANDLE = "mona";
+/** What a Planner on its person's AI launches offers: the models it reports as it attaches. */
+const CATALOG: CapabilityCatalog = {
+	models: {
+		available: [{ id: "acme/small", name: "Small", provider: { id: "acme", name: "Acme" } }],
+		default: { id: "acme/small" },
+	},
+};
 const MACHINE = "studio";
 /** What the server is told a window for a Planner coming back is; the design proposes 10 s. */
 const WINDOW_MS = 10_000;
@@ -102,7 +114,7 @@ const ENV = {
 	DEV_QUESTIONS: "",
 	DEV_COMMENTS: "",
 	HANDOVER: "wait",
-	HANDOVER_UNREADY_MS: "300",
+	HANDOVER_UNREADY_MS: "150",
 	HANDOVER_PLANNER_WINDOW_MS: String(WINDOW_MS),
 	// Time enough for a test to send what it sends during the wait, however slow the machine.
 	HANDOVER_TURN_WAIT_MS: "30000",
@@ -126,9 +138,11 @@ test.afterEach(async () => {
 /** SIGTERM, as a deploy sends it; resolves with the exit code once the process has gone. */
 function signal(running: Running): Promise<number | null> {
 	let { child } = running;
-	if (child.exitCode !== null || child.pid === undefined) return Promise.resolve(child.exitCode);
+	if (child.exitCode !== null || !isSafeProcessGroupId(child.pid)) {
+		return Promise.resolve(child.exitCode);
+	}
 	let exit = new Promise<number | null>(resolve => child.once("close", code => resolve(code)));
-	process.kill(-child.pid, "SIGTERM");
+	signalProcessGroup(child.pid, "SIGTERM");
 	return exit;
 }
 
@@ -170,17 +184,25 @@ async function migrate(database: string): Promise<void> {
 }
 
 /** Starts one slot's server; the fake GitHub and model answer for the real ones, as in every server here. */
-function slotServer(slot: Slot, database: string): Running {
+function slotServer(slot: Slot, database: string, extra: Record<string, string> = {}): Running {
 	let child = spawn(process.execPath, [
 		"--preload",
 		"./e2e/github.ts",
+		"--preload",
+		"./e2e/ai-providers.ts",
 		"--preload",
 		"./e2e/jev.ts",
 		"apps/server/src/main.ts",
 	], {
 		cwd: ROOT,
 		detached: true,
-		env: { ...process.env, ...ENV, PORT: String(SLOT_PORTS[slot]), DATABASE_URL: database },
+		env: {
+			...process.env,
+			...ENV,
+			PORT: String(SLOT_PORTS[slot]),
+			DATABASE_URL: database,
+			...extra,
+		},
 		stdio: ["ignore", "pipe", "pipe"],
 	});
 	let log = { text: "" };
@@ -234,10 +256,6 @@ type Probe_ = {
 	violations: string[];
 	timeline: string[];
 	watching: boolean;
-	/** The button's name while the Planner is healthy, if this page has a machine button. */
-	machine?: string;
-	/** What the machine button looked like, each time it changed. */
-	machines: string[];
 	/** The state of every `session:planner` frame since watching began. */
 	planner: string[];
 	resets: string[];
@@ -261,7 +279,6 @@ async function watch(page: Page): Promise<void> {
 			violations: [],
 			timeline: [],
 			watching: false,
-			machines: [],
 			planner: [],
 			resets: [],
 			restarting: [],
@@ -323,22 +340,35 @@ async function watch(page: Page): Promise<void> {
 		};
 		(window as unknown as { probe: Probe_ }).probe = probe;
 		(window as unknown as { offers: typeof offers }).offers = offers;
+		let nextSocket = 0;
 		let Native = window.WebSocket;
 		window.WebSocket = class extends Native {
 			constructor(url: string | URL, protocols?: string | string[]) {
 				super(url, protocols);
 				// A page has several sockets of one path, such as a document's and a child's, and they
-				// come back in any order: each is told by the document it is for.
+				// come back in any order: each is told by the document it is for. A make-before-break
+				// `/ws/handover` socket replaces the room's `/ws` socket, so it shares the room key while
+				// keeping its raw `path` and `socket` id for authoritative (`hello`) pairing.
+				let socket = ++nextSocket;
 				let address = new URL(String(url), location.href);
-				let key = `${address.pathname}?${address.searchParams.get("channel") ?? ""}`;
+				let path = address.pathname;
+				let logicalPath = path === "/ws/handover" ? "/ws" : path;
+				let key = `${logicalPath}?${address.searchParams.get("channel") ?? ""}`;
+				let label = path === "/ws/handover" ? ` (${path})` : "";
 				this.addEventListener("open", () => {
-					probe.timeline.push(`${at()} open`);
-					probe.sockets.push({ at: at(), key, kind: "open" });
+					probe.timeline.push(`${at()} open${label}`);
+					probe.sockets.push({ at: at(), key, kind: "open", path, socket });
 				});
 				this.addEventListener("close", event => {
 					probe.closes.push(event.code);
-					probe.timeline.push(`${at()} close ${event.code}`);
-					if (event.code === 1012) probe.sockets.push({ at: at(), key, kind: "cut" });
+					probe.timeline.push(`${at()} close ${event.code}${label}`);
+					probe.sockets.push({
+						at: at(),
+						key,
+						kind: event.code === 1012 ? "cut" : "close",
+						path,
+						socket,
+					});
 				});
 				this.addEventListener("message", event => {
 					if (typeof event.data !== "string") return;
@@ -349,6 +379,7 @@ async function watch(page: Page): Promise<void> {
 					try {
 						let frame = JSON.parse(event.data) as {
 							kind?: string;
+							early?: boolean;
 							planner?: { state: string };
 							reason?: string;
 							reconnectWithinMs?: number;
@@ -361,15 +392,16 @@ async function watch(page: Page): Promise<void> {
 							probe.resets.push(frame.reason ?? "?");
 						}
 						if (frame.kind === "session:restarting") {
-							probe.sockets.push({ at: at(), key, kind: "restarting" });
+							let early = frame.early === true;
+							probe.sockets.push({ at: at(), key, kind: "restarting", path, socket, early });
 							if (probe.watching) {
-								probe.restarting.push(frame.reconnectWithinMs ?? -1);
-								probe.timeline.push(`${at()} restarting`);
+								if (!early) probe.restarting.push(frame.reconnectWithinMs ?? -1);
+								probe.timeline.push(`${at()} restarting${early ? " (early)" : ""}`);
 							}
 						}
 						if (frame.kind === "session:hello") {
-							probe.sockets.push({ at: at(), key, kind: "hello" });
-							if (probe.watching) probe.timeline.push(`${at()} hello`);
+							probe.sockets.push({ at: at(), key, kind: "hello", path, socket });
+							if (probe.watching) probe.timeline.push(`${at()} hello${label}`);
 						}
 					} catch { /* Not a frame of ours. */ }
 				});
@@ -424,21 +456,6 @@ async function watch(page: Page): Promise<void> {
 			// chopin's row to this person alone, for a message it could not take.
 			let note = document.querySelector("[data-quiet-note] .quiet-note-text")?.textContent?.trim();
 			if (note) say(`chopin note ${note}`);
-			if (document.querySelector("[data-agent-offline]")) say("build says the agent is offline");
-			let button = document.querySelector(".machine-button");
-			if (button && probe.machine) {
-				let dot = button.querySelector(".machine-glyph-dot");
-				let look = `${button.getAttribute("aria-label")} | ${
-					dot?.getAttribute("data-state") ?? "-"
-				}/${dot?.getAttribute("data-planner") ?? "-"}`;
-				if (probe.machines.at(-1) !== look) probe.machines.push(look);
-				if (
-					button.getAttribute("aria-label") !== probe.machine
-					|| dot?.getAttribute("data-state") !== "connected"
-					|| dot.hasAttribute("data-planner")
-					|| button.hasAttribute("data-planner")
-				) say(`machine button ${look}`);
-			}
 		}, 25);
 	});
 }
@@ -448,8 +465,7 @@ function probe(page: Page): Promise<Probe_> {
 }
 
 /**
- * Starts the sampling, with the machine button's name to expect (none for a page without one).
- * `comments` holds the page to a comment being written, which a test that writes none during the
+ * Starts the sampling. `comments` holds the page to a comment being written, which a test that writes none during the
  * deploy can ask for. `relaxed` is for a tab the browser froze (see the question cases): its
  * sockets end with no word from the server, so for the page it is an ordinary lost connection,
  * which reads as it is (Build plan is gone while the socket opens again). What is offered must
@@ -457,18 +473,16 @@ function probe(page: Page): Promise<Probe_> {
  */
 async function startWatching(
 	page: Page,
-	machine?: string,
 	options: { comments?: boolean; relaxed?: boolean } = {},
 ): Promise<void> {
-	await page.evaluate(({ machine, options }) => {
+	await page.evaluate(({ options }) => {
 		let probe = (window as unknown as { probe: Probe_ }).probe;
-		probe.machine = machine;
 		probe.comments = options.comments;
 		probe.relaxed = options.relaxed;
 		probe.baseline = (window as unknown as { offers: () => Record<string, string> }).offers();
 		probe.watching = true;
 		(window as unknown as { tab: string }).tab = "kept";
-	}, { machine, options });
+	}, { options });
 }
 
 /** What the page offers is what it offered when watching began. */
@@ -578,15 +592,17 @@ const sending = (page: Page) => chat(page).locator("[data-chat-delivery]");
 async function overlap(
 	page: Page,
 	source = "# Hand-over\n\nSteady text.\n\nA second paragraph.\n\nWords follow:\n",
+	/** More of both servers' environment, such as a pool's. */
+	extra: Record<string, string> = {},
 ) {
 	let database = await freshDatabase();
 	await migrate(database);
-	let a = slotServer("a", database);
+	let a = slotServer("a", database, extra);
 	await until("server A to be ready", async () => {
 		if (a.child.exitCode !== null) throw new Error(`A exited: ${a.log.text.slice(-800)}`);
 		return await ready_("a");
 	});
-	let b = slotServer("b", database);
+	let b = slotServer("b", database, extra);
 	await until("server B to wait in standby", async () => {
 		if (b.child.exitCode !== null) throw new Error(`B exited: ${b.log.text.slice(-800)}`);
 		return (await live("b")) === "standby";
@@ -604,7 +620,7 @@ async function overlap(
 	return { database, room, page, a, b } satisfies World;
 }
 
-/** The document is the signed-in person's own, so its Planner runs on their machine. */
+/** The document is the signed-in person's own, so its Planner runs for them. */
 async function createdBy(database: string, room: string, handle: string): Promise<void> {
 	let sql = new SQL(database);
 	try {
@@ -627,16 +643,17 @@ type Machine = {
 	disconnect(): Promise<unknown>;
 };
 
-/** Pair a machine with a Planner command for the person signed in on `page`, and connect it. */
+/**
+ * A pool machine with a Planner command, paired with a key the pool's operator mints for it, and
+ * connected as a pool VM's connector does.
+ */
 async function pair(page: Page, label: string): Promise<Machine> {
-	let back = page.url();
-	await page.goto(`${ORIGIN}/auth/github/connector?key`);
-	await expect(page).toHaveURL(/\/machines\?server$/);
-	let minted = await (await page.request.post(`${ORIGIN}/api/connector/pairing-keys`, {
-		data: {},
+	let operator = await operatorPage(page.context().browser()!, ORIGIN);
+	let minted = await (await operator.request.post(`${ORIGIN}/api/pool/pairing-keys`, {
+		data: { label },
 		headers: { origin: ORIGIN },
 	})).json() as { key: string };
-	let checkout = { repository: "octo-org/score", commit: "a".repeat(40), label };
+	await operator.context().close();
 	let post = (path: string, body: unknown, extra: Record<string, string> = {}) =>
 		fetch(new URL(path, ORIGIN), {
 			method: "POST",
@@ -644,18 +661,17 @@ async function pair(page: Page, label: string): Promise<Machine> {
 				"content-type": "application/json",
 				[CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOL),
 				...MICROVMS,
+				[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8",
 				[CONNECTOR_VERSION_HEADER]: RELEASE,
 				...extra,
 			},
 			body: JSON.stringify(body),
 		});
-	let paired = await (await post("/api/connector/pairings", {
-		...checkout,
-		key: minted.key,
-	})).json() as { token: string };
+	let paired = await (await post("/api/connector/pairings", { pool: true, key: minted.key, label }))
+		.json() as { token: string };
 	let token = "";
 	let open = async () => {
-		let opened = await post("/api/connector/connections", checkout, {
+		let opened = await post("/api/connector/connections", { label, checkouts: [] }, {
 			[CONNECTOR_PLATFORM_HEADER]: "linux x64",
 			[CONNECTOR_PLANNER_COMMAND_HEADER]: "1",
 			authorization: `Bearer ${paired.token}`,
@@ -664,7 +680,6 @@ async function pair(page: Page, label: string): Promise<Machine> {
 		token = ((await opened.json()) as { token: string }).token;
 	};
 	await open();
-	await page.goto(back);
 	return {
 		post,
 		credential: async document => {
@@ -712,7 +727,17 @@ async function pair(page: Page, label: string): Promise<Machine> {
 async function backend(
 	token: string,
 	document: string,
-	options: { onTurn?: () => void; resumeAfter?: Promise<unknown>; steers?: boolean } = {},
+	options: {
+		onTurn?: () => void;
+		resumeAfter?: Promise<unknown>;
+		steers?: boolean;
+		/**
+		 * Whether it runs each turn on its own person's AI launch, as a pool machine's Planner must
+		 * (it offers `ai-credentials` and `turn-launches`), and reports the models it offers
+		 * (`CATALOG`) as it attaches and again once it has resumed.
+		 */
+		launches?: boolean;
+	} = {},
 ) {
 	let prompts: Array<{ tag: string; prompt: string; at: number; child?: string }> = [];
 	/** What its running turns were given by a person, by the tag the message carries. */
@@ -798,6 +823,8 @@ async function backend(
 				},
 			}
 			: {}),
+		// Its turns call no model, so a launch's grants are only taken.
+		...(options.launches ? { ai() {} } : {}),
 	};
 	/** Turns in flight, and when the machine last did anything: Chopin's own upkeep counts. */
 	let working = 0;
@@ -813,8 +840,9 @@ async function backend(
 			lastActive = performance.now();
 		}
 	};
+	let offers = options.launches ? { capabilities: CATALOG } : {};
 	let state = {
-		client: await connectAgent({ url: ORIGIN, token, document, handlers }),
+		client: await connectAgent({ url: ORIGIN, token, document, handlers, ...offers }),
 	};
 	let watching = (async () => {
 		while (!flags.ended) {
@@ -833,6 +861,7 @@ async function backend(
 					document,
 					handlers,
 					token,
+					...offers,
 				});
 				state.client = resumed.client;
 				resumes.push({ attempts: resumed.attempts, at: performance.now() });
@@ -1030,7 +1059,14 @@ async function mcp(body: unknown, session?: string): Promise<Response> {
 	return response;
 }
 
-/** A document of the signed-in person, whose Planner runs on their paired machine and is attached. */
+/** The composer's model pill. */
+const modelPill = (page: Page) => page.locator(".composer-model-pill");
+
+/**
+ * A document of the signed-in person, whose Planner runs on a pool machine and is attached, each
+ * turn on their own AI account: one they connected, whose models their composer lists while what
+ * the Planner offers isn't known.
+ */
 async function arrange(
 	page: Page,
 	options: {
@@ -1041,31 +1077,66 @@ async function arrange(
 		steers?: boolean;
 	} = {},
 ) {
-	let world = await overlap(page, options.source);
+	let world = await overlap(page, options.source, {
+		...GITHUB_APP_ENV,
+		CHOPIN_OPERATORS: POOL_OPERATOR,
+	});
 	let { room } = world;
 	await options.seed?.(room);
 	await authenticate(page, HANDLE, ORIGIN);
+	// A pool machine runs each turn on its person's own AI accounts.
+	await connectAi(page, ORIGIN);
 	await page.goto(`${ORIGIN}${roomPath(room)}`);
 	await ready(page);
 	await createdBy(world.database, room, HANDLE);
 	let machine = await pair(page, MACHINE);
 	await page.reload();
 	await ready(page);
-	let button = machineButton(page);
-	// While the machine is connected to, the button says so, in its name; Chat draws nothing.
-	await expect(button).toHaveAccessibleName(`Runs on ${MACHINE}. Connecting to ${MACHINE}`);
-	await expect(strip(page)).toHaveCount(0);
+	await page.evaluate(async channel => {
+		let url = new URL(`/ws?channel=${encodeURIComponent(channel)}`, location.href);
+		url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+		let socket = new WebSocket(url);
+		try {
+			await new Promise<void>((resolve, reject) => {
+				socket.addEventListener("open", () => resolve(), { once: true });
+				socket.addEventListener("error", reject, { once: true });
+			});
+			let ask = (kind: string) =>
+				new Promise<{ asked?: boolean }>((resolve, reject) => {
+					let rid = crypto.randomUUID();
+					let timeout = setTimeout(() => reject(new Error(`No response to ${kind}`)), 5_000);
+					let read = (event: MessageEvent<string>) => {
+						let frame = JSON.parse(event.data);
+						if (frame.rid !== rid) return;
+						clearTimeout(timeout);
+						socket.removeEventListener("message", read);
+						resolve(frame);
+					};
+					socket.addEventListener("message", read);
+					socket.send(JSON.stringify({ kind, rid, ts: 0 }));
+				});
+			await ask("plan:open");
+			if (!(await ask("chat:wake")).asked) throw new Error("Planner wasn't requested");
+		} finally {
+			socket.close();
+		}
+	}, room);
 	expect((await machine.poll([])).planners).toEqual([
 		{ id: room, url: expect.stringContaining(ORIGIN) },
 	]);
+	// Chat draws nothing while the machine is connected to.
+	await expect(strip(page)).toHaveCount(0);
 	let planner = await backend(await machine.credential(room), room, {
 		resumeAfter: options.resumeAfter,
 		steers: options.steers,
+		launches: true,
 	});
 	closers.push(() => planner.detach());
-	await expect(button).toHaveAccessibleName(`Runs on ${MACHINE}`);
-	await expect(button.locator(".machine-glyph-dot")).toHaveAttribute("data-state", "connected");
 	await expectPlannerAttached(page);
+	// The composer's model pill lists what the Planner reported, unmarked: its list, not the person's
+	// own accounts'.
+	await expect(modelPill(page)).toHaveAccessibleName(/^Model: Small/);
+	await expect(modelPill(page)).not.toHaveAttribute("data-from-accounts");
 	let connection = connector(
 		machine,
 		() => planner.stopped ? [] : [room],
@@ -1074,8 +1145,8 @@ async function arrange(
 	closers.push(() => connection.stop());
 	let loads = { count: 0 };
 	page.on("load", () => loads.count++);
-	await startWatching(page, `Runs on ${MACHINE}`);
-	return { world, room, machine, planner, connection, button, loads };
+	await startWatching(page);
+	return { world, room, machine, planner, connection, loads };
 }
 
 test("a deploy under an open tab with a connected machine shows nothing, reloads nothing and loses nothing", async ({ page }) => {
@@ -1134,7 +1205,6 @@ test("a deploy under an open tab with a connected machine shows nothing, reloads
 	await expect(status(page)).toHaveAttribute("data-level", "hidden");
 	await expect(content(page)).toHaveAttribute("contenteditable", "true");
 	let seen = await probe(page);
-	console.log(seen.machines.join("\n"));
 	console.log(
 		`resumes ${JSON.stringify(planner.resumes)} closes ${JSON.stringify(planner.closes)}\n`
 			+ `connector: reopened ${connection.reopened}, withdrawn ${connection.withdrawn}\n${
@@ -1217,21 +1287,18 @@ async function holdRow(database: string, room: string, text: string): Promise<vo
 }
 
 /**
- * What the page said of a deploy that was meant to be invisible: nothing, but for the one message
- * it could not send, which says why above the composer and keeps the draft. The machine was shown
- * attached throughout.
+ * What the page said of a deploy that was meant to be invisible: nothing, with no message refused.
+ * The machine was shown attached throughout.
  */
-async function expectOnlyRefusals(page: Page, loads: { count: number }, expectedBanner?: string) {
+async function expectNothingSaid(page: Page, loads: { count: number }) {
 	let seen = await probe(page);
-	expect(seen.violations, seen.timeline.join("\n")).toEqual(
-		expectedBanner ? [`chopin note ${expectedBanner}`] : [],
-	);
+	expect(seen.violations, seen.timeline.join("\n")).toEqual([]);
 	expect(seen.planner.filter(state => state !== "attached")).toEqual([]);
 	expect(seen.resets).toEqual([]);
 	expect(loads.count).toBe(0);
 }
 
-test("messages sent before, during and after the machine's hand-over window each end as started, given to the running turn or refused, and none is lost or left at Sending", async ({ browser, page }) => {
+test("messages sent before, during and after the machine's hand-over window each end as started or given to the running turn, and none is refused, lost or left at Sending", async ({ browser, page }) => {
 	test.setTimeout(240_000);
 	let back = Promise.withResolvers<void>();
 	let { world, room, planner, loads } = await arrange(page, {
@@ -1265,59 +1332,61 @@ test("messages sent before, during and after the machine's hand-over window each
 	await expectGap(done, page);
 
 	// The new process has the lease and the machine is shown attached, but its client has not
-	// resumed, inside its window: the browser sent the message again, and it was refused saying
-	// still connecting, with the typed text kept in the draft and nothing kept on the server. chopin
-	// says so to this person alone, in its quiet row at the end of the transcript.
+	// resumed, inside its window: the browser sent the message again, the worst moment for it, and
+	// it waits for the machine there. Nothing refuses it, and nothing tells the machine yet.
 	let banner = chat(page).locator("[data-quiet-note]");
-	let inWindowWords =
-		`Still connecting to @${HANDLE}'s machine, so this message wasn't sent. Send it again in a moment.`;
-	await expect(banner).toContainText(inWindowWords);
-	await expectChatValue(chatInput(page), "@chopin [m4] sent while the page is between processes");
-	await expect(message(page, "[m4]")).toHaveCount(0);
+	await Bun.sleep(1_000);
+	// Nor does the composer's model pill change: what the Planner offers isn't known here until it
+	// is back, so the page keeps the list the Planner reported, never the person's own accounts'.
+	await expect(modelPill(page)).toHaveAccessibleName(/^Model: Small/);
+	await expect(modelPill(page)).not.toHaveAttribute("data-from-accounts");
+	await expect(banner).toHaveCount(0);
+	await expect(message(page, "[m4]")).toHaveCount(1);
+	await expect(failure(page, "[m4]")).toHaveCount(0);
 	expect(planner.prompts.map(prompt => prompt.tag)).toEqual(["m1"]);
 	expect(planner.resumes).toEqual([]);
 
-	// The machine is back, inside the window, and a message sent now starts a turn.
+	// The machine is back, inside the window: the message that waited starts a turn, once, and so
+	// does one sent now.
 	back.resolve();
 	await until("the Planner to resume", () => planner.resumes.length > 0, WINDOW_MS);
+	await expect(replies(page, "Reply m4")).toHaveCount(1);
 	await quiet(planner);
 	await say(page, keys, "[m5] sent once the machine is back");
 	await expect(replies(page, "Reply m5")).toHaveCount(1);
 	await expect(banner).toHaveCount(0);
 
-	// Each one's end, in the Chat and at the machine: started (m1, m5), given to the running turn,
-	// which read it (m2, m3), or refused with its draft kept (m4). None twice, none at Sending, none waiting.
+	// Each one's end, in the Chat and at the machine: started (m1, m4, m5), or given to the running
+	// turn, which read it (m2, m3). None twice, none refused, none at Sending, none waiting.
 	await expect(replies(page, "Reply m1")).toHaveCount(1);
 	await expect(replies(page, "Read m2")).toHaveCount(1);
 	await expect(replies(page, "Read m3")).toHaveCount(1);
-	await expect(replies(page, "Reply m4")).toHaveCount(0);
-	await expect(message(page, "[m4]")).toHaveCount(0);
-	for (let tag of ["m1", "m2", "m3", "m5"]) {
+	await expect(replies(page, "Reply m4")).toHaveCount(1);
+	for (let tag of ["m1", "m2", "m3", "m4", "m5"]) {
 		await expect(message(page, `[${tag}]`)).toHaveCount(1);
 		await expect(failure(page, `[${tag}]`)).toHaveCount(0);
 	}
 	await expect(sending(page)).toHaveCount(0);
 	await expect(chat(page).locator('[data-chat-state="queued"]')).toHaveCount(0);
 	await Bun.sleep(1_000);
-	expect(tagsOf(planner.prompts)).toEqual(["m1", "m5"]);
+	expect(tagsOf(planner.prompts)).toEqual(["m1", "m4", "m5"]);
 	expect(tagsOf(planner.steered)).toEqual(["m2", "m3"]);
 	expect(planner.errors).toEqual([]);
-	await expectOnlyRefusals(page, loads, inWindowWords);
+	await expectNothingSaid(page, loads);
 
-	// The refused message was never kept: a tab opened afterwards has the other four, once, and
-	// the server holds no row for any of them.
+	// A tab opened afterwards has all five, once, and the server holds no row for any of them.
 	let later = await browser.newContext();
 	closers.push(() => later.close());
 	let fresh = await later.newPage();
 	await authenticate(fresh, "hubot", ORIGIN);
 	await fresh.goto(`${ORIGIN}${roomPath(room)}`);
 	await ready(fresh);
-	await expect.poll(() => sentTags(fresh)).toEqual(["m1", "m2", "m3", "m5"]);
+	await expect.poll(() => sentTags(fresh)).toEqual(["m1", "m2", "m3", "m4", "m5"]);
 	expect(await rowStates(world.database, room)).toEqual([]);
 });
 
 for (let steers of [true, false]) {
-	test(`a turn running when the deploy begins is not cut off or run twice, and a message sent to it ${steers ? "reaches it" : "is refused with words, kept nowhere, and starts a turn when sent again"}`, async ({ page }) => {
+	test(`a turn running when the deploy begins is not cut off or run twice, and a message sent to it ${steers ? "reaches it" : "is refused by nothing: the browser sends it on to the next process, which starts a turn for it"}`, async ({ page }) => {
 		test.setTimeout(180_000);
 		let { world, room, planner, loads } = await arrange(page, { steers });
 		let keys = keyboard();
@@ -1328,20 +1397,16 @@ for (let steers of [true, false]) {
 		let deploy = beginDeploy(world);
 		await deploy.told;
 		await say(page, keys, "[m2] sent to the turn the old process waits for");
-		let busyWords =
-			"chopin can't take messages while it works on this machine. Stop it to ask now.";
 		let banner = chat(page).locator("[data-quiet-note]");
 		if (steers) {
 			await until("the message to reach the turn", () => planner.steered.length === 1);
 			await expect(message(page, "[m2]")).toHaveCount(1);
 			await expect(failure(page, "[m2]")).toHaveCount(0);
 		} else {
-			await expect(banner).toContainText(busyWords);
-			await expectChatValue(
-				chatInput(page),
-				"@chopin [m2] sent to the turn the old process waits for",
-			);
-			await expect(message(page, "[m2]")).toHaveCount(0);
+			// The stopping process keeps nothing new and answers nothing: the browser holds it, sending.
+			await expect(banner).toHaveCount(0);
+			await expectChatValue(chatInput(page), "");
+			await expect(failure(page, "[m2]")).toHaveCount(0);
 			expect(planner.steered).toEqual([]);
 		}
 		// Still running: the old process has not cut it off, and it has not begun again.
@@ -1358,30 +1423,18 @@ for (let steers of [true, false]) {
 		// It ended cleanly: one reply, read what it was given, and no notice of being stopped.
 		await expect(replies(page, "Reply m1")).toHaveCount(1);
 		await expect(replies(page, "Read m2")).toHaveCount(steers ? 1 : 0);
+		// The new process has the message the browser sent on, and answers it once.
+		if (!steers) await expect(replies(page, "Reply m2")).toHaveCount(1);
 		await expect(chat(page).getByText(/stopped|cut off|interrupted|did not read/i)).toHaveCount(0);
-		await expect(message(page, "[m2]")).toHaveCount(steers ? 1 : 0);
+		await expect(message(page, "[m2]")).toHaveCount(1);
 		await Bun.sleep(1_000);
-		expect(tagsOf(planner.prompts)).toEqual(["m1"]);
+		expect(tagsOf(planner.prompts)).toEqual(steers ? ["m1"] : ["m1", "m2"]);
 		expect(tagsOf(planner.steered)).toEqual(steers ? ["m2"] : []);
 		expect(await rowStates(world.database, room)).toEqual([]);
-
-		if (!steers) {
-			// Nothing was kept on the server, and the typed text stayed in the draft through the
-			// deploy: pressing Enter sends it, and the new process answers it once.
-			await expectChatValue(
-				chatInput(page),
-				"@chopin [m2] sent to the turn the old process waits for",
-			);
-			await quiet(planner);
-			await keys.run(() => chatInput(page).press("Enter"), true);
-			await expect(replies(page, "Reply m2")).toHaveCount(1);
-			await expect(banner).toHaveCount(0);
-			await expectChatValue(chatInput(page), "");
-			expect(tagsOf(planner.prompts)).toEqual(["m1", "m2"]);
-		}
+		await expect(banner).toHaveCount(0);
 		await expect(sending(page)).toHaveCount(0);
 		expect(planner.errors).toEqual([]);
-		await expectOnlyRefusals(page, loads, steers ? undefined : busyWords);
+		await expectNothingSaid(page, loads);
 	});
 }
 
@@ -1443,7 +1496,7 @@ test("once the new release has the lease the transcript holds no waiting or ghos
 	expect(tagsOf(planner.steered)).toEqual(["m2"]);
 	expect(planner.prompts.some(prompt => prompt.prompt.includes("[h1]"))).toBe(false);
 	expect(planner.errors).toEqual([]);
-	await expectOnlyRefusals(page, loads);
+	await expectNothingSaid(page, loads);
 });
 
 test("a Decision answered while the old process waits for the turn that asked it reaches that turn once, and starts no second one after the deploy", async ({ page }) => {
@@ -1521,7 +1574,7 @@ test("a comment being written across a deploy keeps its words and its offer to s
 	await card.getByRole("textbox", { name: "Comment" }).fill("half a thought");
 	let loads = { count: 0 };
 	page.on("load", () => loads.count++);
-	await startWatching(page, undefined, { comments: true });
+	await startWatching(page, { comments: true });
 
 	let deploy = beginDeploy(world);
 	await deploy.released;
@@ -1611,7 +1664,7 @@ for (
 		await expectPlannerAttached(other);
 		let loads = { count: 0 };
 		page.on("load", () => loads.count++);
-		await startWatching(page, undefined, { relaxed: tab === "frozen" });
+		await startWatching(page, { relaxed: tab === "frozen" });
 		await startWatching(other);
 
 		let keys = keyboard();

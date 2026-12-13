@@ -31,9 +31,13 @@ import { motionContract } from "../motion-contract";
 import { currentShortcutPlatform, shortcutLabel } from "../shortcuts";
 import { draftPlaceholder } from "./ask-chopin";
 import { ModelPill, ModelPillPending, ModelPillUnavailable } from "./assistant-ui/model-pill";
+import { OsChip } from "./os-chip";
+import { MachineLightEdge } from "../machine-light-edge";
 import type { Format } from "./format";
+import type { MachineLightDrawn } from "../machine-light";
 import type { FileView } from "./attachments/files";
 import type { ComposerModel } from "./use-model-choice";
+import type { RunnerOs } from "./os-chip";
 import type { DraftInputHandle, DraftInputProps } from "./draft-input";
 import type { RichDraftHandle } from "./rich/rich-draft-input";
 import "./composer.css";
@@ -42,6 +46,10 @@ const MOTION = motionContract("collapse");
 
 /** The files of the message, drawn by code that loads when the first one is added. */
 let StagedFiles = lazy(() => import("./attachments/staged-files"));
+/** The saved points chip, whose code loads once a document's Planner may have saved points. */
+let SavedPointsChip = lazy(() =>
+	import("./saved-points").then(module => ({ default: module.SavedPointsChip }))
+);
 
 /**
  * The draft's rich text is Lexical, which is fetched beside the page's code rather than in it, as
@@ -139,6 +147,29 @@ export type ChatComposerProps = {
 	 * while its machine has yet to say which models it runs, the pill waiting for them.
 	 */
 	model?: ComposerModel;
+	/**
+	 * Present where the server runs a pool: the OS the document's runner runs, beside the model
+	 * pill, and the choice of the other until it is `fixed` (once chopin is asked to work on the
+	 * document, even while that work waits for a machine), then a new document on the other.
+	 */
+	os?: {
+		os: RunnerOs;
+		fixed: boolean;
+		disabled: boolean;
+		onChoose: (os: RunnerOs) => void;
+		onNewDocument: (os: RunnerOs) => void;
+	};
+	/**
+	 * Present once the document's Planner has started on Linux, where it may have saved points: the
+	 * saved points chip (`SavedPointsChip`) for `document`, which shows once one is saved.
+	 */
+	savedPoints?: { document: string; disabled: boolean };
+	/**
+	 * Present while the session strip says the document's machine is on its way (`useMachineLight`):
+	 * a light runs round the box's edge and the OS chip's mark glows; `ready` is the one ring that
+	 * settles once the machine is ready.
+	 */
+	light?: MachineLightDrawn;
 	/** Present when `#` references are on: the instructions and the Mention docs button. */
 	references?: { disabled: boolean; onMentionDocs: () => void };
 	/** The formatting toolbar above the draft, which `shown` says is on, and the Aa button that turns it off. */
@@ -192,6 +223,9 @@ export function ChatComposer(
 		alone = false,
 		chopin,
 		model,
+		os,
+		savedPoints,
+		light,
 		notice,
 		banner,
 		unavailable,
@@ -411,6 +445,7 @@ export function ChatComposer(
 					}
 					: undefined}
 			>
+				{light && !unavailable && <MachineLightEdge drawn={light} />}
 				{pickers}
 				{linking && !unavailable && (
 					<LinkForm
@@ -632,6 +667,24 @@ export function ChatComposer(
 											onClick={dictation.onToggle}
 											title={dictation.tooltip}
 										/>
+									)}
+									{os && (
+										<OsChip
+											disabled={os.disabled}
+											fixed={os.fixed}
+											lit={!!light && light !== "ready"}
+											onChoose={os.onChoose}
+											onNewDocument={os.onNewDocument}
+											os={os.os}
+										/>
+									)}
+									{savedPoints && (
+										<Suspense fallback={null}>
+											<SavedPointsChip
+												disabled={savedPoints.disabled}
+												document={savedPoints.document}
+											/>
+										</Suspense>
 									)}
 									{model && ("pending" in model
 										? <ModelPillPending model={model} />

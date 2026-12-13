@@ -1,4 +1,4 @@
-import { createChannel } from "./database";
+import { createChannel, ownProject } from "./database";
 import { authenticate, expect, roomPath, test } from "./room";
 import { expectInsideViewport, expectNoHorizontalOverflow } from "./responsive";
 import { recordRoomMounts } from "./room-mounts";
@@ -64,22 +64,25 @@ test("organization admission rejects outsiders and pending members", async ({ ba
 });
 
 test("an authenticated user adds a Project and creates its first document", async ({ baseURL, page }) => {
-	await authenticate(page, `project-creator-${crypto.randomUUID()}`, baseURL!);
+	// A project of the test's own has no document yet: added, it opens none of another test's.
+	let { repository, writer } = ownProject();
+	await authenticate(page, writer("creator"), baseURL!);
 	await page.goto("/");
 
 	let dialog = addProjectDialog(page);
 	let search = dialog.getByRole("textbox", { name: "Search repositories" });
 	await expect(dialog).toBeVisible();
 	await expect(search).toBeFocused();
-	await repositoryOption(page, "score").click();
+	await repositoryOption(page, repository.name).click();
 	let projects = page.getByRole("complementary", { name: "Projects" });
-	await expect(projects.getByRole("button", { name: /^score(?:, \d+ unanswered decisions?)?$/ }))
-		.toBeVisible();
-	let pencil = projects.getByRole("button", { name: "New document in score" });
+	await expect(projects.getByRole("button", { name: repository.name, exact: true })).toBeVisible();
+	let pencil = projects.getByRole("button", { name: `New document in ${repository.name}` });
 	await pencil.locator("..").hover();
 	await pencil.click();
 
-	await expect(page).toHaveURL(/\/documents\/octo-org\/score\/[a-z]+-[a-z]+$/);
+	await expect(page).toHaveURL(
+		new RegExp(`/documents/octo-org/${repository.name}/[a-z]+-[a-z]+$`),
+	);
 	let activeRoute = page.locator("[data-content-swap-state]:not([inert])").filter({
 		has: page.getByRole("group", { includeHidden: true, name: /^Document: / }),
 	});
@@ -226,7 +229,13 @@ test("a stale document resolution cannot canonicalize while another document is 
 		},
 	);
 	await authenticate(page, "stale-document-route", baseURL!);
-	await page.goto(stalePath);
+	// Opened from inside the app, as the next one is: a page loaded at a document's address reads it
+	// as it starts, before the document's view exists to wait for it.
+	await page.goto("/");
+	await page.evaluate(path => {
+		history.pushState(null, "", path);
+		dispatchEvent(new PopStateEvent("popstate"));
+	}, stalePath);
 	await staleCaptured.promise;
 	await page.evaluate(path => {
 		history.pushState(null, "", path);
@@ -371,7 +380,9 @@ test("a transient channel failure retries the safe read", async ({ baseURL, page
 		"**/api/repositories/octo-org/score/documents/release-readiness",
 		async route => {
 			attempts++;
-			if (attempts === 1) {
+			// The page reads the document as it starts, and a failure of that is not shown: the opening
+			// reads for itself, and it is that read's failure the reader sees.
+			if (attempts <= 2) {
 				await route.fulfill({ status: 503, json: { error: "storage is unavailable" } });
 				return;
 			}
@@ -386,7 +397,7 @@ test("a transient channel failure retries the safe read", async ({ baseURL, page
 	await page.getByRole("button", { name: "Try again" }).click();
 	await expect(page.getByLabel(`Document: ${recoveryChannel.title}`))
 		.toBeVisible();
-	expect(attempts).toBe(2);
+	expect(attempts).toBe(3);
 });
 
 test("an unknown direct channel link stays privacy-safe", async ({ baseURL, page }) => {

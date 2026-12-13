@@ -121,7 +121,8 @@ async function fixture(vaultFailure = false, initialInterval = 1) {
 			waits.push({ ms, release });
 			signal.addEventListener("abort", release, { once: true });
 		});
-	let server = () => {
+	/** A server process; `writer` says whether it holds the writer lease, as main.ts's does. */
+	let server = (writer?: () => boolean) => {
 		let router = new Router();
 		let auth = registerAuthRoutes(router, {
 			config,
@@ -132,6 +133,7 @@ async function fixture(vaultFailure = false, initialInterval = 1) {
 			delay,
 			agent: false,
 			clock: () => now,
+			...(writer ? { writer } : {}),
 		});
 		return { router, auth };
 	};
@@ -387,6 +389,115 @@ describe("browser-bound local sign-in", () => {
 		let response = await restoring;
 		expect(await response.json()).toMatchObject({ user: null });
 		expect(f.values.size).toBe(0);
+	});
+
+	it("answers a restore it can't end as the sign-out asked, past the writer lease, with a 503 to ask again", async () => {
+		let f = await fixture();
+		let first = f.server();
+		let started = await f.request(first.router, "/auth/device", "POST");
+		let attempt = pair(cookies(started)[0]!);
+		f.approve();
+		f.waits.shift()!.release();
+		await f.wait("authorized", first.router, attempt);
+		let completed = await f.request(first.router, "/auth/device/complete", "POST", attempt);
+		let binding = pair(cookies(completed).find(value => value.startsWith("chopin_local_binding"))!);
+		let writer = true;
+		let restarted = f.server(() => writer);
+		// The restore is making the browser's login when the sign-out lands.
+		let creating = Promise.withResolvers<void>();
+		let proceed = Promise.withResolvers<void>();
+		let create = f.storage.sessions.create.bind(f.storage.sessions);
+		f.storage.sessions.create = async input => {
+			creating.resolve();
+			await proceed.promise;
+			return create(input);
+		};
+		let restoring = f.request(restarted.router, "/api/session", "GET", binding);
+		await creating.promise;
+		let logout = await f.request(restarted.router, "/auth/logout", "POST", binding);
+		expect(logout.status).toBe(204);
+		// The process loses its lease before the restore can end the login it just made.
+		writer = false;
+		proceed.resolve();
+		let response = await restoring;
+		expect(response.status).toBe(503);
+		expect(response.headers.get("retry-after")).toBe("1");
+		expect(cookies(response)).toEqual([]);
+	});
+
+	it("completes a sign-in that replaces another whose sign-out fails, and warns without naming its secrets", async () => {
+		let f = await fixture();
+		let writer = true;
+		let { router } = f.server(() => writer);
+		let start = async (cookie = "") => {
+			let result = await f.request(router, "/auth/device", "POST", cookie);
+			let attempt = pair(cookies(result)[0]!);
+			f.approve();
+			f.waits.shift()!.release();
+			await f.wait("authorized", router, attempt);
+			return attempt;
+		};
+		let first = await start();
+		let original = cookies(await f.request(router, "/auth/device/complete", "POST", first));
+		let oldBinding = pair(original.find(value => value.startsWith("chopin_local_binding"))!);
+		let oldSession = pair(original.find(value => value.startsWith("chopin_session"))!);
+		let second = await start(`${oldBinding}; ${oldSession}`);
+		// The process can't sign the replaced login out: it no longer holds the writer lease.
+		writer = false;
+		let warned: unknown[][] = [];
+		let warn = console.warn;
+		console.warn = (...values: unknown[]) => warned.push(values);
+		let replaced: Response;
+		try {
+			replaced = await f.request(
+				router,
+				"/auth/device/complete",
+				"POST",
+				`${second}; ${oldBinding}; ${oldSession}`,
+			);
+		} finally {
+			console.warn = warn;
+		}
+		expect(await replaced.json()).toEqual({ status: "complete" });
+		let logged = JSON.stringify(warned);
+		expect(logged).toContain("could not sign out the local sign-in this one replaced");
+		expect(logged).not.toContain("saved credentials");
+		expect(logged).not.toContain(oldSession.split("=")[1]!);
+		expect(logged).not.toContain(oldBinding.split("=")[1]!);
+
+		// Its saved credentials can't be deleted: the warning names the file to delete by hand.
+		writer = true;
+		let current = pair(cookies(replaced).find(value => value.startsWith("chopin_session"))!);
+		let currentBinding = pair(
+			cookies(replaced).find(value => value.startsWith("chopin_local_binding"))!,
+		);
+		let third = await start(`${currentBinding}; ${current}`);
+		let remove = f.credentials.delete.bind(f.credentials);
+		f.credentials.delete = async () => {
+			throw new Error("permission denied");
+		};
+		warned = [];
+		console.warn = (...values: unknown[]) => warned.push(values);
+		try {
+			replaced = await f.request(
+				router,
+				"/auth/device/complete",
+				"POST",
+				`${third}; ${currentBinding}; ${current}`,
+			);
+		} finally {
+			console.warn = warn;
+			f.credentials.delete = remove;
+		}
+		expect(await replaced.json()).toEqual({ status: "complete" });
+		logged = JSON.stringify(warned);
+		expect(logged).toContain(
+			"could not delete the saved credentials of the local sign-in this one",
+		);
+		expect(logged).toContain(f.root);
+		expect(logged).not.toContain("could not sign out");
+		expect(logged).not.toContain(current.split("=")[1]!);
+		expect(logged).not.toContain(currentBinding.split("=")[1]!);
 	});
 
 	it("declining a replacement leaves the active binding untouched; success removes the old one", async () => {

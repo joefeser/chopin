@@ -6,12 +6,15 @@ import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { FIXTURE_HEAD } from "./fixture-checkout";
+
 let issuedCodes = new Map<string, string>();
 let nextCode = 0;
 let network = globalThis.fetch;
 
 const repositories = [
 	{
+		id: 1001,
 		node_id: "R_score",
 		owner: { login: "octo-org", avatar_url: "https://example.invalid/octo-org.png" },
 		name: "score",
@@ -22,6 +25,7 @@ const repositories = [
 		permissions: { pull: true, push: true, admin: false },
 	},
 	{
+		id: 1002,
 		node_id: "R_notes",
 		owner: { login: "octocat", avatar_url: "https://example.invalid/octocat.png" },
 		name: "notes",
@@ -32,6 +36,7 @@ const repositories = [
 		permissions: { pull: true, push: false, admin: false },
 	},
 	...Array.from({ length: 12 }, (_, index) => ({
+		id: 1101 + index,
 		node_id: `R_archive_${index + 1}`,
 		owner: { login: "octo-org", avatar_url: "https://example.invalid/octo-org.png" },
 		name: `archive-${index + 1}`,
@@ -48,8 +53,8 @@ const CREATOR_WRITABLE = new Set(["archive-1", "archive-8", "archive-9"]);
 // A person of octo-org/score whose access is whatever the file named for it says whenever GitHub is
 // asked: "writer" lets them push, "revoked" takes the repository away, "unavailable" answers as
 // GitHub does when it cannot be reached, and anything else, or no file, leaves them a reader. The
-// test that owns the handle writes the file; the same path is made in e2e/reaction-access.e2e.ts
-// and e2e/chat-typing.e2e.ts.
+// test that owns the handle writes the file; the same path is made in e2e/reaction-access.e2e.ts,
+// e2e/chat-typing.e2e.ts and e2e/research-offers.e2e.ts.
 const ACCESS_GATED = "gated-access-";
 
 function accessGate(handle: string): string {
@@ -62,22 +67,13 @@ const SCORE_READER = "score-reader-";
 const SCORE_OUTSIDER = "score-outsider-";
 // An administrator of octo-org/score, who may delete anyone's document in it.
 const SCORE_ADMIN = "score-admin-";
-// Someone who shares a machine in a test sees one repository, a private one of their own, so the
-// machine is listed to nobody else on the server: a shared machine serves every repository its
-// owner can push to, and a teammate sees it wherever they can push to one too.
-const MACHINE_SHARER = "machine-sharer-";
-// Someone GitHub gives no Copilot token: no Copilot subscription. Everyone else has Copilot.
+// Everyone whose handle starts `own-<key>-` sees, beside what everyone sees, the private
+// octo-org/own-<key>, and may push to it, unless the handle goes on `reader-`, who may only read
+// it. A test that reads or counts a whole project has that project to itself, whatever other tests
+// and other runs of it do beside it (`ownProject` in e2e/database.ts).
+const OWN_PROJECT = /^own-([0-9a-f]{8})-(reader-)?/;
+// Someone Copilot says can't use Copilot: no Copilot subscription. Everyone else has Copilot.
 const NO_COPILOT = "no-copilot-";
-// GitHub's answer for an account with no Copilot subscription, as it tells Copilot's own clients.
-const NO_SEAT = {
-	message: "You do not have access to GitHub Copilot.",
-	error_details: {
-		notification_id: "no_copilot_access",
-		message: "No access to GitHub Copilot found.",
-		title: "Account unavailable",
-		url: "https://github.com/features/copilot",
-	},
-};
 // An OpenAI key the fake OpenAI accepts; any other is refused.
 const OPENAI_KEY = "sk-e2e-";
 // Someone whose Copilot account lists models a picker offers (see `listedModels`); everyone
@@ -146,9 +142,13 @@ const MODEL_CATALOG = {
 	},
 };
 
-function sharerRepository(handle: string) {
-	let name = `relay-${handle.slice(MACHINE_SHARER.length)}`;
+/** GitHub's numbers for a test's own projects start here, past every fixed repository's. */
+const OWN_NUMBERS = 2 ** 32;
+
+function ownRepository(key: string, push = true) {
+	let name = `own-${key}`;
 	return {
+		id: OWN_NUMBERS + Number.parseInt(key, 16),
 		node_id: `R_${name}`,
 		owner: { login: "octo-org", avatar_url: "https://example.invalid/octo-org.png" },
 		name,
@@ -156,7 +156,7 @@ function sharerRepository(handle: string) {
 		private: true,
 		html_url: `https://github.com/octo-org/${name}`,
 		default_branch: "main",
-		permissions: { pull: true, push: true, admin: false },
+		permissions: { pull: true, push, admin: false },
 	};
 }
 
@@ -254,21 +254,14 @@ const references = new Map<string, unknown>([
 	["issues/7", issueFixture(7, "Support GitLab links", "closed", "not_planned")],
 ]);
 
-// One synthetic principal models an App permission being revoked after socket
-// admission. The test invalidates the same access cache a real setup callback
-// invalidates before asking the server to recheck this identity.
-const revokedViewerRepositoryReads = new Map<string, number>();
-
 function copilotGate(handle: string): string {
 	return join(tmpdir(), "chopin-e2e-copilot", handle);
 }
 
 /**
- * What GitHub says of a token's Copilot access, by its person's gate: `none` (no seat), `unknown`
- * (GitHub failing), `refused` (a seat-holder's sign-in GitHub won't exchange, as it refuses a GitHub
- * App's user token, which Copilot's model API takes itself), or empty, a seat. A token pasted in is
- * `none` when it says `no-copilot`, and `refused` when it says `refused`, which Copilot's model API
- * refuses too unless it is a personal access token.
+ * What Copilot says of a token's access, by its person's gate: `none` (no seat), `unknown` (Copilot
+ * failing), or empty, a seat. A token pasted in is `none` when it says `no-copilot`, and `refused`,
+ * a token Copilot won't authenticate, when it says `refused`.
  */
 async function copilotGateFor(token: string): Promise<string> {
 	let handle = /^ghu_e2e_(.+)_\d+$/.exec(token)?.[1];
@@ -283,30 +276,17 @@ async function copilotGateFor(token: string): Promise<string> {
 		: "";
 }
 
-async function copilotToken(authorization: string): Promise<Response> {
-	let token = /^token (\S+)$/.exec(authorization)?.[1] ?? "";
-	let access = await copilotGateFor(token);
-	if (access === "none") return json(NO_SEAT, { status: 403 });
-	// GitHub exchanges only Copilot's own clients' tokens. It refuses a GitHub App's user token with
-	// a page that says nothing about the account, and a personal access token as not found.
-	if (access === "refused") {
-		return new Response(
-			"403 Forbidden. For more on scraping GitHub, see the Terms of Service.\n",
-			{ status: 403, headers: { "content-type": "text/plain; charset=utf-8" } },
-		);
-	}
-	if (/^(ghp|github_pat)_/.test(token)) return json({ message: "Not Found" }, { status: 404 });
-	if (access === "unknown") return json({ message: "Service Unavailable" }, { status: 503 });
-	return json({ token: `tid=e2e;${token}`, expires_at: Math.floor(Date.now() / 1000) + 1_800 });
-}
-
 /** Copilot's model list, asked with a GitHub token itself, which it takes from a seat-holder. */
 async function copilotModels(authorization: string): Promise<Response> {
-	// A GitHub token Copilot takes itself, or the Copilot token GitHub exchanged one for.
-	let token = (/^Bearer (\S+)$/.exec(authorization)?.[1] ?? "").replace(/^tid=e2e;/, "");
+	let token = /^Bearer (\S+)$/.exec(authorization)?.[1] ?? "";
 	let access = await copilotGateFor(token);
 	if (access === "unknown") return new Response("service unavailable", { status: 503 });
-	if (access === "none" || !/^(ghu_e2e|ghp|github_pat)_/.test(token)) {
+	if (access === "none") {
+		return new Response("unauthorized: not authorized to use this Copilot feature\n", {
+			status: 403,
+		});
+	}
+	if (access === "refused") {
 		return new Response("unauthorized: token authentication failed", { status: 401 });
 	}
 	let handle = /^ghu_e2e_(.+)_\d+$/.exec(token)?.[1];
@@ -366,7 +346,6 @@ let fake = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof f
 	if (url.origin === "https://api.github.com") {
 		let requestHeaders = new Headers(init?.headers);
 		let authorization = requestHeaders.get("authorization") ?? "";
-		if (url.pathname === "/copilot_internal/v2/token") return copilotToken(authorization);
 		let app = await asTheApp(url, authorization, init);
 		if (app) return app;
 		let authorized = /^Bearer ghu_e2e_(.+)_\d+$/.exec(authorization);
@@ -384,7 +363,8 @@ let fake = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof f
 				? [{ ...repository, permissions: { ...repository.permissions, push: true } }]
 				: [repository];
 		});
-		if (handle.startsWith(MACHINE_SHARER)) accessibleRepositories = [sharerRepository(handle)];
+		let own = OWN_PROJECT.exec(handle);
+		if (own) accessibleRepositories.push(ownRepository(own[1]!, !own[2]));
 		let tagged = (value: unknown, etag: string, responseInit: ResponseInit = {}) => {
 			let headers = new Headers(responseInit.headers);
 			headers.set("etag", etag);
@@ -417,18 +397,6 @@ let fake = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof f
 				available = available.map(value => ({
 					...value,
 					permissions: { ...value.permissions, push: false },
-				}));
-			}
-			if (handle.startsWith("revoked-after-admission-")) {
-				let reads = revokedViewerRepositoryReads.get(handle) ?? 0;
-				revokedViewerRepositoryReads.set(handle, reads + 1);
-				available = available.map(value => ({
-					...value,
-					permissions: {
-						...value.permissions,
-						pull: value.name === "score" ? reads === 0 : value.permissions.pull,
-						push: false,
-					},
 				}));
 			}
 			if (handle.startsWith(ACCESS_GATED)) {
@@ -468,8 +436,9 @@ let fake = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof f
 				`"repositories-${handle}-102-${url.searchParams.get("page") ?? "1"}"`,
 			);
 		}
-		// The head a machine with no checkout of octo-org/score clones.
-		if (url.pathname === "/repos/octo-org/score/commits/main") return json({ sha: "b".repeat(40) });
+		// The head a machine with no checkout of octo-org/score clones, which a test's fixture checkout
+		// has (`fixtureCheckout`).
+		if (url.pathname === "/repos/octo-org/score/commits/main") return json({ sha: FIXTURE_HEAD });
 		// A commit a Planner pushed for its plan's files: GitHub has every one but the zero SHA.
 		let commit = /^\/repos\/octo-org\/score\/commits\/([0-9a-f]{40})$/.exec(url.pathname)?.[1];
 		if (commit) {
@@ -477,8 +446,9 @@ let fake = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof f
 				? json({ message: `No commit found for SHA: ${commit}` }, { status: 422 })
 				: json({ sha: commit });
 		}
-		// The files of octo-org/score, which a message can mention.
-		if (url.pathname === "/repos/octo-org/score/git/trees/main") {
+		// The files of octo-org/score, which a message can mention; a project of a test's own has the
+		// same files.
+		if (/^\/repos\/octo-org\/(?:score|own-[0-9a-f]{8})\/git\/trees\/main$/.test(url.pathname)) {
 			return json({
 				truncated: false,
 				tree: [
@@ -519,7 +489,20 @@ globalThis.fetch = Object.assign(fake, { preconnect: network.preconnect });
 /** The e2e App's id, with the key playwright.config.ts gives the servers. */
 const APP_ID = 4242;
 const BOT = { login: "chopin-e2e[bot]", id: 4_242_000, node_id: "BOT_chopin_e2e" };
+const INSTALLED_PERMISSIONS = { contents: "write", pull_requests: "write", metadata: "read" };
 let mintedTokens = 0;
+
+/** An octo-org repository, which the App's installation covers, by its name or GitHub's number. */
+function installedRepository(named: unknown) {
+	if (typeof named === "number" && named >= OWN_NUMBERS && named < OWN_NUMBERS + 2 ** 32) {
+		return ownRepository((named - OWN_NUMBERS).toString(16).padStart(8, "0"));
+	}
+	let key = typeof named === "string" ? /^own-([0-9a-f]{8})$/.exec(named)?.[1] : undefined;
+	if (key) return ownRepository(key);
+	return repositories.find(value =>
+		value.owner.login === "octo-org" && (value.name === named || value.id === named)
+	);
+}
 
 /**
  * GitHub as Chopin's GitHub App sees it: the App (by its JWT) finds its installation on an
@@ -538,24 +521,53 @@ async function asTheApp(url: URL, authorization: string, init?: RequestInit) {
 		}
 		let installed = /^\/repos\/octo-org\/[\w.-]+\/installation$/.test(url.pathname);
 		if (installed) {
-			return json({
-				id: 101,
-				suspended_at: null,
-				permissions: { contents: "write", pull_requests: "write", metadata: "read" },
-			});
+			return json({ id: 101, suspended_at: null, permissions: INSTALLED_PERMISSIONS });
 		}
 		if (url.pathname === "/app/installations/101/access_tokens" && init?.method === "POST") {
-			let asked = JSON.parse(String(init.body ?? "{}")) as { permissions?: unknown };
+			let asked = JSON.parse(String(init.body ?? "{}")) as {
+				permissions?: Record<string, string>;
+				repositories?: unknown[];
+				repository_ids?: unknown[];
+			};
+			// As GitHub answers: the repositories asked for, by name or by number, each one the
+			// installation covers, and `metadata: read` added to whatever permissions were asked.
+			let named = [...asked.repositories ?? [], ...asked.repository_ids ?? []];
+			let found = named.map(installedRepository);
+			if (found.some(value => !value)) {
+				return json({
+					message:
+						"There is at least one repository that does not exist or is not accessible to the "
+						+ "parent installation.",
+				}, { status: 422 });
+			}
 			return json({
 				token: `ghs_e2e_app_${++mintedTokens}`,
 				expires_at: new Date(Date.now() + 3_600_000).toISOString(),
-				permissions: asked.permissions ?? {},
+				permissions: { metadata: "read", ...asked.permissions ?? INSTALLED_PERMISSIONS },
+				repository_selection: "selected",
+				...(named.length > 0 ? { repositories: found } : {}),
 			}, { status: 201 });
 		}
 		return json({ message: "Not Found" }, { status: 404 });
 	}
 	if (!/^Bearer ghs_e2e_app_\d+$/.test(authorization)) return undefined;
 	if (url.pathname === "/installation/token") return new Response(null, { status: 204 });
+	// What a read-only token reads for a teammate's launch, or for GitHub's number of a repository:
+	// the repository, and its commits.
+	let repository = /^\/repos\/octo-org\/([\w.-]+)$/.exec(url.pathname)?.[1];
+	if (repository) {
+		let found = installedRepository(repository);
+		return found ? json(found) : json({ message: "Not Found" }, { status: 404 });
+	}
+	if (url.pathname === "/repos/octo-org/score/commits/main") return json({ sha: FIXTURE_HEAD });
+	// A commit a Planner pushed for its plan's files, which a build starts from: GitHub has every
+	// one but the zero SHA, as a person's token reads them above.
+	let commit = /^\/repos\/octo-org\/score\/commits\/([0-9a-f]{40})$/.exec(url.pathname)?.[1];
+	if (commit) {
+		return commit === "0".repeat(40)
+			? json({ message: `No commit found for SHA: ${commit}` }, { status: 422 })
+			: json({ sha: commit });
+	}
 	let user = /^\/users\/([^/]+)$/.exec(url.pathname)?.[1];
 	if (user) {
 		let login = decodeURIComponent(user);
@@ -573,8 +585,11 @@ async function asTheApp(url: URL, authorization: string, init?: RequestInit) {
 	if (permission) {
 		let login = decodeURIComponent(permission[2]!);
 		let push = !login.startsWith(SCORE_READER) && !login.startsWith(SCORE_OUTSIDER)
-			&& login !== "readonly";
-		return json({ permission: push ? "write" : "read", user: { login, permissions: { push } } });
+			&& login !== "readonly" && !OWN_PROJECT.exec(login)?.[2];
+		return json({
+			permission: push ? "write" : "read",
+			user: { login, node_id: `U_${login}`, permissions: { pull: true, push, admin: false } },
+		});
 	}
 	return json({ message: "Not Found" }, { status: 404 });
 }

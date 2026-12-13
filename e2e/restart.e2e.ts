@@ -10,6 +10,7 @@ import { SQL } from "bun";
 import { RESTART_QUIET_MS } from "../packages/protocol/restart";
 import { OFFLINE_BAR_GRACE } from "../packages/editor/src/connection-notice";
 import { RESTART_JITTER_MS } from "../apps/web/src/wire-loss";
+import { isSafeProcessGroupId, signalProcessGroup } from "../scripts/process-group";
 import { chatInput, expectChatValue } from "./chat-input";
 import {
 	createChannel,
@@ -24,7 +25,7 @@ import { HOST, ROOT } from "./servers";
 
 import type { Page } from "@playwright/test";
 
-const PORT = e2ePort(8796);
+const PORT = e2ePort("restart");
 const ORIGIN = `http://${HOST}:${PORT}`;
 const DATABASE = e2eDatabaseName("chopin_restart_quiet");
 
@@ -112,9 +113,9 @@ test.describe.configure({ mode: "default" });
 async function stop(running: Running): Promise<number | null> {
 	processes = processes.filter(value => value !== running);
 	let { child } = running;
-	if (child.exitCode !== null || child.pid === undefined) return child.exitCode;
+	if (child.exitCode !== null || !isSafeProcessGroupId(child.pid)) return child.exitCode;
 	let exit = new Promise<number | null>(resolve => child.once("close", code => resolve(code)));
-	process.kill(-child.pid, "SIGTERM");
+	signalProcessGroup(child.pid, "SIGTERM");
 	return exit;
 }
 
@@ -393,6 +394,8 @@ test("a restart that outlasts its quiet period is then told as any other lost co
 	// once its own ten seconds have passed.
 	let notice = page.locator("[data-connection-banner]");
 	await expect(notice).toBeVisible({ timeout: 30_000 });
+	// The page's probe looks for the banner every 25 ms, so it can see it a tick after the test does.
+	await expect.poll(async () => (await probe(page)).noticeAt).toBeDefined();
 	let seen = await probe(page);
 	expect(seen.closes).toContain(1012);
 	expect(seen.lostAt).toBeDefined();
@@ -421,8 +424,18 @@ test("a restart that outlasts its quiet period is then told as any other lost co
 async function stored(database: string, room: string, text: string): Promise<number> {
 	let connection = new SQL(database);
 	try {
+		// The Chat is in its rows where they are true at the document's revision, and the sidecar then
+		// holds the rest; otherwise the sidecar holds it all.
 		let [row] = await connection<{ body: string }[]>`
-			SELECT sidecar::text AS body FROM channel_state WHERE channel_id = ${room}
+			SELECT channel_state.sidecar::text || CASE
+				WHEN channel_state.transcript_revision = channels.revision THEN coalesce((
+					SELECT string_agg(entry, '' ORDER BY ord) FROM chat_entries
+					WHERE chat_entries.channel_id = channel_state.channel_id
+				), '')
+				ELSE ''
+			END AS body
+			FROM channel_state JOIN channels ON channels.id = channel_state.channel_id
+			WHERE channel_state.channel_id = ${room}
 		`;
 		return row ? row.body.split(text).length - 1 : 0;
 	} finally {

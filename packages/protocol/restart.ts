@@ -35,13 +35,20 @@ export const RESTART_QUIET_MS = 5000;
 export const BUILD_PARAM = "build";
 
 /**
+ * The query parameter of a socket's URL that names the page load that opens it: the same on each
+ * reconnect of a page, and new when the page is loaded again. A page turned away after sending too
+ * much (`Overflowed`) is a tab apart from the page reloaded in its place, whatever their build.
+ */
+export const PAGE_PARAM = "page";
+
+/**
  * The entry script a page's HTML loads, which names its build: any file of the build that changes
  * changes the entry's hash. Undefined when the HTML loads none.
  */
 export function entryOf(html: string): string | undefined {
-	for (let [tag] of html.matchAll(/<script\b[^>]*>/g)) {
-		if (/\btype="module"/.test(tag)) {
-			let source = /\bsrc="([^"]+)"/.exec(tag);
+	for (let [tag] of html.matchAll(/<script\b[^>]*>/gi)) {
+		if (/\stype="module"(?=[\s/>])/i.test(tag)) {
+			let source = /\ssrc="([^"]+)"/i.exec(tag);
 			if (source) return source[1];
 		}
 	}

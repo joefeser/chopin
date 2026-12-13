@@ -56,7 +56,54 @@ describe("wireframe label", () => {
 	});
 
 	it("keeps a multi-line label on one line", () => {
+		let span = { start: 1, end: 1 };
 		expect(wireframeLabel(tree(`panel "Two\\nlines"`))).toBe("Two lines wireframe");
+		expect(
+			wireframeLabel({
+				nodes: [{
+					kind: "panel",
+					label: "Two \t\n \n  lines",
+					props: {},
+					flags: [],
+					items: [],
+					children: [],
+					span,
+				}],
+			}),
+		).toBe("Two lines wireframe");
+		expect(
+			wireframeLabel({
+				nodes: [{
+					kind: "panel",
+					label: "A\t\tB",
+					props: {},
+					flags: [],
+					items: [],
+					children: [],
+					span,
+				}],
+			}),
+		).toBe("A\t\tB wireframe");
+	});
+
+	it("handles long tab-only labels without quadratic backtracking", () => {
+		let tabs = "\t".repeat(100_000);
+		let started = process.cpuUsage();
+		expect(
+			wireframeLabel({
+				nodes: [{
+					kind: "panel",
+					label: tabs,
+					props: {},
+					flags: [],
+					items: [],
+					children: [],
+					span: { start: 1, end: 1 },
+				}],
+			}),
+		).toBe(`${tabs} wireframe`);
+		let cpu = process.cpuUsage(started);
+		expect((cpu.user + cpu.system) / 1_000).toBeLessThan(200);
 	});
 });
 

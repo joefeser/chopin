@@ -9,7 +9,8 @@ import * as Api from "./api";
  * anything else can start, and the server checks the reader's access to the repository to answer.
  * A pointer resting on a Projects row, or a press on it, says which document that will be, a
  * hundred milliseconds or more before the click that opens it, so the read is started then and the
- * click uses it.
+ * click uses it. A page loaded at a document's address starts that document's read as its code
+ * starts, before the session and the shell (`early-room.ts`), and the opening uses it the same way.
  *
  * It is the read the click would have made, made earlier: the same request, with the reader's own
  * session, which changes nothing on the server. It joins no room, announces no presence and claims
@@ -45,17 +46,22 @@ export type DocumentAddress = { owner: string; repository: string; slug: string 
 type Read = (owner: string, repository: string, slug: string) => Promise<Api.ChannelDetail>;
 
 type Ahead = {
-	/** The id of the document the read is of, which is what a change to it names. */
-	documentId: string;
+	/**
+	 * The id of the document the read is of, which is what a change to it names; known from its
+	 * answer when the read was started by address alone.
+	 */
+	documentId?: string;
 	/** When the read started. */
 	at: number;
+	/** When the read started, by the wall clock, which dates what its answer says. */
+	asked: number;
 	/** When it was answered, once it has been. */
 	answeredAt?: number;
 	detail: Promise<Api.ChannelDetail>;
 };
 
 /** An opening waiting on a read it was handed; `drop` makes it stop waiting and read for itself. */
-type Waiting = { documentId: string; drop: () => void };
+type Waiting = { ahead: Ahead; drop: () => void };
 
 let key = ({ owner, repository, slug }: DocumentAddress) => `${owner}/${repository}/${slug}`;
 
@@ -70,27 +76,33 @@ export function createDocumentIntent(read: Read, now: () => number = () => perfo
 	return {
 		/**
 		 * Start reading a document, unless it is being read, or was read a moment ago, or has just been
-		 * opened, or its read has just failed.
+		 * opened, or its read has just failed. Returns the read there is now, if any; one that fails
+		 * leaves the opening to read for itself.
 		 */
-		start(address: DocumentAddress, documentId: string): void {
+		start(address: DocumentAddress, documentId?: string): Promise<Api.ChannelDetail> | undefined {
 			let id = key(address);
 			let known = reads.get(id);
-			if (known && usable(known)) return;
+			if (known && usable(known)) return known.detail;
 			let last = done.get(id);
-			if (last !== undefined && now() - last < AGAIN_MS) return;
+			if (last !== undefined && now() - last < AGAIN_MS) return undefined;
 			let ahead: Ahead = {
 				documentId,
 				at: now(),
+				asked: Date.now(),
 				detail: read(address.owner, address.repository, address.slug),
 			};
 			reads.set(id, ahead);
 			ahead.detail.then(
-				() => void (ahead.answeredAt = now()),
+				detail => {
+					ahead.answeredAt = now();
+					ahead.documentId ??= detail.channel.id;
+				},
 				() => {
 					if (reads.get(id) === ahead) reads.delete(id);
 					done.set(id, now());
 				},
 			);
+			return ahead.detail;
 		},
 		/**
 		 * Drop the read of a document, under way or answered, because it was renamed, archived,
@@ -102,16 +114,18 @@ export function createDocumentIntent(read: Read, now: () => number = () => perfo
 		 */
 		forget(documentId: string): void {
 			for (let [id, ahead] of reads) if (ahead.documentId === documentId) reads.delete(id);
-			for (let waiting of used) if (waiting.documentId === documentId) waiting.drop();
+			for (let waiting of used) if (waiting.ahead.documentId === documentId) waiting.drop();
 		},
 		/**
 		 * What an opening reads: the read that was started on intent, if one is under way or was
 		 * answered a moment ago (each is handed out once), or its own read. If the one it waited on
-		 * fails, or its document changes while it waits, the opening's own is made then, once.
+		 * fails, or its document changes while it waits, the opening's own is made then, once. `dated`
+		 * is told when the read it is handed was asked, by the wall clock, if that was ahead of it.
 		 */
 		async read(
 			address: DocumentAddress,
 			own: () => Promise<Api.ChannelDetail>,
+			dated?: (asked: number) => void,
 		): Promise<Api.ChannelDetail> {
 			let id = key(address);
 			let ahead = reads.get(id);
@@ -121,7 +135,7 @@ export function createDocumentIntent(read: Read, now: () => number = () => perfo
 			let dropped = Promise.withResolvers<void>();
 			let changed = false;
 			let waiting: Waiting = {
-				documentId: ahead.documentId,
+				ahead,
 				drop: () => {
 					changed = true;
 					dropped.resolve();
@@ -137,7 +151,9 @@ export function createDocumentIntent(read: Read, now: () => number = () => perfo
 			} finally {
 				used.delete(waiting);
 			}
-			return changed ? own() : record ?? own();
+			if (changed || !record) return own();
+			dated?.(ahead.asked);
+			return record;
 		},
 	};
 }

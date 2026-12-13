@@ -1,23 +1,39 @@
 import { researchWorkspace } from "./research-inline-contract-fixtures";
+import { channelBatchContract } from "./channel-batch-contract";
 import { childChannelContract } from "./child-channel-contract";
 import { createdFromContract } from "./created-from-contract";
 import { experimentContract } from "./experiment-contract";
 import { chatAttachmentContract } from "./chat-attachment-contract";
 import { imageContract } from "./image-contract";
 import { decisionAnswerContract } from "./decision-answer-contract";
+import { decisionInboxContract } from "./decision-inbox-contract";
 import { deletionContract } from "./deletion-contract";
 import { versionContract } from "./version-contract";
+import { threadRowsContract } from "./thread-rows-contract";
 import { machineContract } from "./machine-contract";
+import { poolWorkContract } from "./pool-work-contract";
+import { snapshotCollectionContract } from "./snapshot-collection-contract";
 import { plannerAttachmentContract } from "./planner-attachment-contract";
 import { plannerHoldContract } from "./planner-hold-contract";
 import { plannerModelChoiceContract } from "./planner-model-choice-contract";
 import { plannerCatalogContract } from "./planner-catalog-contract";
+import { allowedTeamContract } from "./allowed-team-contract";
+import { documentRefContract } from "./document-ref-contract";
+import { githubRevocationContract } from "./github-revocation-contract";
+import { githubRefusalContract } from "./github-refusal-contract";
+import { oauthContract } from "./oauth-contract";
+import { heldLoginContract } from "./held-login-contract";
+import { copilotAnswerContract } from "./copilot-answer-contract";
 import { chatThreadContract } from "./chat-thread-contract";
 import { plannerCredentialContract } from "./planner-credential-contract";
 import { machineDatabaseContract } from "./machine-database-contract";
+import { repositoryLoginContract } from "./repository-login-contract";
+import { revocationOwedContract } from "./revocation-owed-contract";
 import { aiCredentialContract } from "./ai-credential-contract";
 import { aiUsageContract } from "./ai-usage-contract";
 import { deferredTurnContract } from "./deferred-turn-contract";
+import { waitingChatContract } from "./waiting-chat-contract";
+import { buildHoldContract } from "./build-hold-contract";
 import { mcpInvocationContract } from "./mcp-invocation-contract";
 import { mcpSessionContract } from "./mcp-session-contract";
 import { leasePeekContract } from "./lease-peek-contract";
@@ -34,7 +50,7 @@ import {
 } from "./contract-support";
 import { researchPublicationContract } from "./research-publication-contract";
 import { StorageError } from "./errors";
-import { BACKGROUND_JOB_PROGRESS_LIMIT } from "./model";
+import { BACKGROUND_JOB_PROGRESS_LIMIT, CHECKPOINT_RETAIN_UPDATES } from "./model";
 
 import type { StorageFactory as Factory } from "./contract-support";
 import type { JsonValue } from "./model";
@@ -59,9 +75,14 @@ export function storageContract(name: string, factory: Factory): void {
 	imageContract(name, factory);
 	chatAttachmentContract(name, factory);
 	decisionAnswerContract(name, factory);
+	decisionInboxContract(name, factory);
 	deletionContract(name, factory);
 	versionContract(name, factory);
+	threadRowsContract(name, factory);
 	machineContract(name, factory);
+	poolWorkContract(name, factory);
+	snapshotCollectionContract(name, factory);
+	channelBatchContract(name, factory);
 	childChannelContract(name, factory);
 	createdFromContract(name, factory);
 	plannerAttachmentContract(name, factory);
@@ -71,11 +92,22 @@ export function storageContract(name: string, factory: Factory): void {
 	chatThreadContract(name, factory);
 	plannerCredentialContract(name, factory);
 	machineDatabaseContract(name, factory);
+	repositoryLoginContract(name, factory);
+	revocationOwedContract(name, factory);
 	aiCredentialContract(name, factory);
+	copilotAnswerContract(name, factory);
+	allowedTeamContract(name, factory);
+	githubRefusalContract(name, factory);
+	documentRefContract(name, factory);
+	githubRevocationContract(name, factory);
+	heldLoginContract(name, factory);
 	aiUsageContract(name, factory);
 	deferredTurnContract(name, factory);
+	waitingChatContract(name, factory);
+	buildHoldContract(name, factory);
 	mcpSessionContract(name, factory);
 	mcpInvocationContract(name, factory);
+	oauthContract(name, factory);
 	leasePeekContract(name, factory);
 	userContract(name, factory);
 	describe(`${name} storage`, () => {
@@ -184,6 +216,135 @@ export function storageContract(name: string, factory: Factory): void {
 			}
 		});
 
+		it("lists every unexpired login whose credentials it keeps sealed, newest first", async () => {
+			let storage = await opened(factory);
+			try {
+				let { userId, sessionId } = await userAndChannel(storage);
+				let now = new Date("2026-01-03T03:04:05.000Z");
+				let credentials = {
+					secretHash: new Uint8Array(32).fill(1),
+					ciphertext: new Uint8Array(64).fill(2),
+					revision: 1,
+				};
+				let older = {
+					id: id("older-session"),
+					userId,
+					createdAt: new Date(now.getTime() - 60_000),
+					expiresAt: new Date(now.getTime() + 60_000),
+					credentials,
+				};
+				let newer = { ...older, id: id("newer-session"), createdAt: now };
+				await storage.sessions.create(older);
+				await storage.sessions.create(newer);
+				await storage.sessions.create({ ...older, id: id("expired-session"), expiresAt: now });
+				// Its storage may hold other tests' logins: only this user's are looked at.
+				let sealed = async () =>
+					(await storage.sessions.sealed(now)).filter(found => found.userId === userId);
+				// `userAndChannel`'s own login keeps no credentials: it is a browser's alone.
+				expect((await sealed()).map(found => found.id)).not.toContain(sessionId);
+				expect(await sealed()).toEqual([newer, older]);
+				await storage.sessions.delete(newer.id);
+				expect((await sealed()).map(found => found.id)).toEqual([older.id]);
+				// GitHub refused this person's authorization since they last signed in: none of theirs is
+				// restored, though a row's delete failed, until they sign in again.
+				expect(await storage.githubRefusals.refuse(userId, now, older.createdAt)).toBe(true);
+				expect(await sealed()).toEqual([]);
+				await storage.githubRefusals.signedIn(userId, new Date(now.getTime() + 1));
+				expect((await sealed()).map(found => found.id)).toEqual([older.id]);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("rotates a login's credentials with a lease only while that lease is held", async () => {
+			let storage = await opened(factory);
+			try {
+				let { userId, lease } = await userAndChannel(storage);
+				let now = new Date("2026-01-03T03:04:05.000Z");
+				let sessionId = id("fenced-session");
+				let credentials = {
+					secretHash: new Uint8Array(32).fill(1),
+					ciphertext: new Uint8Array(64).fill(2),
+					revision: 1,
+				};
+				await storage.sessions.create({
+					id: sessionId,
+					userId,
+					createdAt: now,
+					expiresAt: new Date(now.getTime() + 60_000),
+					credentials,
+				});
+				let next = { ...credentials, ciphertext: new Uint8Array(64).fill(3), revision: 2 };
+				// A lease another process took since, as its fencing says, rotates nothing.
+				await expect(
+					storage.sessions.rotate(sessionId, 1, next, { ...lease, fencing: lease.fencing + 1 }),
+				).rejects.toMatchObject({ failure: "unavailable" });
+				expect((await storage.sessions.get(sessionId, now))?.credentials).toEqual(credentials);
+				expect(await storage.sessions.rotate(sessionId, 1, next, lease)).toBe(true);
+				expect((await storage.sessions.get(sessionId, now))?.credentials).toEqual(next);
+				// The revision is checked as without a lease.
+				expect(await storage.sessions.rotate(sessionId, 1, next, lease)).toBe(false);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("deletes the logins of a person GitHub's refusal still standing covers, while the lease is held, and says which it holds no more", async () => {
+			let storage = await opened(factory);
+			try {
+				// `userAndChannel` signs them in a day earlier too.
+				let { userId, sessionId: first, lease } = await userAndChannel(storage);
+				let now = new Date("2026-01-03T03:04:05.000Z");
+				let later = (ms: number) => new Date(now.getTime() + ms);
+				let login = async (name: string, createdAt: Date) => {
+					let sessionId = id(name);
+					await storage.sessions.create({
+						id: sessionId,
+						userId,
+						createdAt,
+						expiresAt: later(600_000),
+					});
+					return sessionId;
+				};
+				let early = await login("early-session", now);
+				let late = await login("late-session", later(2_000));
+				let kept = async (sessionId: string) => !!await storage.sessions.get(sessionId, now);
+				let gone = id("gone-session");
+				let held = [early, late, gone];
+				// No refusal: nothing ends, and only one never stored is gone.
+				expect(await storage.sessions.deleteRefusedOf(userId, held, { lease })).toEqual({
+					deleted: [],
+					absent: [gone],
+				});
+				expect(await storage.githubRefusals.refuse(userId, later(1_000), later(-1))).toBe(true);
+				// Past the lease, nothing.
+				await expect(
+					storage.sessions.deleteRefusedOf(userId, held, {
+						lease: { ...lease, fencing: lease.fencing + 1 },
+					}),
+				).rejects.toMatchObject({ failure: "unavailable" });
+				expect(await kept(early)).toBe(true);
+				// Bounded by a time before the early login began, only the one before it.
+				expect(
+					(await storage.sessions.deleteRefusedOf(userId, held, { lease, notAfter: later(-1) }))
+						.deleted,
+				).toEqual([first]);
+				// The refusal covers the early login, not the one begun after it was recorded.
+				expect(await storage.sessions.deleteRefusedOf(userId, held, { lease })).toEqual({
+					deleted: [early],
+					absent: [gone],
+				});
+				expect(await kept(early)).toBe(false);
+				expect(await kept(late)).toBe(true);
+				expect(await storage.sessions.deleteRefusedOf(userId, [early], { lease })).toEqual({
+					deleted: [],
+					absent: [early],
+				});
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("rotates encrypted credentials by revision without recreating deleted sessions", async () => {
 			let storage = await opened(factory);
 			try {
@@ -211,9 +372,94 @@ export function storageContract(name: string, factory: Factory): void {
 					}),
 				).toBe(false);
 				expect((await storage.sessions.get(sessionId, now))?.credentials).toEqual(next);
+				// Rotated with when it was made, it is taken as made then, in the same write.
+				let earlier = new Date(now.getTime() - 60_000);
+				let moved = { ...next, ciphertext: new Uint8Array(64).fill(5), revision: 3 };
+				expect(await storage.sessions.rotate(sessionId, 2, moved, undefined, earlier)).toBe(true);
+				let rotated = await storage.sessions.get(sessionId, now);
+				expect(rotated?.createdAt).toEqual(earlier);
+				expect(rotated?.credentials).toEqual(moved);
 				await storage.sessions.delete(sessionId);
-				expect(await storage.sessions.rotate(sessionId, 2, { ...next, revision: 3 })).toBe(false);
+				expect(await storage.sessions.rotate(sessionId, 3, { ...moved, revision: 4 })).toBe(false);
 				expect(await storage.sessions.get(sessionId, now)).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("seals a login again only while no renewal claims its refresh token, leaving a claimed one as the renewal found it", async () => {
+			let storage = await opened(factory);
+			try {
+				let { userId } = await userAndChannel(storage);
+				let now = new Date("2026-01-03T03:04:05.000Z");
+				let sessionId = id("resealed-session");
+				let credentials = {
+					secretHash: new Uint8Array(32).fill(1),
+					ciphertext: new Uint8Array(64).fill(2),
+					revision: 1,
+				};
+				await storage.sessions.create({
+					id: sessionId,
+					userId,
+					createdAt: now,
+					expiresAt: new Date(now.getTime() + 60_000),
+					credentials,
+				});
+				let claim = new Uint8Array(48).fill(9);
+				expect(await storage.sessions.present(sessionId, 1, claim, undefined, now)).toBe(true);
+				// A renewal presents revision 1's refresh token: sealing it again changes nothing.
+				let again = { ...credentials, ciphertext: new Uint8Array(64).fill(3), revision: 2 };
+				expect(await storage.sessions.reseal(sessionId, 1, again)).toBe("claimed");
+				let kept = await storage.sessions.get(sessionId, now);
+				expect(kept?.credentials).toEqual(credentials);
+				expect(kept?.presented).toEqual(claim);
+				// So the renewal stores what GitHub gave it.
+				let renewed = { ...credentials, ciphertext: new Uint8Array(64).fill(4), revision: 2 };
+				expect(await storage.sessions.rotate(sessionId, 1, renewed)).toBe(true);
+				// A revision storage keeps no more is sealed again nowhere.
+				expect(await storage.sessions.reseal(sessionId, 1, again)).toBe(false);
+				// Unclaimed, it is sealed again as the next revision.
+				let moved = { ...renewed, ciphertext: new Uint8Array(64).fill(5), revision: 3 };
+				expect(await storage.sessions.reseal(sessionId, 2, moved)).toBe(true);
+				expect((await storage.sessions.get(sessionId, now))?.credentials).toEqual(moved);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("deletes a login under a lease only while that lease is held, so the process that took it over keeps what it restored", async () => {
+			let storage = await opened(factory);
+			try {
+				let { userId } = await userAndChannel(storage);
+				let now = new Date();
+				let login = async (sessionId: string) => {
+					await storage.sessions.create({
+						id: sessionId,
+						userId,
+						createdAt: now,
+						expiresAt: new Date(now.getTime() + 60_000),
+						credentials: {
+							secretHash: new Uint8Array(32).fill(1),
+							ciphertext: new Uint8Array(64).fill(2),
+							revision: 1,
+						},
+					});
+					return sessionId;
+				};
+				let name = id("writer");
+				let first = (await storage.leases.acquire(name, "leaving", 60_000))!;
+				let signedOut = await login(id("signed-out-session"));
+				let kept = await login(id("kept-session"));
+				expect(await storage.sessions.delete(signedOut, first)).toBe(true);
+				expect(await storage.sessions.get(signedOut, now)).toBeUndefined();
+				expect(await storage.leases.release(first)).toBe(true);
+				let next = (await storage.leases.acquire(name, "taking", 60_000))!;
+				await expect(storage.sessions.delete(kept, first)).rejects.toMatchObject({
+					failure: "unavailable",
+				});
+				expect(await storage.sessions.get(kept, now)).toBeDefined();
+				expect(await storage.sessions.delete(kept, next)).toBe(true);
+				expect(await storage.sessions.get(kept, now)).toBeUndefined();
 			} finally {
 				await storage.close();
 			}
@@ -325,10 +571,10 @@ export function storageContract(name: string, factory: Factory): void {
 				expect(first.revision).toBe(0);
 				expect(repeated).toEqual({ ...first, revision: 1 });
 				expect(await storage.navigation.get(userId)).toEqual(repeated);
-				expect(await storage.navigation.snapshot(userId)).toMatchObject({
-					navigation: repeated,
+				expect(await storage.navigation.snapshot(userId)).toEqual(expect.objectContaining({
+					navigation: expect.objectContaining(repeated),
 					lastDocumentRepositoryId: expect.any(String),
-				});
+				}));
 				expect(
 					await storage.navigation.setLastDocumentIfCurrent(
 						userId,
@@ -732,6 +978,65 @@ export function storageContract(name: string, factory: Factory): void {
 					lease: await testLease(storage),
 				});
 				expect(await storage.channels.unansweredDecisions(repositoryId)).toBe(0);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("lists the top-level documents whose latest build is still going", async () => {
+			let storage = await opened(factory);
+			try {
+				let { userId, channelId, repositoryId, lease } = await userAndChannel(storage);
+				let build = (state: string) => ({ id: id("build"), state, machineId: "M_laptop" });
+				let commit = (target: string, sidecar: JsonValue, expectedRevision = 0) =>
+					storage.collaboration.commit({
+						channelId: target,
+						lease,
+						expectedRevision,
+						operationId: id("builds"),
+						epoch: "epoch-builds",
+						sidecar,
+						events: [],
+						now: new Date("2026-01-06T03:04:05.000Z"),
+					});
+				let channel = (title: string, parentChannelId?: string) =>
+					storage.channels.create({
+						id: id("build-channel"),
+						repositoryId,
+						repositoryOwner: "octo-org",
+						repositoryName: "score",
+						title,
+						createdBy: userId,
+						...(parentChannelId ? { parentChannelId } : {}),
+						now: new Date("2026-01-03T03:04:05.000Z"),
+					});
+				await commit(channelId, { builds: [build("failed"), build("queued")] });
+				let running = await channel("Running");
+				await commit(running.id, { builds: [build("running")] });
+				let ended = await channel("Ended");
+				await commit(ended.id, { builds: [build("queued"), build("stopped")] });
+				let none = await channel("No builds");
+				await commit(none.id, { questions: [] });
+				let child = await channel("Child", channelId);
+				await commit(child.id, { builds: [build("queued")] });
+				let archived = await channel("Archived");
+				await commit(archived.id, { builds: [build("starting")] });
+				await storage.channels.archive({
+					id: archived.id,
+					now: new Date("2026-01-07T03:04:05.000Z"),
+					lease: await testLease(storage),
+				});
+				let ids = async () => (await storage.channels.building()).map(value => value.id);
+				let listed = await storage.channels.building();
+				expect(listed).toEqual(
+					expect.arrayContaining([channelId, running.id, archived.id].map(value => ({
+						id: value,
+						machineId: "M_laptop",
+					}))),
+				);
+				for (let value of [ended.id, none.id, child.id]) expect(await ids()).not.toContain(value);
+				await commit(channelId, { builds: [build("queued"), build("failed")] }, 1);
+				expect(await ids()).not.toContain(channelId);
 			} finally {
 				await storage.close();
 			}
@@ -1580,14 +1885,14 @@ export function storageContract(name: string, factory: Factory): void {
 				expect(stored).toBeDefined();
 				expect(stored!.latestSequence).toBe(0);
 				expect(stored!.sidecar).toEqual(sidecar);
-				expect(stored!.snapshot).toMatchObject({
+				expect(stored!.snapshot).toEqual(expect.objectContaining({
 					channelId,
 					revision: 0,
 					throughSequence: 0,
 					epoch: "epoch-created",
 					source: "# Created\n",
 					createdAt: now,
-				});
+				}));
 				expect([...stored!.snapshot!.document]).toEqual([1, 2, 3]);
 			} finally {
 				await storage.close();
@@ -1903,13 +2208,13 @@ export function storageContract(name: string, factory: Factory): void {
 				)).rejects.toMatchObject({ failure: "conflict" });
 
 				let stored = await storage.collaboration.load(channelId, new Date());
-				expect(stored).toMatchObject({
-					channel: { revision: 1, archivedAt },
+				expect(stored).toEqual(expect.objectContaining({
+					channel: expect.objectContaining({ revision: 1, archivedAt }),
 					latestSequence: 1,
-					sidecar: { maintenance: true },
+					sidecar: expect.objectContaining({ maintenance: true }),
 					updates: [],
 					events: [],
-				});
+				}));
 			} finally {
 				await storage.close();
 			}
@@ -1973,6 +2278,367 @@ export function storageContract(name: string, factory: Factory): void {
 				});
 				expect(next.sequence).toBe(2);
 				expect((await storage.collaboration.load(channelId, new Date()))!.latestSequence).toBe(2);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("reads a checkpoint's sidecar on a lean load only where the channel's own is unsaved", async () => {
+			let storage = await opened(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				await storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision: 0,
+					operationId: id("operation"),
+					epoch: "epoch-1",
+					update: new Uint8Array([1]),
+					events: [],
+					now: new Date("2026-01-04T03:04:05.000Z"),
+				});
+				await storage.collaboration.checkpoint({
+					channelId,
+					lease,
+					expectedRevision: 1,
+					generation: id("generation"),
+					revision: 1,
+					throughSequence: 1,
+					epoch: "epoch-1",
+					source: "# Plan\n",
+					sourceHash: "hash-1",
+					document: new Uint8Array([2, 3]),
+					sidecar: { checkpointed: true },
+					createdAt: new Date("2026-01-04T03:05:05.000Z"),
+				});
+				let unsaved = await storage.collaboration.load(channelId, new Date(), true);
+				expect(unsaved!.sidecar).toBeNull();
+				expect(unsaved!.snapshot!.sidecar).toEqual({ checkpointed: true });
+
+				await storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision: 1,
+					operationId: id("operation"),
+					epoch: "epoch-1",
+					sidecar: { saved: true },
+					events: [],
+					now: new Date("2026-01-04T03:06:05.000Z"),
+				});
+				let lean = await storage.collaboration.load(channelId, new Date(), true);
+				expect(lean!.sidecar).toEqual({ saved: true });
+				expect(lean!.snapshot!.sidecar).toBeNull();
+				expect([...lean!.snapshot!.document]).toEqual([2, 3]);
+				let whole = await storage.collaboration.load(channelId, new Date());
+				expect(whole!.snapshot!.sidecar).toEqual({ checkpointed: true });
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("loads lean exactly what it loads whole, less the copies it reads later or never", async () => {
+			let storage = await opened(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let at = new Date("2026-01-04T03:04:05.000Z");
+				let message = { id: "m1", author: { kind: "member", handle: "mona" }, text: "Hi", ts: 1 };
+				// Revision 0, checkpointed and never saved: the checkpoint's sidecar is the one to read.
+				await storage.collaboration.checkpoint({
+					channelId,
+					lease,
+					expectedRevision: 0,
+					generation: id("generation"),
+					revision: 0,
+					throughSequence: 0,
+					epoch: "epoch-1",
+					source: "# Plan\n",
+					sourceHash: "hash-0",
+					document: new Uint8Array([1]),
+					sidecar: { version: 1, transcript: [message] },
+					createdAt: at,
+				});
+				let pristine = await storage.collaboration.load(channelId, at, true);
+				expect(pristine).toEqual(await storage.collaboration.load(channelId, at));
+
+				// Saved since, with updates and events past the checkpoint.
+				let saves: Array<[number, JsonValue | undefined]> = [
+					[0, { version: 1, transcript: [message] }],
+					[1, undefined],
+				];
+				for (let [revision, sidecar] of saves) {
+					await storage.collaboration.commit({
+						channelId,
+						lease,
+						expectedRevision: revision,
+						operationId: id("operation"),
+						epoch: "epoch-1",
+						update: new Uint8Array([revision + 2]),
+						...(sidecar ? { sidecar } : {}),
+						events: [{ id: id("event"), kind: "edit", payload: { revision }, createdAt: at }],
+						now: at,
+					});
+				}
+				let lean = (await storage.collaboration.load(channelId, at, true))!;
+				let whole = (await storage.collaboration.load(channelId, at))!;
+				let { transcript, ...core } = whole.sidecar as Record<string, JsonValue>;
+				expect(lean.updates).toHaveLength(2);
+				expect(lean.events).toHaveLength(2);
+				expect(lean).toEqual({
+					...whole,
+					sidecar: core,
+					snapshot: { ...whole.snapshot!, sidecar: null },
+					transcriptRows: true,
+				});
+				expect(await storage.collaboration.transcript(channelId, lean.channel.revision))
+					.toEqual(transcript as JsonValue[]);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps a document's Chat in its own rows, read lean at the revision they are true at", async () => {
+			let storage = await opened(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let said = (id: string, text: string, more: Record<string, JsonValue> = {}) => ({
+					id,
+					author: { kind: "member", handle: "mona" },
+					text,
+					ts: 1,
+					...more,
+				});
+				let sidecar = (transcript: JsonValue[]) => ({ version: 1, revision: 1, transcript });
+				let commit = (expectedRevision: number, value?: JsonValue) =>
+					storage.collaboration.commit({
+						channelId,
+						lease,
+						expectedRevision,
+						operationId: id("operation"),
+						epoch: "epoch-1",
+						update: new Uint8Array([expectedRevision + 1]),
+						...(value === undefined ? {} : { sidecar: value }),
+						events: [],
+						now: new Date("2026-01-04T03:04:05.000Z"),
+					});
+				let both = async () => {
+					let lean = (await storage.collaboration.load(channelId, new Date(), true))!;
+					let whole = (await storage.collaboration.load(channelId, new Date()))!;
+					let { transcript, ...core } = whole.sidecar as Record<string, JsonValue>;
+					expect(lean.transcriptRows).toBe(true);
+					expect(lean.sidecar).toEqual(core);
+					let rows = await storage.collaboration.transcript(channelId, whole.channel.revision);
+					expect(rows).toEqual(transcript as JsonValue[]);
+					return rows;
+				};
+
+				await commit(0, sidecar([said("a", "first"), said("b", "second")]));
+				expect(await both()).toHaveLength(2);
+				// A commit of the document alone keeps the rows true at its revision.
+				await commit(1);
+				expect(await both()).toHaveLength(2);
+				// An edit, a reaction, a removal, an addition and a move are all row changes.
+				await commit(
+					2,
+					sidecar([
+						said("c", "third"),
+						said("a", "first, edited", { reactions: [{ emoji: "👍", handles: ["ana"] }] }),
+					]),
+				);
+				expect((await both())!.map(entry => (entry as { id: string }).id)).toEqual(["c", "a"]);
+				expect(await storage.collaboration.transcript(channelId, 2)).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps the Chat it holds for a commit that says so, and saves the rest of the sidecar", async () => {
+			let storage = await opened(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let said = (id: string, text: string) => ({
+					id,
+					author: { kind: "member", handle: "mona" },
+					text,
+					ts: 1,
+				});
+				let held = [said("a", "first"), said("b", "second")];
+				let commit = (expectedRevision: number, sidecar: JsonValue, transcriptKept?: true) =>
+					storage.collaboration.commit({
+						channelId,
+						lease,
+						expectedRevision,
+						operationId: id("operation"),
+						epoch: "epoch-1",
+						update: new Uint8Array([expectedRevision + 1]),
+						sidecar,
+						...(transcriptKept ? { transcriptKept } : {}),
+						events: [],
+						now: new Date("2026-01-04T03:04:05.000Z"),
+					});
+				await commit(0, { version: 1, revision: 1, transcript: held });
+				// A document edit says its sidecar's Chat is the one stored: whatever it carries, the stored one stays.
+				await commit(1, { version: 1, revision: 2, transcript: [said("x", "not saved")] }, true);
+				let whole = (await storage.collaboration.load(channelId, new Date()))!;
+				expect(whole.sidecar).toEqual({ version: 1, revision: 2, transcript: held });
+				let lean = (await storage.collaboration.load(channelId, new Date(), true))!;
+				expect(lean.transcriptRows).toBe(true);
+				expect(lean.sidecar).toEqual({ version: 1, revision: 2 });
+				expect(await storage.collaboration.transcript(channelId, 2)).toEqual(held);
+				// Chat's own save still writes its Chat.
+				await commit(2, { version: 1, revision: 3, transcript: [held[0]!] });
+				expect((await storage.collaboration.load(channelId, new Date()))!.sidecar)
+					.toEqual({ version: 1, revision: 3, transcript: [held[0]] });
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps the Chat of a document never saved since its checkpoint for a commit that says so", async () => {
+			let storage = await opened(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let at = new Date("2026-01-04T03:04:05.000Z");
+				let held = [{ id: "m1", author: { kind: "member", handle: "mona" }, text: "Hi", ts: 1 }];
+				// Its Chat is only in the checkpoint's sidecar: no save has written its rows.
+				await storage.collaboration.checkpoint({
+					channelId,
+					lease,
+					expectedRevision: 0,
+					generation: id("generation"),
+					revision: 0,
+					throughSequence: 0,
+					epoch: "epoch-1",
+					source: "# Plan\n",
+					sourceHash: "hash-0",
+					document: new Uint8Array([1]),
+					sidecar: { version: 1, transcript: held },
+					createdAt: at,
+				});
+				await storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision: 0,
+					operationId: id("operation"),
+					epoch: "epoch-1",
+					update: new Uint8Array([2]),
+					sidecar: { version: 1, revision: 1, transcript: held },
+					transcriptKept: true,
+					events: [],
+					now: at,
+				});
+				expect((await storage.collaboration.load(channelId, at))!.sidecar)
+					.toEqual({ version: 1, revision: 1, transcript: held });
+				expect(await storage.collaboration.transcript(channelId, 1)).toEqual(held);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps every string a sidecar holds, NULs and lone surrogates too, in its rows and beside them", async () => {
+			let storage = await opened(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let odd = "a\u0000b\uD800c\uDFFFd";
+				let sidecar = {
+					version: 1,
+					revision: 1,
+					plannerTitle: `Title ${odd}`,
+					openQuestions: [{ id: "q", prompt: odd }],
+					transcript: [
+						{ id: "m1", author: { kind: "member", handle: "mona" }, text: odd, ts: 1 },
+						{ id: "m2", author: { kind: "agent", handle: "planner" }, text: "plain", ts: 2 },
+					],
+				};
+				let saved = (at: number, value: JsonValue) =>
+					storage.collaboration.commit({
+						channelId,
+						lease,
+						expectedRevision: at,
+						operationId: id("operation"),
+						epoch: "epoch-1",
+						update: new Uint8Array([at + 1]),
+						sidecar: value,
+						events: [],
+						now: new Date("2026-01-04T03:04:05.000Z"),
+					});
+				await saved(0, sidecar);
+				let whole = (await storage.collaboration.load(channelId, new Date()))!;
+				expect(whole.sidecar).toEqual(sidecar);
+				let lean = (await storage.collaboration.load(channelId, new Date(), true))!;
+				let { transcript, ...core } = sidecar;
+				expect(lean.transcriptRows).toBe(true);
+				expect(lean.sidecar).toEqual(core);
+				expect(await storage.collaboration.transcript(channelId, 1)).toEqual(transcript);
+				// And again over what is stored, as every later save is.
+				let edited = { ...sidecar, plannerTitle: odd, transcript: transcript.toReversed() };
+				await saved(1, edited);
+				expect((await storage.collaboration.load(channelId, new Date()))!.sidecar).toEqual(edited);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("loads lean the title receipt a commit finalized, with the Chat its rows hold", async () => {
+			let storage = await opened(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let transcript = [{
+					id: "m1",
+					author: { kind: "member", handle: "mona" },
+					text: "Hi",
+					ts: 1,
+				}];
+				let sidecar = {
+					version: 1,
+					mcpUpdates: [{ document: { title: "Draft", url: "https://chopin.test/d/draft" } }],
+					transcript,
+				};
+				await storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision: 0,
+					operationId: id("operation"),
+					epoch: "epoch-1",
+					update: new Uint8Array([1]),
+					sidecar,
+					title: "Shipped plan",
+					finalizeTitleReceipt: true,
+					events: [],
+					now: new Date("2026-01-04T03:04:05.000Z"),
+				});
+				let whole = (await storage.collaboration.load(channelId, new Date()))!;
+				let lean = (await storage.collaboration.load(channelId, new Date(), true))!;
+				let receipt = (whole.sidecar as typeof sidecar).mcpUpdates[0]!.document;
+				expect(receipt.title).toBe("Shipped plan");
+				let { transcript: _transcript, ...core } = whole.sidecar as typeof sidecar;
+				expect(lean.sidecar).toEqual(core);
+				expect(await storage.collaboration.transcript(channelId, 1)).toEqual(transcript);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("has no rows to read for a document never saved, or saved without a transcript", async () => {
+			let storage = await opened(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				expect(await storage.collaboration.transcript(channelId, 0)).toBeUndefined();
+				let sidecar = { version: 1, revision: 1 };
+				await storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision: 0,
+					operationId: id("operation"),
+					epoch: "epoch-1",
+					update: new Uint8Array([1]),
+					sidecar,
+					events: [],
+					now: new Date("2026-01-04T03:04:05.000Z"),
+				});
+				expect(await storage.collaboration.transcript(channelId, 1)).toBeUndefined();
+				let lean = (await storage.collaboration.load(channelId, new Date(), true))!;
+				expect(lean.transcriptRows).toBeUndefined();
+				expect(lean.sidecar).toEqual(sidecar);
 			} finally {
 				await storage.close();
 			}
@@ -2799,6 +3465,66 @@ export function storageContract(name: string, factory: Factory): void {
 			}
 		});
 
+		it("enqueues a job that follows a target's generation only while that generation is still the target's latest", async () => {
+			let storage = await opened(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let start = Date.parse("2026-01-07T03:04:00.000Z");
+				let at = (ms: number) => new Date(start + ms);
+				// A target no job was enqueued for has none.
+				expect(await storage.jobs.target(channelId, "document-summary")).toBeUndefined();
+				// A first job that names generation 0 is enqueued only while none was, as here.
+				let first = await storage.jobs.enqueue(backgroundJob(channelId, lease, {
+					whileGeneration: 0,
+					id: id("first-job"),
+					idempotencyKey: id("first-key"),
+					fingerprint: "sha256:first",
+					now: at(0),
+				}));
+				let newer = await storage.jobs.enqueue(backgroundJob(channelId, lease, {
+					id: id("newer-job"),
+					idempotencyKey: id("newer-key"),
+					fingerprint: "sha256:newer",
+					now: at(1),
+				}));
+				expect(newer.job.targetGeneration).toBe(2);
+				expect(await storage.jobs.target(channelId, "document-summary")).toEqual({
+					channelId,
+					targetKey: "document-summary",
+					generation: 2,
+				});
+				// One that follows the first, which a newer job has since followed: nothing is written.
+				let stale = backgroundJob(channelId, lease, {
+					id: id("stale-job"),
+					idempotencyKey: id("stale-key"),
+					fingerprint: "sha256:stale",
+					now: at(2),
+					whileGeneration: first.job.targetGeneration,
+				});
+				await expect(storage.jobs.enqueue(stale)).rejects.toMatchObject({
+					name: "TargetMovedOn",
+					failure: "conflict",
+				});
+				expect((await storage.jobs.get(channelId, newer.job.id))!.job.state).toBe("pending");
+				expect(await storage.jobs.get(channelId, id("stale-job"))).toBeUndefined();
+				// One that follows the latest is enqueued, and supersedes it as any other does.
+				let follows = await storage.jobs.enqueue({
+					...stale,
+					whileGeneration: newer.job.targetGeneration,
+					now: at(3),
+				});
+				expect(follows.job).toMatchObject({ state: "pending", targetGeneration: 3 });
+				expect((await storage.jobs.get(channelId, newer.job.id))!.job.state).toBe("superseded");
+				// Its key again answers as ever, whatever generation it names.
+				expect(await storage.jobs.enqueue({ ...stale, whileGeneration: 1, now: at(4) })).toEqual({
+					job: follows.job,
+					repeated: true,
+				});
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("enqueues background targets idempotently without collaboration side effects", async () => {
 			let storage = await opened(factory);
 			try {
@@ -3289,6 +4015,291 @@ export function storageContract(name: string, factory: Factory): void {
 					expect(err).toBeInstanceOf(StorageError);
 					expect((err as StorageError).failure).toBe("conflict");
 				}
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("lists recently active unarchived channels and catches up pre-read state by sequence and epoch", async () => {
+			let storage = await opened(factory);
+			try {
+				let t0 = new Date("2026-06-01T10:00:00.000Z");
+				let t1 = new Date("2026-06-01T10:05:00.000Z");
+				let t2 = new Date("2026-06-01T10:10:00.000Z");
+				let tBackward = new Date("2026-06-01T09:00:00.000Z");
+				let { userId, channelId, lease } = await userAndChannel(storage);
+				// Ensure channelId has a timestamp >= t1 via a touch commit or fresh channel.
+				let activeChannelId = id("active-channel");
+				await storage.channels.create({
+					id: activeChannelId,
+					repositoryId: "repo-1",
+					repositoryOwner: "acme",
+					repositoryName: "plans",
+					title: "Active plan",
+					createdBy: userId,
+					now: t1,
+				});
+				channelId = activeChannelId;
+				let oldChannelId = id("old-channel");
+				await storage.channels.create({
+					id: oldChannelId,
+					repositoryId: "repo-1",
+					repositoryOwner: "acme",
+					repositoryName: "plans",
+					title: "Old plan",
+					createdBy: userId,
+					now: t0,
+				});
+				let archivedChannelId = id("archived-channel");
+				await storage.channels.create({
+					id: archivedChannelId,
+					repositoryId: "repo-1",
+					repositoryOwner: "acme",
+					repositoryName: "plans",
+					title: "Archived plan",
+					createdBy: userId,
+					now: t2,
+				});
+				await storage.channels.archive({ id: archivedChannelId, now: t2, lease });
+
+				let recent = await storage.channels.recentActive(
+					10,
+					new Date("2026-06-01T10:04:00.000Z"),
+				);
+				expect(recent).toContain(channelId);
+				expect(recent).not.toContain(oldChannelId);
+				expect(recent).not.toContain(archivedChannelId);
+
+				let initialSidecar = {
+					version: 1,
+					revision: 1,
+					documentSeq: 1,
+					openQuestions: [],
+					questions: [],
+					threads: [],
+					transcript: [
+						{ id: "m1", author: { kind: "member", handle: "ana" }, text: "one", ts: 1, seq: 1 },
+					],
+				};
+				await storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision: 0,
+					operationId: id("op-1"),
+					epoch: "ep-1",
+					update: new Uint8Array([10, 11]),
+					sidecar: initialSidecar,
+					events: [],
+					now: t1,
+				});
+				await storage.collaboration.checkpoint({
+					channelId,
+					lease,
+					expectedRevision: 1,
+					generation: id("gen-1"),
+					revision: 1,
+					throughSequence: 1,
+					epoch: "ep-1",
+					source: "# Plan\n",
+					sourceHash: "sha256:one",
+					document: new Uint8Array([10, 11]),
+					sidecar: initialSidecar,
+					createdAt: t1,
+				});
+
+				let entries = await storage.collaboration.transcriptEntries(channelId, 1);
+				expect(entries).toBeDefined();
+				expect(entries!.map(row => row.id)).toEqual(["m1"]);
+				expect(await storage.collaboration.transcriptEntries(channelId, 99)).toBeUndefined();
+
+				let cursor = {
+					revision: 1,
+					sequence: 1,
+					epoch: "ep-1",
+					throughSequence: 1,
+					transcriptDigests: new Map(
+						entries!.map(row => [row.id, { ord: row.ord, digest: row.digest }]),
+					),
+				};
+
+				// Unchanged without waiting Chat queue rows.
+				let unchanged = await storage.collaboration.catchUp(channelId, cursor, t2);
+				expect(unchanged.kind).toBe("unchanged");
+				if (unchanged.kind === "unchanged") {
+					expect(unchanged.hasChatQueue).toBe(false);
+					expect(unchanged.latestSequence).toBe(1);
+					expect(unchanged.throughSequence).toBe(1);
+				}
+
+				// Writing a Chat queue row does not change revision/sequence, yet catchUp reports hasChatQueue.
+				await storage.chatQueue.put(lease, {
+					channelId,
+					thread: "",
+					entryId: "m1",
+					userId,
+					handle: "ana",
+					createdAt: t2,
+				});
+				let unchangedWithQueue = await storage.collaboration.catchUp(channelId, cursor, t2);
+				expect(unchangedWithQueue.kind).toBe("unchanged");
+				if (unchangedWithQueue.kind === "unchanged") {
+					expect(unchangedWithQueue.hasChatQueue).toBe(true);
+				}
+				// Standby refresh passes includeChatQueue=false so it skips checking chat_queue.
+				let skippedQueue = await storage.collaboration.catchUp(channelId, cursor, t2, false);
+				expect(skippedQueue.kind).toBe("unchanged");
+				if (skippedQueue.kind === "unchanged") {
+					expect(skippedQueue.hasChatQueue).toBe(false);
+				}
+				await storage.chatQueue.delete(lease, channelId, "", "m1");
+
+				// Journal delta (even with a backward timestamp!) returns only sequence > cursor.sequence
+				// and only changed/added transcript rows.
+				let sidecar2 = {
+					...initialSidecar,
+					revision: 2,
+					documentSeq: 2,
+					transcript: [
+						...initialSidecar.transcript,
+						{ id: "m2", author: { kind: "member", handle: "ana" }, text: "two", ts: 2, seq: 2 },
+					],
+				};
+				await storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision: 1,
+					operationId: id("op-2"),
+					epoch: "ep-1",
+					update: new Uint8Array([20, 21]),
+					sidecar: sidecar2,
+					events: [],
+					now: tBackward,
+				});
+				let delta = await storage.collaboration.catchUp(channelId, cursor, tBackward);
+				expect(delta.kind).toBe("delta");
+				if (delta.kind === "delta") {
+					expect(delta.updates.map(item => item.sequence)).toEqual([2]);
+					expect(delta.hasChatQueue).toBe(false);
+					expect(delta.transcriptDelta?.orderedIds).toEqual(["m1", "m2"]);
+					expect(delta.transcriptDelta?.changed.map(row => row.id)).toEqual(["m2"]);
+				}
+
+				// Checkpoint advancing throughSequence within CHECKPOINT_RETAIN_UPDATES still allows
+				// "delta" catch-up because the retained prefix proves no update > cursor.sequence was pruned,
+				// while cold load still replays ONLY updates > throughSequence.
+				await storage.collaboration.checkpoint({
+					channelId,
+					lease,
+					expectedRevision: 2,
+					generation: id("gen-2"),
+					revision: 2,
+					throughSequence: 2,
+					epoch: "ep-1",
+					source: "# Plan\n\nTwo.\n",
+					sourceHash: "sha256:two",
+					document: new Uint8Array([10, 11, 20, 21]),
+					sidecar: sidecar2,
+					createdAt: t2,
+				});
+				await storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision: 2,
+					operationId: id("op-3"),
+					epoch: "ep-1",
+					update: new Uint8Array([30, 31]),
+					sidecar: { ...sidecar2, revision: 3, documentSeq: 3 },
+					events: [],
+					now: t2,
+				});
+				let coldAfterRetain = (await storage.collaboration.load(channelId, t2))!;
+				expect(coldAfterRetain.snapshot?.throughSequence).toBe(2);
+				expect(coldAfterRetain.updates.map(item => item.sequence)).toEqual([3]);
+
+				let retainedDelta = await storage.collaboration.catchUp(channelId, cursor, t2);
+				expect(retainedDelta.kind).toBe("delta");
+				if (retainedDelta.kind === "delta") {
+					expect(retainedDelta.throughSequence).toBe(2);
+					expect(retainedDelta.updates.map(item => item.sequence)).toEqual([2, 3]);
+					expect(retainedDelta.transcriptDelta?.orderedIds).toEqual(["m1", "m2"]);
+					expect(retainedDelta.transcriptDelta?.changed.map(row => row.id)).toEqual(["m2"]);
+				}
+
+				// Advancing a checkpoint past cursor.sequence + CHECKPOINT_RETAIN_UPDATES prunes the
+				// retained prefix and forces catchUp to fall back cleanly to "checkpoint".
+				let rev = 3;
+				let seq = 3;
+				for (let step = 0; step < CHECKPOINT_RETAIN_UPDATES; step++) {
+					let committed = await storage.collaboration.commit({
+						channelId,
+						lease,
+						expectedRevision: rev,
+						operationId: id(`op-tail-${step}`),
+						epoch: "ep-1",
+						update: new Uint8Array([step & 0xff]),
+						events: [],
+						now: t2,
+					});
+					rev = committed.revision;
+					seq = committed.sequence;
+				}
+				let checkpointThrough = seq;
+				await storage.collaboration.checkpoint({
+					channelId,
+					lease,
+					expectedRevision: rev,
+					generation: id("gen-pruned"),
+					revision: rev,
+					throughSequence: checkpointThrough,
+					epoch: "ep-1",
+					source: "# Plan\n\nPruned.\n",
+					sourceHash: "sha256:pruned",
+					document: new Uint8Array([99]),
+					sidecar: { ...sidecar2, revision: rev, documentSeq: seq },
+					createdAt: t2,
+				});
+				let trailing = await storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision: rev,
+					operationId: id("op-trailing"),
+					epoch: "ep-1",
+					update: new Uint8Array([77]),
+					events: [],
+					now: t2,
+				});
+				rev = trailing.revision;
+				let checkpointed = await storage.collaboration.catchUp(channelId, cursor, t2);
+				expect(checkpointed.kind).toBe("checkpoint");
+				if (checkpointed.kind === "checkpoint") {
+					expect(checkpointed.snapshot.throughSequence).toBe(checkpointThrough);
+					expect(checkpointed.updates.map(item => item.sequence)).toEqual([trailing.sequence]);
+				}
+
+				// Epoch replacement forces "full".
+				await storage.collaboration.replace({
+					channelId,
+					lease,
+					expectedRevision: rev,
+					operationId: id("op-replace"),
+					generation: id("gen-3"),
+					epoch: "ep-2",
+					source: "# Replaced\n",
+					sourceHash: "sha256:three",
+					document: new Uint8Array([40]),
+					sidecar: { ...sidecar2, revision: rev + 1, documentSeq: trailing.sequence + 1 },
+					now: t2,
+				});
+				let full = await storage.collaboration.catchUp(channelId, cursor, t2);
+				expect(full.kind).toBe("full");
+				if (full.kind === "full") {
+					expect(full.loaded.snapshot?.epoch).toBe("ep-2");
+				}
+
+				// Deleting the channel returns "missing".
+				await storage.channels.delete({ id: channelId, lease });
+				let missingResult = await storage.collaboration.catchUp(channelId, cursor, t2);
+				expect(missingResult).toEqual({ kind: "missing" });
 			} finally {
 				await storage.close();
 			}

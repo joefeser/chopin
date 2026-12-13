@@ -14,7 +14,7 @@
 import { content, expect, test } from "./room";
 
 import type { Chat } from "../packages/protocol/index";
-import type { Page } from "@playwright/test";
+import type { Page, Route } from "@playwright/test";
 
 test.use({ trace: "off", viewport: { width: 1440, height: 900 } });
 
@@ -58,6 +58,21 @@ function transcript(): Chat.Entry[] {
 		text: `Message ${index}: what does the rollout still need?`,
 		ts: 1_700_000_000 + index * 120,
 	}));
+}
+
+/**
+ * Wait for the code's colours. A grammar's arrival paints every block in one go, and only the blocks
+ * within a screen of the reader have their colours registered (`e2e/code-paint-near.e2e.ts`), so the
+ * first block's colours mean that every block is painted.
+ */
+async function painted(page: Page): Promise<void> {
+	await expect.poll(() =>
+		page.evaluate(() =>
+			[...CSS.highlights.get("plan-code-keyword") ?? []].some(range =>
+				range.toString() === "export"
+			)
+		)
+	).toBe(true);
 }
 
 /** Two frames, so that anything the last event scheduled for the next frame has happened. */
@@ -129,4 +144,107 @@ test("selecting a passage and pressing Escape restyle a part of the page", async
 		await settle(page);
 	});
 	expect(most).toBeLessThan(total / 2);
+});
+
+test("a grammar's arrival walks the document once, however many blocks wait for it", async ({ join, page, seed }) => {
+	// Hold the TypeScript grammar until the walks are counted: the forty blocks all wait for it.
+	let held: Route[] = [];
+	await page.route(/\/assets\/typescript-[^/]+\.js$/, route => {
+		held.push(route);
+	});
+	await seed(document(), { transcript: transcript() });
+	await join("ana");
+	await expect(content(page).getByRole("heading", { name: "Section 39" })).toBeAttached();
+	await expect.poll(() => held.length).toBe(1);
+	await settle(page);
+
+	// A walk of the document starts by reading the root's children.
+	await page.evaluate(() => {
+		let root = window.document.querySelector(".plan-content") as
+			& HTMLElement
+			& { __lexicalEditor: { getEditorState(): { _nodeMap: Map<string, object> } } };
+		let node = root.__lexicalEditor.getEditorState()._nodeMap.get("root")!;
+		let owner = node;
+		while (!Object.hasOwn(owner, "getChildren")) owner = Object.getPrototypeOf(owner);
+		let children = (owner as { getChildren: (...args: unknown[]) => unknown }).getChildren;
+		let counted = window as unknown as { walks: number };
+		counted.walks = 0;
+		Object.defineProperty(owner, "getChildren", {
+			configurable: true,
+			value(this: { __key: string }, ...args: unknown[]) {
+				if (this.__key === "root") counted.walks++;
+				return children.apply(this, args);
+			},
+		});
+	});
+	await held[0]!.continue();
+	await painted(page);
+	await settle(page);
+	expect(await page.evaluate(() => (window as unknown as { walks: number }).walks)).toBe(1);
+});
+
+/** Count each code block read, from now on: a walk of the document reads every one. */
+async function countCodeReads(page: Page): Promise<void> {
+	await page.evaluate(() => {
+		let root = window.document.querySelector(".plan-content") as
+			& HTMLElement
+			& { __lexicalEditor: { getEditorState(): { _nodeMap: Map<string, { __type: string }> } } };
+		let code = [...root.__lexicalEditor.getEditorState()._nodeMap.values()]
+			.find(node => node.__type === "plan-code")!;
+		let owner: object = code;
+		while (!Object.hasOwn(owner, "getLanguage")) owner = Object.getPrototypeOf(owner);
+		let language = (owner as { getLanguage: (...args: unknown[]) => unknown }).getLanguage;
+		let counted = window as unknown as { reads: number };
+		counted.reads = 0;
+		Object.defineProperty(owner, "getLanguage", {
+			configurable: true,
+			value(this: unknown, ...args: unknown[]) {
+				counted.reads++;
+				return language.apply(this, args);
+			},
+		});
+	});
+}
+
+function codeReads(page: Page): Promise<number> {
+	return page.evaluate(() => (window as unknown as { reads: number }).reads);
+}
+
+test("typing in a long document's prose reads none of its code blocks", async ({ join, page, seed }) => {
+	await seed(document(), { transcript: transcript() });
+	await join("ana");
+	await painted(page);
+	await countCodeReads(page);
+	await content(page).getByText("Each team signs off before the next one begins.").nth(20).click();
+	await page.keyboard.press("End");
+	await page.keyboard.type(" Typed.");
+	await settle(page);
+	// A walk of the document reads every one of its fifty.
+	expect(await codeReads(page)).toBe(0);
+});
+
+test("a highlighter that cannot load does not walk the document on every keystroke", async ({ join, page, seed }) => {
+	// The highlighter's own chunk fails to load, as it would on a dropped connection.
+	await page.route(/\/assets\/[^/]+\.js$/, async route => {
+		let response = await route.fetch();
+		let body = await response.text();
+		if (/ as createCSSVariablesTheme\b/.test(body)) await route.abort();
+		else await route.fulfill({ response, body });
+	});
+	await seed(document(), { transcript: transcript() });
+	await join("ana");
+	await expect(content(page).getByRole("heading", { name: "Section 39" })).toBeAttached();
+	await settle(page);
+	await countCodeReads(page);
+	await content(page).getByText("Each team signs off before the next one begins.").nth(20).click();
+	await page.keyboard.press("End");
+	for (let letter of "typed") {
+		await page.keyboard.type(letter);
+		await settle(page);
+	}
+	// A walk reads every code block (the diagrams' too); one asks for it again a second after it
+	// failed, and another four seconds after that: never one a keystroke.
+	let blocks = await content(page).locator(".planCode").count();
+	expect(await codeReads(page)).toBeLessThanOrEqual(2 * blocks);
+	expect(await page.evaluate(() => CSS.highlights.get("plan-code-keyword")?.size ?? 0)).toBe(0);
 });

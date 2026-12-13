@@ -2,8 +2,9 @@ import { describe, expect, it } from "bun:test";
 
 import { DocumentDescriptionProjector } from "./document-description";
 import { documentSummaryDefinition, StaleDocumentSummaryError } from "./document-summary";
-import { JobRegistry } from "./registry";
+import { JobExecutionError, JobRegistry } from "./registry";
 import { JobService } from "./service";
+import { jobPayer } from "./worker-payer";
 import { DocumentSummaryCoordinator } from "./summary-coordinator";
 import { sourceHash } from "../plan/service";
 import { MemoryStorage } from "../storage/memory/adapter";
@@ -236,6 +237,37 @@ describe("document summary definition", () => {
 		expect(called).toBe(false);
 	});
 
+	it("fails where its payer's models can't be listed, leaving nothing to reject once its deadline passes", async () => {
+		let current = target();
+		let definition = documentSummaryDefinition({
+			config: { agent: true, model: "summary-model" },
+			current: async () => current,
+			refresh: async () => {},
+			commitCurrent,
+		});
+		let given = execution(current);
+		let unheard: unknown[] = [];
+		let hear = (reason: unknown) => unheard.push(reason);
+		process.on("unhandledRejection", hear);
+		try {
+			let unread = await definition.execute({
+				...given,
+				credential: {
+					...given.credential,
+					model: () => {
+						throw new JobExecutionError("models-unread");
+					},
+				},
+				deadline: new Date(Date.now() + 10),
+			} as JobExecution<DocumentSummaryInput>).then(() => undefined, error => error);
+			expect(unread).toMatchObject({ progressReason: "models-unread" });
+			await Bun.sleep(100);
+			expect(unheard).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", hear);
+		}
+	});
+
 	it("refreshes and refuses stale execution and publication", async () => {
 		let original = target();
 		let current = target("# Changed\n", 4);
@@ -381,11 +413,13 @@ describe("document summary coordinator", () => {
 			let page = await value.storage.jobs.list(value.channelId, 10);
 			expect(page!.jobs[0]).toMatchObject({ targetGeneration: 1, state: "pending" });
 			let stored = (await value.storage.jobs.get(value.channelId, page!.jobs[0]!.id))!.job;
+			// Nothing said who caused it: it names nobody, rather than leave someone to be guessed.
 			expect(stored.input).toEqual({
 				revision: 4,
 				sourceHash: second.sourceHash,
 				generatorVersion: 1,
 				output: "description",
+				payerId: null,
 			});
 			expect(stored.idempotencyKey).toBe(`description-v1:4:${second.sourceHash}`);
 			await coordinator.ensure(value.channelId);
@@ -394,6 +428,150 @@ describe("document summary coordinator", () => {
 		} finally {
 			await value.storage.close();
 		}
+	});
+
+	it("queues a description naming whoever caused its revision, a name a later process reads, and a request naming nobody is the same request", async () => {
+		let current = target();
+		let definition = documentSummaryDefinition({
+			config: { agent: true, model: "summary-model" },
+			current: async () => current,
+			refresh: async () => {},
+			commitCurrent,
+			engine: async () => ({ description: "Plan for testing", model: "summary-model" }),
+		});
+		let value = await serviceContext(definition);
+		try {
+			let coordinator = new DocumentSummaryCoordinator({
+				service: value.service,
+				// The target a later read finds names nobody: only the commit said who caused it.
+				current: async channelId => ({ ...current, channelId }),
+				after: () => () => {},
+			});
+			await coordinator.enqueueNow({ ...current, channelId: value.channelId, cause: "U_bo" });
+			let page = await value.storage.jobs.list(value.channelId, 10);
+			let stored = (await value.storage.jobs.get(value.channelId, page!.jobs[0]!.id))!.job;
+			expect(stored.input).toEqual({
+				revision: 3,
+				sourceHash: current.sourceHash,
+				generatorVersion: 1,
+				output: "description",
+				payerId: "U_bo",
+			});
+			expect(definition.input.parse(stored.input)).toEqual({
+				revision: 3,
+				sourceHash: current.sourceHash,
+				generatorVersion: 1,
+				output: "description",
+			});
+			// Another process, which never heard who caused it, asks again: the same job, still bo's.
+			let again = new DocumentSummaryCoordinator({
+				service: value.service,
+				current: async channelId => ({ ...current, channelId }),
+				after: () => () => {},
+			});
+			await again.ensure(value.channelId);
+			let jobs = (await value.storage.jobs.list(value.channelId, 10))!.jobs;
+			expect(jobs.map(job => job.id)).toEqual([stored.id]);
+			expect((await value.storage.jobs.get(value.channelId, stored.id))!.job.input)
+				.toMatchObject({ payerId: "U_bo" });
+			coordinator.close();
+			again.close();
+		} finally {
+			await value.storage.close();
+		}
+	});
+
+	it("queues a description of a revision nobody caused naming nobody, so nobody who edited before pays for it", async () => {
+		let current = target();
+		let definition = documentSummaryDefinition({
+			config: { agent: true, model: "summary-model" },
+			current: async () => current,
+			refresh: async () => {},
+			commitCurrent,
+			engine: async () => ({ description: "Plan for testing", model: "summary-model" }),
+		});
+		let value = await serviceContext(definition);
+		try {
+			// Someone edited it before, as History shows.
+			await value.storage.users.put({ id: "U_ana", login: "ana", avatarUrl: "", now: new Date() });
+			await value.storage.versions.record({
+				channelId: value.channelId,
+				authorId: "U_ana",
+				revision: 2,
+				source: "# Plan\n",
+				sourceHash: "sha256:" + "a".repeat(64),
+				now: new Date(),
+				idleMs: 1,
+			});
+			let coordinator = new DocumentSummaryCoordinator({
+				service: value.service,
+				current: async channelId => ({ ...current, channelId }),
+				after: () => () => {},
+			});
+			// Then an edit made as nobody (or in a turn nobody caused) committed revision 3.
+			await coordinator.enqueueNow({ ...current, channelId: value.channelId, cause: null });
+			let page = await value.storage.jobs.list(value.channelId, 10);
+			let stored = (await value.storage.jobs.get(value.channelId, page!.jobs[0]!.id))!.job;
+			expect(stored.input).toMatchObject({ revision: 3, payerId: null });
+			expect(definition.input.parse(stored.input)).toMatchObject({ revision: 3 });
+			expect(await jobPayer(stored, value.storage)).toBeUndefined();
+			coordinator.close();
+		} finally {
+			await value.storage.close();
+		}
+	});
+
+	it("names nobody for a revision whose cause this process never heard, as after a crash before its job was queued", async () => {
+		let current = target();
+		let definition = documentSummaryDefinition({
+			config: { agent: true, model: "summary-model" },
+			current: async () => current,
+			refresh: async () => {},
+			commitCurrent,
+			engine: async () => ({ description: "Plan for testing", model: "summary-model" }),
+		});
+		let value = await serviceContext(definition);
+		try {
+			await value.storage.users.put({ id: "U_ana", login: "ana", avatarUrl: "", now: new Date() });
+			await value.storage.versions.record({
+				channelId: value.channelId,
+				authorId: "U_ana",
+				revision: 2,
+				source: "# Plan\n",
+				sourceHash: "sha256:" + "a".repeat(64),
+				now: new Date(),
+				idleMs: 1,
+			});
+			// A process that starts and finds the document ahead of its description.
+			let restarted = new DocumentSummaryCoordinator({
+				service: value.service,
+				current: async channelId => ({ ...current, channelId }),
+				after: () => () => {},
+			});
+			await restarted.ensure(value.channelId);
+			let page = await value.storage.jobs.list(value.channelId, 10);
+			let stored = (await value.storage.jobs.get(value.channelId, page!.jobs[0]!.id))!.job;
+			expect(stored.input).toMatchObject({ payerId: null });
+			expect(await jobPayer(stored, value.storage)).toBeUndefined();
+			restarted.close();
+		} finally {
+			await value.storage.close();
+		}
+	});
+
+	it("keeps who caused each revision it schedules, whose AI accounts its description is written on", () => {
+		let coordinator = new DocumentSummaryCoordinator({
+			service: {} as never,
+			current: async () => undefined,
+			after: () => () => {},
+		});
+		coordinator.schedule({ ...target("# Plan\n", 2), channelId: "doc", cause: "U_bo" });
+		coordinator.schedule({ ...target("# Plan, again\n", 3), channelId: "doc" });
+		expect(coordinator.causeOf("doc", 2)).toBe("U_bo");
+		// A revision Chopin wrote outside anyone's turn, or one this process never heard of, has none.
+		expect(coordinator.causeOf("doc", 3)).toBeUndefined();
+		expect(coordinator.causeOf("doc", 4)).toBeUndefined();
+		coordinator.close();
 	});
 
 	it("suspends pending and admitted scheduling until resumed", async () => {

@@ -6,6 +6,7 @@ import {
 } from "@chopin/editor";
 import { StaticPlanEditor } from "@chopin/editor/static";
 
+import { diagramSpecimenDocument } from "./diagram-specimens";
 import { AuditPlate, StateLabel } from "./frame";
 
 import type { TableDescription } from "@chopin/editor";
@@ -50,6 +51,10 @@ let code = [
 	"",
 	'```typescript title="tokens.ts"',
 	"export const spacing = { compact: 8, comfortable: 12 };",
+	"```",
+	"",
+	"```sh nowrap",
+	"bun run design:browser --update-snapshots --project narrow",
 	"```",
 	"",
 	"```css collapsed",
@@ -98,6 +103,57 @@ let images = [
 	"![Unavailable image](https://invalid.example.invalid/design-audit.png)",
 	"",
 	"![](https://avatars.githubusercontent.com/u/9919?s=80&v=4)",
+].join("\n") + "\n";
+
+let figures = [
+	"<Figure>",
+	"",
+	"![A loaded image](https://avatars.githubusercontent.com/u/9919?s=160&v=4)",
+	"",
+	"<Caption>An image's caption, with `code` and a [link](https://github.com).</Caption>",
+	"",
+	"</Figure>",
+	"",
+	"<Figure>",
+	"",
+	"```mermaid",
+	"flowchart LR",
+	"  Draft --> Review --> Saved",
+	"```",
+	"",
+	"<Caption>A diagram's caption says what to notice in it: here, that nothing is saved until it has been reviewed, however long the review takes.</Caption>",
+	"",
+	"</Figure>",
+	"",
+	"<Figure>",
+	"",
+	"```ts",
+	"let saved = await review(draft);",
+	"```",
+	"",
+	"<Caption>A code listing's caption, *in emphasis*.</Caption>",
+	"",
+	"</Figure>",
+].join("\n") + "\n";
+
+let disclosures = [
+	'<Details summary="Scenario: a viewer who publishes a page gets 403 and nothing changes">',
+	"",
+	"```gherkin",
+	"@access",
+	"Scenario: a viewer who publishes a page gets 403 and nothing changes",
+	"  Given a viewer",
+	"  When they publish a page",
+	"  Then they get 403",
+	"```",
+	"",
+	"</Details>",
+	"",
+	"<Details>",
+	"",
+	"A disclosure with no summary is shown as Details.",
+	"",
+	"</Details>",
 ].join("\n") + "\n";
 
 let table = [
@@ -279,6 +335,12 @@ export function AuthoredContent() {
 				title="Diagrams"
 			/>
 			<EditorPlate
+				description="Every kind of Mermaid diagram the document draws, some with colours their author chose, in the page's theme."
+				item="diagram-kinds"
+				source={diagramSpecimenDocument}
+				title="Diagram kinds"
+			/>
+			<EditorPlate
 				description="Inline and block formulae rendered through KaTeX."
 				item="formula"
 				source={formula}
@@ -289,6 +351,18 @@ export function AuthoredContent() {
 				item="image"
 				source={images}
 				title="Images"
+			/>
+			<EditorPlate
+				description="An image, a diagram and a code listing, each with its caption centred under it in the caption's smaller, quieter type: a short caption with code and a link, a two-line caption with balanced lines, and one in emphasis."
+				item="figure"
+				source={figures}
+				title="Figures"
+			/>
+			<EditorPlate
+				description="Closed disclosures: a test under its summary, and one with no summary."
+				item="details"
+				source={disclosures}
+				title="Disclosures"
 			/>
 			<TableSpecimens />
 		</>

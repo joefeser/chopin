@@ -368,7 +368,7 @@ async function recordDrafts(page: Page) {
 	return { drafts, sends };
 }
 
-test("only Build plan asks the Planner for tasks, once, without a Chat message, and offers Retry", async ({ join, page, seed }) => {
+test("only Build plan asks the Planner for tasks, once, without a Chat message, and offers Build plan again", async ({ join, page, seed }) => {
 	await seed("# Build draft\nThe harp needs new strings.\n");
 	let { drafts, sends } = await recordDrafts(page);
 	let opened = await join("ana");
@@ -401,8 +401,8 @@ test("only Build plan asks the Planner for tasks, once, without a Chat message, 
 	await expect(view).toBeVisible();
 	await control.getByRole("button", { name: "Document", exact: true }).click();
 	await tab.click();
-	await opened.getByRole("button", { name: "Retry", exact: true }).click();
-	// Opening Build sent nothing: the next draft is Retry's own.
+	await opened.getByRole("button", { name: "Build plan", exact: true }).click();
+	// Opening Build sent nothing: the next draft is this press's own.
 	await expect.poll(() => drafts.length).toBeGreaterThan(1);
 	expect(drafts).toHaveLength(2);
 	expect(drafts[1]!.build).toBe(true);
@@ -420,7 +420,7 @@ const ENDINGS = [
 		kind: "error",
 		prompt: "FAIL-MODEL",
 		title: "Couldn't finish the reply.",
-		detail: "429 Too Many Requests",
+		detail: "The AI provider's rate limit was reached.",
 		retry: true,
 	},
 	{ kind: "timed-out", prompt: "FAIL-TIMEOUT", title: "The reply took too long.", retry: true },
@@ -566,7 +566,7 @@ test("Retry runs the same message's turn again: one message for everyone, the fa
 		await expect.poll(async () => said(await chat.innerText(), marker)).toBe(1);
 		await expect.poll(async () => said(await chat.innerText(), "Attempt 2:")).toBe(1);
 		await expect(chat).not.toContainText(RETRY_PARTIAL);
-		await expect(chat).not.toContainText("503 Service Unavailable");
+		await expect(chat).not.toContainText("The AI provider was unavailable");
 		await expect(allBanners(page)).toHaveCount(0);
 	}
 	// The page sent the message once and asked for its turn again, by its id: no second send.
@@ -592,18 +592,18 @@ test("a Retry that fails again says the new failure in the same place, and the n
 	await ask(ana, `RETRY-CONTEXT-2 ${marker} shorten the summary`);
 	let banner = chatBanner(ana, "error");
 	await expect(banner.locator(".composer-notice-line")).toHaveText(
-		"503 Service Unavailable (attempt 1)",
+		"The AI provider was unavailable or overloaded (HTTP 503).",
 		{ timeout: 20_000 },
 	);
 	let retry = banner.getByRole("button", { name: "Retry", exact: true });
 	await retry.click();
 	// The new failure takes the old one's place: one banner, its own words, still offering Retry.
 	await expect(banner.locator(".composer-notice-line")).toHaveText(
-		"503 Service Unavailable (attempt 2)",
+		"The AI provider was unavailable or overloaded (HTTP 504).",
 		{ timeout: 20_000 },
 	);
 	await expect(allBanners(ana)).toHaveCount(1);
-	await expect(chat).not.toContainText("(attempt 1)");
+	await expect(chat).not.toContainText("(HTTP 503)");
 	expect(said(await chat.innerText(), marker)).toBe(1);
 	expect(said(await chat.innerText(), RETRY_PARTIAL)).toBe(1);
 
@@ -632,6 +632,53 @@ test("only the person who asked is offered Retry; another member reads the same 
 	});
 	await expect(allBanners(ana)).toHaveCount(0);
 	await expect(allBanners(ben)).toHaveCount(0);
+});
+
+test("a reply its model's provider asked to wait on says when to try again on the reader's clock, and frees Retry only once that time has come", async ({ join, seed }) => {
+	await seed("# Rate limited\nThe harp needs new strings.\n");
+	let ana = await join("ana");
+	await ask(ana, `FAIL-WAIT-6 ${crypto.randomUUID()} shorten the summary`);
+	let banner = chatBanner(ana, "error");
+	let line = banner.locator(".composer-notice-line");
+	// Chopin's words for the provider's limit, never Atomic's, and the time on this reader's clock.
+	await expect(line).toHaveText(
+		/^The AI provider's rate limit was reached \(HTTP 429\)\. Try again at \d{1,2}:\d{2}(\s?[AP]M)?\.$/,
+		{ timeout: 20_000 },
+	);
+	let retry = banner.getByRole("button", { name: "Retry", exact: true });
+	await expect(retry).toBeDisabled();
+	// Once the time comes, the banner says why alone and Retry is free, with nothing else changing.
+	await expect(line).toHaveText("The AI provider's rate limit was reached (HTTP 429).", {
+		timeout: 15_000,
+	});
+	await expect(retry).toBeEnabled();
+	await expect(chatPane(ana)).not.toContainText("retry limit");
+});
+
+test("a reply in a thread its model's provider asked to wait on holds the thread's Retry until that time, and frees it then", async ({ join, seed }) => {
+	await seed("# Rate limited thread\nThe harp needs new strings.\n");
+	let ana = await join("ana", { viewport: { width: 1400, height: 900 } });
+	let chat = chatPane(ana);
+	await chatInput(chat).fill("Root of a side question");
+	await chat.getByRole("button", { name: "Send message" }).click();
+	let root = chat.locator(".chat-message-body", { hasText: "Root of a side question" });
+	await root.hover();
+	await root.getByRole("button", { name: "Reply in thread" }).click();
+	let panel = ana.locator("[data-thread-panel]");
+	await chatInput(panel).fill(`@chopin FAIL-WAIT-6 ${crypto.randomUUID()} shorten the summary`);
+	await panel.getByRole("button", { name: "Send message" }).click();
+	let banner = panel.locator("[data-error-banner]");
+	let line = banner.locator(".composer-notice-line");
+	await expect(line).toHaveText(
+		/^The AI provider's rate limit was reached \(HTTP 429\)\. Try again at \d{1,2}:\d{2}(\s?[AP]M)?\.$/,
+		{ timeout: 20_000 },
+	);
+	let retry = banner.getByRole("button", { name: "Retry", exact: true });
+	await expect(retry).toBeDisabled();
+	await expect(line).toHaveText("The AI provider's rate limit was reached (HTTP 429).", {
+		timeout: 15_000,
+	});
+	await expect(retry).toBeEnabled();
 });
 
 for (
@@ -747,7 +794,9 @@ test("a failed reply waits behind the connection banner when the connection drop
 	// The bar goes without a word, and then the failure is told again, as it was.
 	await expect(connectionBanner(opened)).toHaveCount(0, { timeout: 30_000 });
 	await expect(failure).toContainText("Couldn't finish the reply.");
-	await expect(failure.locator(".composer-notice-line")).toHaveText("429 Too Many Requests");
+	await expect(failure.locator(".composer-notice-line")).toHaveText(
+		"The AI provider's rate limit was reached.",
+	);
 	await expect(allBanners(opened)).toHaveCount(1);
 	// At no moment, from any frame the page drew, were there two.
 	expect(

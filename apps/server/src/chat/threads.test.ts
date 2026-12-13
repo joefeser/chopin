@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 
 import { connectAgent } from "@chopin/agent-link/client";
 import { ActiveOwnerBindings } from "../agent/active-owner";
@@ -17,7 +17,10 @@ import { appendEntries, snapshotSeq, takeOut } from "./chronology";
 import * as Chat from "./service";
 import { sessionContextOf } from "./session-context";
 import { MAX_UNREAD_NOTES } from "./thread-notes";
+import { reactInThread } from "./thread-reactions";
 import * as Threads from "./threads";
+import { chopinWords } from "@chopin/protocol/agent-failure";
+import { refusal } from "@chopin/protocol/reasons";
 
 import type { ServerMessageOf } from "@chopin/agent-link";
 import type { Chat as Wire } from "@chopin/protocol";
@@ -29,6 +32,18 @@ import type { PlannerForkHooks, PlannerSession } from "../harness/session";
 import type { TellChat } from "./thread-notes";
 import type { Socket, SocketData } from "../wire";
 
+/** The messages whose rows the document's line keeps, by id. */
+async function rowsOf(w: Awaited<ReturnType<typeof buildWorld>>): Promise<string[]> {
+	return (await w.storage.chatQueue.list(w.channel.id)).map(row => row.entryId).sort();
+}
+
+/** Why a message that waited for its machine ended. */
+const DIDNT_START = () => ({ kind: "chopin", text: "The machine didn't start." }) as never;
+
+/** What a request that changes a restored thread's line is refused with until its repair is saved. */
+const REFUSED_UNTIL_SAVED =
+	"Chopin couldn't save this thread after its restart yet, so it didn't do this. It will try again in a moment.";
+
 let cleanups: Array<() => unknown> = [];
 afterEach(async () => {
 	for (let cleanup of cleanups.splice(0).toReversed()) await cleanup();
@@ -37,7 +52,8 @@ afterEach(async () => {
 const ATOMIC = { HARNESS: "atomic", HARNESS_AUTH: "ai-gateway", MODEL: "stub/model" };
 
 async function buildWorld(config: Record<string, string> = {}, extra: Partial<Chat.Room> = {}) {
-	let { auth, storage, channel, logins } = await linkAuth();
+	let { auth, storage, channel, logins, signIn } = await linkAuth();
+	await signIn("alice", "bob", "carol", "reader");
 	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
 	let broadcasts: Array<Wire.Outgoing> = [];
 	let publisher = {
@@ -64,8 +80,10 @@ async function buildWorld(config: Record<string, string> = {}, extra: Partial<Ch
 	let emitExtra:
 		| ((emit: (part: Record<string, unknown>) => void) => Promise<void> | void)
 		| undefined;
-	/** Whether the session waits on a question it asked, which keeps it past a reply refused. */
+	/** Whether the session waits on a question it asked, which keeps it past a failed turn. */
 	let asking = false;
+	/** What an answer waits on once its first words are out, before it ends. */
+	let midAnswer: Promise<void> | undefined;
 
 	let fakeOpen: typeof openPlannerSession = async (_binding, options) => {
 		forks.push(options.fork);
@@ -90,6 +108,7 @@ async function buildWorld(config: Record<string, string> = {}, extra: Partial<Ch
 						id,
 						text: `Answer to: ${prompt.split("\n").at(-1)}`,
 					} as never;
+					if (midAnswer) await midAnswer;
 					yield { type: "text-end", id } as never;
 					yield {
 						type: "finish",
@@ -162,6 +181,9 @@ async function buildWorld(config: Record<string, string> = {}, extra: Partial<Ch
 		},
 		setAsking: (open: boolean) => {
 			asking = open;
+		},
+		setMidAnswer: (wait: Promise<void> | undefined) => {
+			midAnswer = wait;
 		},
 		makeSocket,
 	};
@@ -803,6 +825,265 @@ describe("Chat threads server", () => {
 		}
 	});
 
+	test("a message takes no id another of the document's transcripts has, so who may retry each failed reply stays its own", async () => {
+		let w = await buildWorld();
+		let ana = w.makeSocket("ana", "U_ana");
+		let bo = w.makeSocket("bo", "U_bo");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, ana.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		// ana's message in Chat fails.
+		w.setEmitExtra(() => {
+			throw new Error("503 Service Unavailable");
+		});
+		let asked = crypto.randomUUID();
+		await Threads.sendMessage(w.context, ana.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: asked,
+			to: "planner",
+			text: "@chopin draft it",
+			ts: 0,
+		});
+		await w.plan.chat.running;
+		expect(w.plan.chat.entries.at(-1)?.turnFailure?.request).toBe(asked);
+		w.setEmitExtra(undefined);
+		// bo sends a thread message with that id, which every member can read.
+		let refused = (frames: Array<Record<string, unknown>>) =>
+			frames.findLast(frame => frame.kind === "session:error")?.message;
+		await Threads.sendMessage(w.context, bo.ws, {
+			kind: "chat:send",
+			rid: "taken",
+			requestId: asked,
+			to: "planner",
+			thread: rootId,
+			text: "@chopin draft it",
+			ts: 0,
+		});
+		expect(refused(bo.frames)).toBe("chat request id conflicts with existing state");
+		expect(w.plan.chat.childChats?.get(rootId)?.entries.some(entry => entry.id === asked) ?? false)
+			.toBe(false);
+		expect(Chat.yoursOf(w.plan.chat, ana.ws)).toEqual([asked]);
+		expect(Chat.yoursOf(w.plan.chat, bo.ws)).toEqual([]);
+		// Nor does a message in Chat take a thread message's id.
+		let inThread = crypto.randomUUID();
+		await Threads.sendMessage(w.context, bo.ws, {
+			kind: "chat:send",
+			rid: "thread",
+			requestId: inThread,
+			to: "room",
+			thread: rootId,
+			text: "In the thread.",
+			ts: 0,
+		});
+		await Threads.sendMessage(w.context, ana.ws, {
+			kind: "chat:send",
+			rid: "taken-back",
+			requestId: inThread,
+			to: "room",
+			text: "In the thread.",
+			ts: 0,
+		});
+		expect(refused(ana.frames)).toBe("chat request id conflicts with existing state");
+		expect(w.plan.chat.entries.some(entry => entry.id === inThread)).toBe(false);
+	});
+
+	test("two sends at once under one id, to Chat and to a thread, can't both take it: the one sent first is kept, the other refused", async () => {
+		let w = await buildWorld();
+		let ana = w.makeSocket("ana", "U_ana");
+		let bo = w.makeSocket("bo", "U_bo");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, ana.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		// ana's message to the Planner waits for one a machine is starting, not yet in Chat.
+		let starting = Promise.withResolvers<void>();
+		let started = Promise.withResolvers<void>();
+		w.context.plannerStarting = async () => {
+			started.resolve();
+			await starting.promise;
+		};
+		let id = crypto.randomUUID();
+		let first = Threads.sendMessage(w.context, ana.ws, {
+			kind: "chat:send",
+			rid: "first",
+			requestId: id,
+			to: "planner",
+			text: "@chopin first",
+			ts: 0,
+		});
+		await started.promise;
+		await Threads.sendMessage(w.context, bo.ws, {
+			kind: "chat:send",
+			rid: "second",
+			requestId: id,
+			to: "room",
+			thread: rootId,
+			text: "Second.",
+			ts: 0,
+		});
+		expect(bo.frames.find(frame => frame.rid === "second")).toMatchObject({
+			kind: "session:error",
+			message: "chat request id conflicts with existing state",
+		});
+		starting.resolve();
+		await first;
+		expect(ana.frames.find(frame => frame.rid === "first")).toMatchObject({
+			kind: "chat:send",
+			id,
+		});
+		expect(w.plan.chat.childChats?.get(rootId)?.entries.some(entry => entry.id === id) ?? false)
+			.toBe(false);
+	});
+
+	test("an id whose send was refused is free again: a send to another of the document's transcripts takes it", async () => {
+		let w = await buildWorld();
+		let ana = w.makeSocket("ana", "U_ana");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, ana.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		// No machine will take a message to the Planner: it is refused, and nothing keeps it.
+		w.context.plannerNotAttached = async () => refusal("no-machine");
+		let id = crypto.randomUUID();
+		await Threads.sendMessage(w.context, ana.ws, {
+			kind: "chat:send",
+			rid: "refused",
+			requestId: id,
+			to: "planner",
+			text: "@chopin which one?",
+			ts: 0,
+		});
+		expect(ana.frames.find(frame => frame.rid === "refused")).toMatchObject({
+			kind: "session:error",
+			code: "planner-not-attached",
+		});
+		await Threads.sendMessage(w.context, ana.ws, {
+			kind: "chat:send",
+			rid: "again",
+			requestId: id,
+			to: "room",
+			thread: rootId,
+			text: "Which one?",
+			ts: 0,
+		});
+		expect(ana.frames.find(frame => frame.rid === "again")).toMatchObject({
+			kind: "chat:send",
+			id,
+		});
+	});
+
+	test("a thread message also sent to Chat is acknowledged when its browser sends it again, its copy in Chat being the same message", async () => {
+		let w = await buildWorld();
+		let ana = w.makeSocket("ana", "U_ana");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, ana.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let asked = crypto.randomUUID();
+		let send = (rid: string) =>
+			Threads.sendMessage(w.context, ana.ws, {
+				kind: "chat:send",
+				rid,
+				requestId: asked,
+				to: "planner",
+				thread: rootId,
+				alsoToChat: true,
+				text: "@chopin which one is faster?",
+				ts: 0,
+			});
+		await send("first");
+		await w.plan.chat.childChats!.get(rootId)!.running;
+		expect(w.plan.chat.entries.some(entry => entry.id === asked && entry.fromThread === rootId))
+			.toBe(true);
+		await send("again");
+		expect(ana.frames.findLast(frame => frame.rid === "again")).toMatchObject({
+			kind: "chat:send",
+			id: asked,
+		});
+	});
+
+	test("who sent a thread message whose reply failed is kept as this process opens its document again, as after an idle room closed", async () => {
+		let w = await buildWorld();
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		w.setEmitExtra(() => {
+			throw new Error("503 Service Unavailable");
+		});
+		let failing = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: failing,
+			to: "planner",
+			thread: rootId,
+			text: "@chopin which one is faster?",
+			ts: 0,
+		});
+		await w.plan.chat.childChats!.get(rootId)!.running;
+		expect(w.plan.chat.childChats!.get(rootId)!.entries.at(-1)?.turnFailure?.request).toBe(failing);
+
+		// The room closes, as an idle one does, and this process opens the document again.
+		cleanups.pop();
+		w.owners.revokeAll();
+		await Plan.close(w.plan);
+		let opened = await Plan.open(
+			w.channel.id,
+			{
+				storage: w.storage,
+				lease: () => w.lease,
+				fatal: error => {
+					throw error;
+				},
+			},
+			{ publish() {} } as unknown as Server<SocketData>,
+		);
+		cleanups.push(() => Plan.close(opened));
+		let room = Threads.bindTopLevel({ ...w.context, chat: opened.chat, plan: opened });
+		let asked = async (ws: Socket) => {
+			let frames: Array<Record<string, unknown>> = [];
+			let socket = { ...ws, send: (raw: string) => frames.push(JSON.parse(raw)) } as Socket;
+			await Threads.openThread(
+				room,
+				socket,
+				{ kind: "chat:thread", rid: "t", rootId, ts: 0 },
+				false,
+			);
+			return frames.at(-1);
+		};
+		expect(await asked(alice.ws)).toMatchObject({ yours: [failing] });
+		expect(await asked(w.makeSocket("alice", "U_someone_else").ws)).toMatchObject({ yours: [] });
+	});
+
 	test("a Retry branches the Atomic session back to before the failed attempt, and gives it no word of the attempt", async () => {
 		let w = await buildWorld();
 		let alice = w.makeSocket("alice", "U_alice");
@@ -1009,16 +1290,13 @@ describe("Chat threads server", () => {
 	for (
 		let failure of [
 			{ name: "an unreachable agent", keepsSession: false },
-			{ name: "a refused reply that keeps its session", keepsSession: true },
+			{ name: "a failure while its session waits on a question", keepsSession: true },
 		]
 	) {
 		test(`a Retry after ${failure.name} keeps the unread notes under their cap, and gives every attempt the replayed notes before the unread ones`, async () => {
 			let unreadSaved: number[] = [];
 			let w: Awaited<ReturnType<typeof buildWorld>>;
 			w = await buildWorld(ATOMIC, {
-				...(failure.keepsSession
-					? { decide: decideReplying({ input: { type: "noul", noul: 1 } }) }
-					: {}),
 				modelChoice: async () => {
 					await w.context.onSessionMetaChanged!();
 					let saved = await w.storage.chatThreads.getSessionState(w.channel.id);
@@ -1034,11 +1312,9 @@ describe("Chat threads server", () => {
 
 			let failing = crypto.randomUUID();
 			if (failure.keepsSession) w.setAsking(true);
-			else {
-				w.setEmitExtra(() => {
-					throw new Error("503 Service Unavailable");
-				});
-			}
+			w.setEmitExtra(() => {
+				throw new Error("503 Service Unavailable");
+			});
 			let opened = w.forks.length;
 			await Threads.sendMessage(w.context, alice.ws, {
 				kind: "chat:send",
@@ -1135,6 +1411,25 @@ describe("Chat threads server", () => {
 		expect(taken[0]).toContain('"Ship on Monday."');
 		expect(taken[0]).not.toContain("Friday");
 		store.putSessionState = put;
+	});
+
+	test("notes a turn took and gave back, as one refused before any model read them, reach the next turn once", async () => {
+		let w = await buildWorld(ATOMIC);
+		let alice = w.makeSocket("alice", "U_alice");
+		let tell = await threadTeller(w, alice.ws);
+		let forks = w.context.sessionForks!;
+		await tell({ decision: "Ship on Friday.", decidedBy: ["alice"] });
+		// An instruction's turn, which names no message, takes them and is refused.
+		expect(await forks.takeNotes!()).toContain('"Ship on Friday."');
+		await forks.returnNotes!();
+		let next = await forks.takeNotes!("entry-2");
+		expect(next).toContain('"Ship on Friday."');
+		expect(next!.match(/Ship on Friday/g)).toHaveLength(1);
+		// Each take is given back at most once: a second give-back adds nothing.
+		await forks.returnNotes!();
+		await forks.returnNotes!();
+		expect(await forks.takeNotes!("entry-3")).toContain('"Ship on Friday."');
+		expect(await forks.takeNotes!("entry-4")).toBeUndefined();
 	});
 
 	test("a Retry after a restart is given the threads' notes the failed turn was given", async () => {
@@ -1687,5 +1982,1463 @@ describe("Chat threads server", () => {
 		expect(legacyStarts).toHaveLength(1);
 		expect(forksReceived).toHaveLength(2);
 		expect(legacyPrompts[0]).toContain("initial remote turn");
+	});
+});
+
+async function settle(condition: () => boolean | Promise<boolean>): Promise<void> {
+	for (let attempt = 0; attempt < 500; attempt++) {
+		if (await condition()) return;
+		await Bun.sleep(2);
+	}
+	throw new Error("condition did not become true");
+}
+
+describe("a thread's messages waiting in line", () => {
+	/**
+	 * A world whose harness takes no message mid-run, a thread whose Planner turn holds until
+	 * `release()`, and a second message sent to it meanwhile, which waits in the thread's line;
+	 * `alsoToChat` copies it into Chat.
+	 */
+	async function waitingInThread(extra: Partial<Chat.Room> = {}, alsoToChat = true) {
+		let w = await buildWorld({}, { steers: () => false, ...extra });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let hold = Promise.withResolvers<void>();
+		w.setEmitExtra(() => hold.promise);
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "first",
+			requestId: crypto.randomUUID(),
+			to: "planner",
+			thread: rootId,
+			text: "@chopin first in the thread",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		await settle(() => thread.busy && w.prompts.length === 1);
+		let waitingId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "second",
+			requestId: waitingId,
+			to: "planner",
+			thread: rootId,
+			...(alsoToChat ? { alsoToChat: true } : {}),
+			text: "@chopin and then this",
+			ts: 0,
+		});
+		return { w, alice, rootId, thread, waitingId, release: () => hold.resolve() };
+	}
+
+	test("a reply also sent to Chat waits only in its thread: after a restart it runs once, from the thread, and never from Chat", async () => {
+		let { w, rootId, thread, waitingId, release } = await waitingInThread();
+		expect(thread.queue.map(item => item.entry)).toEqual([waitingId]);
+		expect(w.plan.chat.queue).toEqual([]);
+		let copy = w.plan.chat.entries.find(entry => entry.id === waitingId);
+		expect(copy?.fromThread).toBe(rootId);
+		let rows = await w.storage.chatQueue.list(w.channel.id);
+		// The waiting message's row, and the running turn's message's, both the thread's.
+		expect(rows.map(row => row.thread)).toEqual([rootId, rootId]);
+		expect(rows.map(row => row.entryId)).toContain(waitingId);
+		// Nothing private rides on the entry, in Chat or in the thread.
+		expect(copy).not.toHaveProperty("waits");
+		expect(JSON.stringify(copy)).not.toContain("U_alice");
+
+		// The process stops with the thread's first turn still running; the next one opens both. The
+		// first turn's message, cut off having only read, runs again first, then the waiting one.
+		await Plan.persist(w.plan);
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+		expect(fresh.queue).toEqual([]);
+		w.setEmitExtra(undefined);
+		let before = w.prompts.length;
+		let reopened = Threads.bindTopLevel({ ...w.context, chat: fresh });
+		await Threads.loadLines(reopened);
+		let reopenedThread = fresh.childChats!.get(rootId)!;
+		await settle(() => w.prompts.length === before + 2 && !reopenedThread.busy);
+		expect(w.prompts.at(-2)!.prompt).toContain("first in the thread");
+		expect(w.prompts.at(-1)!.prompt).toContain("and then this");
+		await Bun.sleep(20);
+		expect(w.prompts).toHaveLength(before + 2);
+		expect(fresh.queue).toEqual([]);
+		await Chat.close(fresh);
+		// The process that stopped lets its own turn go.
+		release();
+	});
+
+	test("a thread's reply that only read, cut off by a process that died, is run again once by the next process, from the thread", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let hold = Promise.withResolvers<void>();
+		w.setEmitExtra(() => hold.promise);
+		let askedId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: askedId,
+			to: "planner",
+			thread: rootId,
+			text: "@chopin which one is faster?",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		await settle(() => thread.busy && w.prompts.length === 1);
+
+		// The process dies with the thread's turn running; the next one opens Chat and the thread.
+		await Plan.persist(w.plan);
+		let rows = await w.storage.chatQueue.list(w.channel.id);
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+		w.setEmitExtra(undefined);
+		let reopened = Threads.bindTopLevel({ ...w.context, chat: fresh });
+		await Threads.loadLines(reopened);
+		let reopenedThread = fresh.childChats!.get(rootId)!;
+		await settle(() => w.prompts.length === 2 && !reopenedThread.busy);
+		expect(w.prompts[1]!.prompt).toContain("which one is faster?");
+		// The cut attempt's notice went with it as it ran again.
+		expect(reopenedThread.entries.map(entry => entry.text)).toEqual([
+			"which one is faster?",
+			"Answer to: @alice: which one is faster?",
+		]);
+		expect(reopenedThread.entries.some(entry => "turnRunning" in entry)).toBe(false);
+		expect(await w.storage.chatQueue.list(w.channel.id)).toEqual([]);
+		await Bun.sleep(20);
+		expect(w.prompts).toHaveLength(2);
+		await Chat.close(fresh);
+		hold.resolve();
+	});
+
+	test("a thread's reply that may have changed something, cut off by a process that died, is not run again: the thread says so, with Retry", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let hold = Promise.withResolvers<void>();
+		w.setEmitExtra(() => hold.promise);
+		let askedId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: askedId,
+			to: "planner",
+			thread: rootId,
+			text: "@chopin switch the store",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		await settle(() => thread.busy && w.prompts.length === 1);
+		// A change is about to run: the thread saves that its turn may have changed something.
+		await thread.beforeWrite!();
+
+		let rows = await w.storage.chatQueue.list(w.channel.id);
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+		w.setEmitExtra(undefined);
+		let reopened = Threads.bindTopLevel({ ...w.context, chat: fresh });
+		await Threads.loadLines(reopened);
+		let reopenedThread = fresh.childChats!.get(rootId)!;
+		let last = reopenedThread.entries.at(-1);
+		expect(last?.text).toBe(Chat.RESTART_INTERRUPTED);
+		expect(last?.turnFailure?.request).toBe(askedId);
+		expect(reopenedThread.queue).toEqual([]);
+		// The message wasn't sent to Chat: neither is its notice.
+		expect(fresh.entries.some(entry => entry.fromThread === rootId)).toBe(false);
+		// Nothing was sent back, so nothing saved says a restart picked it up.
+		let saved = await w.storage.chatThreads.getThread(w.channel.id, rootId);
+		expect(saved!.entries.some(entry => "recovery" in entry)).toBe(false);
+		await Bun.sleep(20);
+		expect(w.prompts).toHaveLength(1);
+		await Chat.close(fresh);
+		hold.resolve();
+	});
+
+	test("a thread's reply cut off by a process that died is saved as cut by the next process that loads it: notice in, running mark out", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let hold = Promise.withResolvers<void>();
+		w.setEmitExtra(() => hold.promise);
+		let askedId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: askedId,
+			to: "planner",
+			thread: rootId,
+			text: "@chopin switch the store",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		await settle(() => thread.busy && w.prompts.length === 1);
+		await thread.beforeWrite!();
+
+		// The next process loads the document's threads: the thread's restore cuts the reply.
+		let rows = await w.storage.chatQueue.list(w.channel.id);
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+		w.setEmitExtra(undefined);
+		await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: fresh }));
+		expect(fresh.childChats!.get(rootId)!.entries.at(-1)?.text).toBe(Chat.RESTART_INTERRUPTED);
+		// What it says of the reply is saved, so a later restart finds the reply cut once, not again.
+		await settle(async () => {
+			let saved = await w.storage.chatThreads.getThread(w.channel.id, rootId);
+			return saved?.entries.at(-1)?.text === Chat.RESTART_INTERRUPTED;
+		});
+		let saved = await w.storage.chatThreads.getThread(w.channel.id, rootId);
+		expect(saved!.entries.at(-1)?.turnFailure?.request).toBe(askedId);
+		expect(saved!.entries.some(entry => "turnRunning" in entry)).toBe(false);
+		let later = Chat.restore(
+			structuredClone(fresh.entries),
+			false,
+			await w.storage.chatQueue.list(w.channel.id),
+		);
+		await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: later }));
+		expect(
+			later.childChats!.get(rootId)!.entries.filter(entry =>
+				entry.text === Chat.RESTART_INTERRUPTED
+			),
+		).toHaveLength(1);
+		await Chat.close(later);
+		await Chat.close(fresh);
+		hold.resolve();
+	});
+
+	test("a restored thread keeps the cut message's place in line until what its restore made of the reply is saved", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let hold = Promise.withResolvers<void>();
+		w.setEmitExtra(() => hold.promise);
+		let askedId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: askedId,
+			to: "planner",
+			thread: rootId,
+			text: "@chopin switch the store",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		await settle(() => thread.busy && w.prompts.length === 1);
+		await thread.beforeWrite!();
+		let rows = await w.storage.chatQueue.list(w.channel.id);
+		expect(rows.some(row => row.entryId === askedId)).toBe(true);
+
+		// The thread's save of what its restore made of the reply is slow.
+		let saving = Promise.withResolvers<void>();
+		let saved = Promise.withResolvers<void>();
+		let put = w.storage.chatThreads.putThread.bind(w.storage.chatThreads);
+		w.storage.chatThreads.putThread = async (...args) => {
+			saving.resolve();
+			await saved.promise;
+			return put(...args);
+		};
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+		w.setEmitExtra(undefined);
+		let loading = Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: fresh }));
+		try {
+			await saving.promise;
+			// Until it is saved, storage still says the message's turn runs, and keeps its row for it.
+			let stored = await w.storage.chatThreads.getThread(w.channel.id, rootId);
+			expect(stored!.entries.find(entry => entry.id === askedId)).toHaveProperty("turnRunning");
+			expect((await w.storage.chatQueue.list(w.channel.id)).some(row => row.entryId === askedId))
+				.toBe(true);
+		} finally {
+			saved.resolve();
+			w.storage.chatThreads.putThread = put;
+			await loading;
+			await Chat.close(fresh);
+			hold.resolve();
+		}
+	});
+
+	for (let saveFails of [false, true]) {
+		test(`a restored thread's line, resumed by anyone, waits for what its restore made of the reply to be saved${saveFails ? ", and stays as stored while that save fails" : ""}`, async () => {
+			let w = await buildWorld({}, { steers: () => false });
+			let alice = w.makeSocket("alice", "U_alice");
+			let rootId = crypto.randomUUID();
+			await Threads.sendMessage(w.context, alice.ws, {
+				kind: "chat:send",
+				rid: "root",
+				requestId: rootId,
+				to: "room",
+				text: "Root: which store?",
+				ts: 0,
+			});
+			let hold = Promise.withResolvers<void>();
+			w.setEmitExtra(() => hold.promise);
+			let askedId = crypto.randomUUID();
+			await Threads.sendMessage(w.context, alice.ws, {
+				kind: "chat:send",
+				rid: "asked",
+				requestId: askedId,
+				to: "planner",
+				thread: rootId,
+				text: "@chopin switch the store",
+				ts: 0,
+			});
+			let thread = w.plan.chat.childChats!.get(rootId)!;
+			await settle(() => thread.busy && w.prompts.length === 1);
+			await thread.beforeWrite!();
+			// Another message waits in line behind the reply the restart will cut.
+			let laterId = crypto.randomUUID();
+			await Threads.sendMessage(w.context, alice.ws, {
+				kind: "chat:send",
+				rid: "later",
+				requestId: laterId,
+				to: "planner",
+				thread: rootId,
+				text: "@chopin later too",
+				ts: 0,
+			});
+			let rows = await w.storage.chatQueue.list(w.channel.id);
+			expect(rows.map(row => row.entryId).sort()).toEqual([askedId, laterId].sort());
+
+			let saving = Promise.withResolvers<void>();
+			let saved = Promise.withResolvers<void>();
+			let put = w.storage.chatThreads.putThread.bind(w.storage.chatThreads);
+			let failing = saveFails;
+			w.storage.chatThreads.putThread = async (...args) => {
+				saving.resolve();
+				if (failing) throw new Error("the database is not there");
+				await saved.promise;
+				return put(...args);
+			};
+			let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+			w.setEmitExtra(undefined);
+			let reopened = Threads.bindTopLevel({ ...w.context, chat: fresh });
+			let loading = Threads.loadLines(reopened);
+			let resumed: Promise<void> | undefined;
+			try {
+				await saving.promise;
+				// Another caller starts the document's lines meanwhile.
+				resumed = Threads.resumeLines(reopened);
+				await Promise.race([resumed, Bun.sleep(30)]);
+				if (saveFails) await loading;
+				let stored = await w.storage.chatThreads.getThread(w.channel.id, rootId);
+				expect(stored!.entries.find(entry => entry.id === askedId)).toHaveProperty("turnRunning");
+				expect((await w.storage.chatQueue.list(w.channel.id)).some(row => row.entryId === askedId))
+					.toBe(true);
+				expect(w.prompts).toHaveLength(1);
+			} finally {
+				failing = false;
+				saved.resolve();
+				await loading;
+				await resumed;
+			}
+			try {
+				// Saved at last, the line goes on: the cut message's row goes, and the one waiting starts.
+				await Threads.resumeLines(reopened);
+				await settle(async () =>
+					!(await w.storage.chatQueue.list(w.channel.id)).some(row => row.entryId === askedId)
+				);
+				await settle(() => w.prompts.length === 2);
+			} finally {
+				w.storage.chatThreads.putThread = put;
+				await Chat.close(fresh);
+				hold.resolve();
+			}
+		});
+	}
+
+	test("a Retry in a restored thread whose repair isn't saved runs nothing and keeps the cut message's row", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let hold = Promise.withResolvers<void>();
+		w.setEmitExtra(() => hold.promise);
+		let askedId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: askedId,
+			to: "planner",
+			thread: rootId,
+			text: "@chopin switch the store",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		await settle(() => thread.busy && w.prompts.length === 1);
+		await thread.beforeWrite!();
+		let rows = await w.storage.chatQueue.list(w.channel.id);
+		let put = w.storage.chatThreads.putThread.bind(w.storage.chatThreads);
+		w.storage.chatThreads.putThread = async () => {
+			throw new Error("the thread transcript could not be saved");
+		};
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+		w.setEmitExtra(undefined);
+		let reopened = Threads.bindTopLevel({ ...w.context, chat: fresh });
+		try {
+			await Threads.loadLines(reopened);
+			expect(fresh.childChats!.get(rootId)!.entries.at(-1)?.turnFailure?.request).toBe(askedId);
+			// Its sender presses Retry while what the restore made of the reply still can't be saved.
+			let retrying = w.makeSocket("alice", "U_alice");
+			await Threads.retryMessage(reopened, retrying.ws, {
+				kind: "chat:retry",
+				rid: "retry",
+				ts: 0,
+				message: askedId,
+				thread: rootId,
+			} as never);
+			expect(retrying.frames.find(frame => frame.rid === "retry")).toMatchObject({
+				kind: "session:error",
+				code: "temporarily-unavailable",
+				message: REFUSED_UNTIL_SAVED,
+			});
+			// A new message for the thread's Planner waits too: its client sends it again.
+			await Threads.sendMessage(reopened, retrying.ws, {
+				kind: "chat:send",
+				rid: "again",
+				requestId: crypto.randomUUID(),
+				to: "planner",
+				thread: rootId,
+				text: "@chopin and the other store",
+				ts: 0,
+			});
+			expect(retrying.frames.find(frame => frame.rid === "again")).toMatchObject({
+				kind: "session:error",
+				code: "temporarily-unavailable",
+				message: REFUSED_UNTIL_SAVED,
+			});
+			// A reaction in the thread is refused as passing too, not as a thread that isn't there.
+			await reactInThread(reopened, retrying.ws, {
+				kind: "chat:react",
+				rid: "react",
+				ts: 0,
+				id: askedId,
+				emoji: "\u{1F44D}",
+				on: true,
+				thread: rootId,
+			});
+			expect(retrying.frames.find(frame => frame.rid === "react")).toMatchObject({
+				kind: "session:error",
+				code: "temporarily-unavailable",
+			});
+			expect(w.prompts).toHaveLength(1);
+			expect((await w.storage.chatQueue.list(w.channel.id)).some(row => row.entryId === askedId))
+				.toBe(true);
+			let stored = await w.storage.chatThreads.getThread(w.channel.id, rootId);
+			expect(stored!.entries.find(entry => entry.id === askedId)).toHaveProperty("turnRunning");
+		} finally {
+			w.storage.chatThreads.putThread = put;
+			await Chat.close(fresh);
+			hold.resolve();
+		}
+	});
+
+	/**
+	 * A thread whose reply a restart cut off, as the next process opens it, with another message
+	 * waiting in its line behind the cut one; saving the thread fails while `failing` says so.
+	 */
+	async function restoredThread(w: Awaited<ReturnType<typeof buildWorld>>) {
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let hold = Promise.withResolvers<void>();
+		w.setEmitExtra(() => hold.promise);
+		let askedId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: askedId,
+			to: "planner",
+			thread: rootId,
+			text: "@chopin switch the store",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		await settle(() => thread.busy && w.prompts.length === 1);
+		await thread.beforeWrite!();
+		let laterId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "later",
+			requestId: laterId,
+			to: "planner",
+			thread: rootId,
+			text: "@chopin later too",
+			ts: 0,
+		});
+		let rows = await w.storage.chatQueue.list(w.channel.id);
+		let state = { failing: true };
+		let put = w.storage.chatThreads.putThread.bind(w.storage.chatThreads);
+		w.storage.chatThreads.putThread = async (...args) => {
+			if (state.failing) throw new Error("the thread transcript could not be saved");
+			return put(...args);
+		};
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+		w.setEmitExtra(undefined);
+		let reopened = Threads.bindTopLevel({ ...w.context, chat: fresh });
+		let close = async () => {
+			w.storage.chatThreads.putThread = put;
+			await Chat.close(fresh);
+			hold.resolve();
+		};
+		return { rootId, askedId, laterId, fresh, reopened, state, close };
+	}
+
+	test("a message waiting in a restored thread whose repair isn't saved can't be taken out until it is", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let t = await restoredThread(w);
+		try {
+			await Threads.loadLines(t.reopened);
+			let alice = w.makeSocket("alice", "U_alice");
+			let cancel = (rid: string) =>
+				Threads.changeQueued(t.reopened, alice.ws, {
+					kind: "chat:cancel-queued",
+					rid,
+					ts: 0,
+					message: t.laterId,
+					thread: t.rootId,
+				} as never);
+			await cancel("early");
+			expect(alice.frames.find(frame => frame.rid === "early")).toMatchObject({
+				kind: "session:error",
+				code: "temporarily-unavailable",
+				message: REFUSED_UNTIL_SAVED,
+			});
+			expect(await rowsOf(w)).toEqual([t.askedId, t.laterId].sort());
+			t.state.failing = false;
+			await cancel("saved");
+			expect(alice.frames.some(frame => frame.rid === "saved" && frame.kind === "session:error"))
+				.toBe(false);
+			await settle(async () => !(await rowsOf(w)).includes(t.laterId));
+		} finally {
+			await t.close();
+		}
+	});
+
+	test("a message waiting for its machine in a restored thread whose repair isn't saved isn't ended until it is", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let t = await restoredThread(w);
+		// It waits for its machine, as one sent while none was there does.
+		let lease = w.lease;
+		let record = (await w.storage.chatThreads.getThread(w.channel.id, t.rootId))!;
+		record.entries = record.entries.map(entry =>
+			entry.id === t.laterId ? { ...entry, queued: { ...entry.queued!, machine: true } } : entry
+		);
+		t.state.failing = false;
+		await w.storage.chatThreads.putThread(lease, record);
+		t.state.failing = true;
+		try {
+			expect(await Threads.endWaitingForMachine(t.reopened, DIDNT_START)).toBe(0);
+			expect(await rowsOf(w)).toEqual([t.askedId, t.laterId].sort());
+			t.state.failing = false;
+			expect(await Threads.endWaitingForMachine(t.reopened, DIDNT_START)).toBe(1);
+		} finally {
+			await t.close();
+		}
+	});
+
+	test("a thread a restart left nothing running in isn't saved again as it loads", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		for (
+			let [rid, text, thread] of [["root", "Root: which store?", undefined], [
+				"a",
+				"Postgres.",
+				rootId,
+			], ["b", "Or SQLite.", rootId]] as const
+		) {
+			await Threads.sendMessage(w.context, alice.ws, {
+				kind: "chat:send",
+				rid,
+				requestId: rid === "root" ? rootId : crypto.randomUUID(),
+				to: "room",
+				text,
+				...(thread ? { thread } : {}),
+				ts: 0,
+			});
+		}
+		await settle(async () =>
+			(await w.storage.chatThreads.getThread(w.channel.id, rootId))?.entries.some(entry =>
+				entry.text === "Or SQLite."
+			) === true
+		);
+		let saves = 0;
+		let put = w.storage.chatThreads.putThread.bind(w.storage.chatThreads);
+		w.storage.chatThreads.putThread = async (...args) => {
+			saves++;
+			return put(...args);
+		};
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, []);
+		try {
+			await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: fresh }));
+			expect(saves).toBe(0);
+		} finally {
+			w.storage.chatThreads.putThread = put;
+			await Chat.close(fresh);
+		}
+	});
+
+	test("a thread whose saved record still says a reply's write ran, with nothing else left running, is saved without it as it loads", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		let marked = crypto.randomUUID();
+		for (
+			let [requestId, text, thread] of [[rootId, "Root: which store?", undefined], [
+				marked,
+				"Postgres.",
+				rootId,
+			], [crypto.randomUUID(), "Or SQLite.", rootId]] as const
+		) {
+			await Threads.sendMessage(w.context, alice.ws, {
+				kind: "chat:send",
+				rid: crypto.randomUUID(),
+				requestId,
+				to: "room",
+				text,
+				...(thread ? { thread } : {}),
+				ts: 0,
+			});
+		}
+		await settle(async () =>
+			(await w.storage.chatThreads.getThread(w.channel.id, rootId))?.entries.some(entry =>
+				entry.text === "Or SQLite."
+			) === true
+		);
+		// What an earlier release left of a turn that wrote: the mark alone.
+		let record = (await w.storage.chatThreads.getThread(w.channel.id, rootId))!;
+		record.entries = record.entries.map(entry =>
+			entry.id === marked ? { ...entry, turnWrote: true } as never : entry
+		);
+		await w.storage.chatThreads.putThread(w.lease, record);
+		let saves = 0;
+		let put = w.storage.chatThreads.putThread.bind(w.storage.chatThreads);
+		w.storage.chatThreads.putThread = async (...args) => {
+			saves++;
+			return put(...args);
+		};
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, []);
+		try {
+			await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: fresh }));
+			expect(saves).toBe(1);
+			let saved = await w.storage.chatThreads.getThread(w.channel.id, rootId);
+			expect(saved!.entries.some(entry => "turnWrote" in entry)).toBe(false);
+		} finally {
+			w.storage.chatThreads.putThread = put;
+			await Chat.close(fresh);
+		}
+	});
+
+	test("a thread's turn that ended leaves nothing in its saved record of running, writing or being sent back", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: crypto.randomUUID(),
+			to: "planner",
+			thread: rootId,
+			text: "@chopin which one is faster?",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		await settle(() => w.prompts.length === 1 && !thread.busy && thread.entries.length === 2);
+		let saved = await w.storage.chatThreads.getThread(w.channel.id, rootId);
+		expect(saved!.entries.map(entry => entry.text)).toEqual([
+			"which one is faster?",
+			"Answer to: @alice: which one is faster?",
+		]);
+		for (let key of ["recovery", "turnRunning", "turnWrote"]) {
+			expect(saved!.entries.some(entry => key in entry), key).toBe(false);
+		}
+	});
+
+	test("a thread's load that has nothing to set right in Chat tells nobody anything and leaves Chat's sequence alone", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "reply",
+			requestId: crypto.randomUUID(),
+			to: "room",
+			thread: rootId,
+			alsoToChat: true,
+			text: "The faster one, I think.",
+			ts: 0,
+		});
+		await Plan.persist(w.plan);
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, []);
+		let before = snapshotSeq(fresh);
+		let told = w.broadcasts.length;
+		await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: fresh }));
+		expect(
+			w.broadcasts.slice(told).filter(frame =>
+				frame.kind === "chat:removed" || frame.kind === "chat:message"
+			),
+		).toEqual([]);
+		expect(snapshotSeq(fresh)).toBe(before);
+		await Chat.close(fresh);
+	});
+
+	test("a person's reply also sent to Chat stays in Chat though the thread's saved record lost it", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let replyId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "reply",
+			requestId: replyId,
+			to: "room",
+			thread: rootId,
+			alsoToChat: true,
+			text: "The faster one, I think.",
+			ts: 0,
+		});
+		expect(w.plan.chat.entries.some(entry => entry.id === replyId)).toBe(true);
+		await Plan.persist(w.plan);
+		// The thread's record, saved before the reply was, lacks it.
+		let record = (await w.storage.chatThreads.getThread(w.channel.id, rootId))!;
+		await w.storage.chatThreads.putThread(w.lease, {
+			...record,
+			entries: record.entries.filter(entry => entry.id !== replyId),
+		});
+		let { fresh } = await reopen(w, rootId);
+		expect(fresh.entries.some(entry => entry.id === replyId)).toBe(true);
+		await Chat.close(fresh);
+	});
+
+	test("a thread restores a reply of its own that Chat has a copy of, cut mid-answer, as cut", () => {
+		let rootId = "root";
+		let thread = Chat.restore(
+			[
+				{ id: "asked", author: { kind: "member", handle: "alice" }, text: "which one?", ts: 1 },
+				{
+					id: "answer",
+					author: { kind: "agent" },
+					text: "The first",
+					ts: 2,
+					streaming: true,
+					fromThread: rootId,
+				},
+			],
+			false,
+			[],
+			rootId,
+		);
+		expect(thread.entries.at(-1)?.text).toBe(Chat.RESTART_INTERRUPTED);
+	});
+
+	/** A thread whose reply alice also sent to Chat is mid-answer, its first words in both. */
+	async function midAnswerAlsoInChat(config: Record<string, string> = {}) {
+		let w = await buildWorld(config, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let hold = Promise.withResolvers<void>();
+		w.setMidAnswer(hold.promise);
+		let askedId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: askedId,
+			to: "planner",
+			thread: rootId,
+			alsoToChat: true,
+			text: "@chopin which one is faster?",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		await settle(() =>
+			w.plan.chat.entries.some(entry =>
+				entry.fromThread === rootId && entry.author.kind === "agent" && entry.streaming
+			)
+		);
+		return { w, alice, rootId, askedId, thread, release: () => hold.resolve() };
+	}
+
+	/**
+	 * Opens what was saved, as the next process does, and lets it run. `greeted` is the sequence a
+	 * client shown Chat's history before the threads loaded holds, which may be ahead of a thread's.
+	 */
+	async function reopen(
+		w: Awaited<ReturnType<typeof buildWorld>>,
+		rootId: string,
+		greeted?: number,
+	) {
+		let rows = await w.storage.chatQueue.list(w.channel.id);
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+		if (greeted !== undefined) {
+			// Chat's last message, as saved, half a minute ahead of this process's clock.
+			fresh.entries.push({
+				id: "later",
+				author: { kind: "member", handle: "bo" },
+				text: "Later.",
+				ts: Math.floor(Date.now() / 1000) + 30,
+				seq: greeted,
+			});
+			fresh.lastSeq = greeted;
+		}
+		w.setMidAnswer(undefined);
+		await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: fresh }));
+		return { fresh, thread: fresh.childChats!.get(rootId)! };
+	}
+
+	test("a thread's reply also sent to Chat, cut off mid-answer having only read, runs again once, and Chat shows its new answer, not the cut one", async () => {
+		let { w, rootId, release } = await midAnswerAlsoInChat();
+		try {
+			let cut = w.plan.chat.entries.find(entry =>
+				entry.fromThread === rootId && entry.streaming
+			)!.id;
+			// Chat is saved with the answer's first words; the thread, as its turn started.
+			await Plan.persist(w.plan);
+			let told = w.broadcasts.length;
+			let greetedSeq = snapshotSeq({ entries: structuredClone(w.plan.chat.entries) });
+			let { fresh, thread } = await reopen(w, rootId);
+			// Whoever was already shown Chat's history is told the cut copy went, and only that.
+			let removed = w.broadcasts.slice(told).filter(frame => frame.kind === "chat:removed");
+			expect(removed[0]).toMatchObject({ ids: [cut] });
+			// A copy of Chat taken from now on says it is newer than one that still had it.
+			expect(snapshotSeq(fresh)).toBeGreaterThan(greetedSeq);
+			await settle(() => w.prompts.length === 2 && !thread.busy);
+			await Bun.sleep(20);
+			expect(w.prompts).toHaveLength(2);
+			let answer = thread.entries.filter(entry => entry.author.kind === "agent").map(entry =>
+				entry.id
+			);
+			expect(answer).toHaveLength(1);
+			expect(answer).not.toContain(cut);
+			expect(
+				fresh.entries.filter(entry => entry.fromThread === rootId && entry.author.kind !== "member")
+					.map(entry => entry.id),
+			).toEqual(answer);
+			expect(fresh.entries.some(entry => entry.text === Chat.RESTART_INTERRUPTED)).toBe(false);
+			// Chat holds the root, the message sent to it from the thread, and the new answer: the cut
+			// copy went, and nothing took its place.
+			expect(fresh.entries.map(entry => entry.id)).toEqual([
+				rootId,
+				...thread.entries.filter(entry => entry.author.kind === "member").map(entry => entry.id),
+				...answer,
+			]);
+			await Chat.close(fresh);
+		} finally {
+			release();
+		}
+	});
+
+	test("Chat's saved copy of a thread's message also sent to Chat never says a turn runs for it: the thread saves that, and clears it as the turn ends", async () => {
+		let { w, rootId, askedId, thread, release } = await midAnswerAlsoInChat();
+		let storedChat = async () => {
+			let loaded = (await w.storage.collaboration.load(w.channel.id, new Date()))!;
+			return ((loaded.sidecar ?? loaded.snapshot!.sidecar) as { transcript: Wire.Entry[] })
+				.transcript;
+		};
+		try {
+			expect(thread.entries.find(entry => entry.id === askedId)).toHaveProperty("turnRunning");
+			// Chat is saved while the thread's turn runs for the message; nothing saves Chat after it ends.
+			await Plan.persist(w.plan);
+			let copy = (await storedChat()).find(entry => entry.id === askedId);
+			expect(copy).toMatchObject({ fromThread: rootId });
+			for (let mark of ["turnRunning", "turnWrote", "turnGiven", "recovery"]) {
+				expect(copy).not.toHaveProperty(mark);
+			}
+		} finally {
+			release();
+		}
+		await settle(() => !thread.busy);
+		expect(thread.entries.find(entry => entry.id === askedId)).not.toHaveProperty("turnRunning");
+	});
+
+	test("a thread's reply also sent to Chat, cut off mid-answer after it may have changed something, gets Retry in the thread and in Chat", async () => {
+		let { w, rootId, askedId, thread: running, release } = await midAnswerAlsoInChat();
+		try {
+			// A change is about to run: the thread saves that its turn may have changed something.
+			await running.beforeWrite!();
+			await Plan.persist(w.plan);
+			let told = w.broadcasts.length;
+			// The client was shown Chat's history with a sequence a minute past the thread's.
+			let greeted = Date.now() + 60_000;
+			let { fresh, thread } = await reopen(w, rootId, greeted);
+			await Bun.sleep(20);
+			expect(w.prompts).toHaveLength(1);
+			let notice = thread.entries.at(-1)!;
+			// Whoever was already shown Chat's history is told the notice too, as newer than what it holds.
+			let sent = w.broadcasts.slice(told).find(frame =>
+				frame.kind === "chat:message" && (frame as Wire.Message).entry.id === notice.id
+			) as Wire.Message | undefined;
+			expect(sent?.entry.seq).toBeGreaterThan(greeted);
+			expect(sent?.entry.ts).toBeGreaterThanOrEqual(
+				fresh.entries.find(entry => entry.id === "later")!.ts,
+			);
+			expect(fresh.entries.at(-1)?.id).toBe(notice.id);
+			expect(notice.text).toBe(Chat.RESTART_INTERRUPTED);
+			expect(notice.turnFailure?.request).toBe(askedId);
+			// Chat says it once, as the thread does: its own restore doesn't say it again.
+			expect(
+				fresh.entries.filter(entry => entry.text === Chat.RESTART_INTERRUPTED).map(entry =>
+					entry.id
+				),
+			)
+				.toEqual([notice.id]);
+			// Opened once more from what this process saves of both, Chat still says it once.
+			let record = (await w.storage.chatThreads.getThread(w.channel.id, rootId))!;
+			await w.storage.chatThreads.putThread(w.lease, {
+				...record,
+				entries: thread.entries.map(Chat.storedThreadEntry),
+			});
+			await Chat.close(fresh);
+			let again = Chat.restore(
+				structuredClone(fresh.entries),
+				false,
+				await w.storage.chatQueue.list(w.channel.id),
+			);
+			await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: again }));
+			expect(
+				again.entries.filter(entry => entry.text === Chat.RESTART_INTERRUPTED).map(entry =>
+					entry.id
+				),
+			)
+				.toEqual([notice.id]);
+			await Chat.close(again);
+		} finally {
+			release();
+		}
+	});
+
+	test("the Retry a thread's restore offered in Chat too, once taken in the thread, leaves Chat as well", async () => {
+		let { w, alice, rootId, askedId, thread: running, release } = await midAnswerAlsoInChat();
+		try {
+			await running.beforeWrite!();
+			await Plan.persist(w.plan);
+			let { fresh, thread } = await reopen(w, rootId);
+			let notice = thread.entries.at(-1)!;
+			expect(fresh.entries.map(entry => entry.id)).toContain(notice.id);
+			await Threads.retryMessage(Threads.bindTopLevel({ ...w.context, chat: fresh }), alice.ws, {
+				kind: "chat:retry",
+				rid: "retry",
+				message: askedId,
+				ts: 0,
+			});
+			await settle(() => !thread.entries.some(entry => entry.id === notice.id));
+			expect(fresh.entries.map(entry => entry.id)).not.toContain(notice.id);
+			await settle(() => !thread.busy);
+			await Chat.close(fresh);
+		} finally {
+			release();
+		}
+	});
+
+	/** The documents of processes `killed` has killed. */
+	let dead = new WeakSet<object>();
+
+	/**
+	 * Killed: nothing of this process reaches storage any more, and nothing of its close runs. Its
+	 * Chat is still closed when the test ends, so no turn of it is left running.
+	 */
+	function killed(plan: Awaited<ReturnType<typeof Plan.open>>): void {
+		let durable = plan.persistence;
+		durable.closing = true;
+		durable.fatal = () => {};
+		clearTimeout(durable.checkpointTimer);
+		durable.checkpointTimer = undefined;
+		if (plan.timer) clearTimeout(plan.timer);
+		clearInterval(plan.attention);
+		dead.add(plan);
+		let collaboration = durable.storage.collaboration;
+		durable.storage = {
+			...durable.storage,
+			collaboration: new Proxy(collaboration, {
+				get: (target, key) => {
+					if (key === "commit") return () => Promise.reject(new Error("the process was killed"));
+					let value = Reflect.get(target, key, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			}),
+		};
+	}
+
+	/** The next process: the document opened from storage, its threads loaded. */
+	async function nextProcess(w: Awaited<ReturnType<typeof buildWorld>>, rootId: string) {
+		let opened = await Plan.open(
+			w.channel.id,
+			{
+				storage: w.storage,
+				lease: () => w.lease,
+				fatal: error => {
+					throw error;
+				},
+			},
+			{ publish() {} } as unknown as Server<SocketData>,
+		);
+		cleanups.push(async () => {
+			await Chat.close(opened.chat);
+			if (!dead.has(opened)) await Plan.close(opened);
+		});
+		let room = Threads.bindTopLevel({
+			...w.context,
+			chat: opened.chat,
+			plan: opened,
+			persist: () => Plan.persist(opened),
+		});
+		await Threads.loadLines(room);
+		return { opened, room, thread: opened.chat.childChats!.get(rootId)! };
+	}
+
+	test("a thread's message also sent to Chat, cut off by a kill and answered by its Retry in the thread, gets no notice or Retry in Chat when the server is killed again", async () => {
+		// On a machine's Planner, a turn counts as one that may change something from its start: the
+		// thread saves nothing more of it once Chat has its copy.
+		let { w, alice, rootId, askedId, release } = await midAnswerAlsoInChat({ HARNESS: "remote" });
+		// This process is killed: its close never runs.
+		cleanups.pop();
+		cleanups.push(async () => {
+			w.owners.revokeAll();
+			await Chat.close(w.plan.chat);
+		});
+		try {
+			await Plan.persist(w.plan);
+			killed(w.plan);
+			w.setMidAnswer(undefined);
+			let first = await nextProcess(w, rootId);
+			expect(first.thread.entries.at(-1)?.turnFailure?.request).toBe(askedId);
+			// Chat's copy is still the thread's, though the thread saved the message before it was copied.
+			expect(first.opened.chat.entries.find(entry => entry.id === askedId)?.fromThread).toBe(
+				rootId,
+			);
+			// Its Retry, in the thread: Chat is saved while that turn runs, and not after it ends.
+			let answering = Promise.withResolvers<void>();
+			w.setMidAnswer(answering.promise);
+			await Threads.retryMessage(first.room, alice.ws, {
+				kind: "chat:retry",
+				rid: "retry",
+				message: askedId,
+				ts: 0,
+			});
+			await settle(() =>
+				first.opened.chat.entries.some(entry =>
+					entry.fromThread === rootId && entry.author.kind === "agent" && entry.streaming
+				)
+			);
+			await Plan.persist(first.opened);
+			answering.resolve();
+			await settle(() => !first.thread.busy);
+			w.setMidAnswer(undefined);
+			killed(first.opened);
+			let second = await nextProcess(w, rootId);
+			await Bun.sleep(20);
+			let saying = (entries: Wire.Entry[]) =>
+				entries.filter(entry => entry.turnFailure?.request === askedId).map(entry => entry.text);
+			expect(saying(second.opened.chat.entries)).toEqual([]);
+			expect(saying(second.thread.entries)).toEqual([]);
+		} finally {
+			release();
+		}
+	});
+
+	test("a thread's answer to a message not sent to Chat stays out of Chat while one that was waits behind it, and that one's answer goes to Chat", async () => {
+		let { w, rootId, thread, waitingId, release } = await waitingInThread();
+		w.setEmitExtra(undefined);
+		release();
+		await settle(() =>
+			!thread.busy && thread.entries.filter(entry => entry.author.kind === "agent").length === 2
+		);
+		let [first, second] = thread.entries.filter(entry => entry.author.kind === "agent").map(entry =>
+			entry.id
+		);
+		let inChat = w.plan.chat.entries.filter(entry => entry.fromThread === rootId).map(entry =>
+			entry.id
+		);
+		expect(inChat).toEqual([waitingId, second!]);
+		expect(inChat).not.toContain(first);
+	});
+
+	for (let alsoToChat of [false, true]) {
+		test(`a thread's reply a restart cut off, having only read, runs again once from the thread after it, its cut attempt gone${alsoToChat ? ", and its answer is in Chat" : ""}`, async () => {
+			let w = await buildWorld({}, { steers: () => false });
+			let alice = w.makeSocket("alice", "U_alice");
+			let rootId = crypto.randomUUID();
+			await Threads.sendMessage(w.context, alice.ws, {
+				kind: "chat:send",
+				rid: "root",
+				requestId: rootId,
+				to: "room",
+				text: "Root: which store?",
+				ts: 0,
+			});
+			let hold = Promise.withResolvers<void>();
+			w.setEmitExtra(() => hold.promise);
+			await Threads.sendMessage(w.context, alice.ws, {
+				kind: "chat:send",
+				rid: "asked",
+				requestId: crypto.randomUUID(),
+				to: "planner",
+				thread: rootId,
+				...(alsoToChat ? { alsoToChat: true } : {}),
+				text: "@chopin which one is faster?",
+				ts: 0,
+			});
+			let thread = w.plan.chat.childChats!.get(rootId)!;
+			await settle(() => thread.busy && w.prompts.length === 1);
+
+			// The process restarts: it cuts the thread's turn off and sends its message back.
+			Chat.holdStarts();
+			Chat.interrupt(thread, Chat.RESTART_INTERRUPTED);
+			hold.resolve();
+			await settle(() => !thread.busy);
+			// That it waits to be answered again is said in the thread only: Chat is told only a Retry.
+			expect(thread.entries.some(entry => /waits to be answered again/.test(entry.text))).toBe(
+				true,
+			);
+			expect(w.plan.chat.entries.some(entry => /waits to be answered again/.test(entry.text)))
+				.toBe(false);
+			await Plan.persist(w.plan);
+			let rows = await w.storage.chatQueue.list(w.channel.id);
+			let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+			Chat.holdStarts(false);
+			w.setEmitExtra(undefined);
+			let reopened = Threads.bindTopLevel({ ...w.context, chat: fresh });
+			await Threads.loadLines(reopened);
+			let reopenedThread = fresh.childChats!.get(rootId)!;
+			await settle(() => w.prompts.length === 2 && !reopenedThread.busy);
+			expect(w.prompts[1]!.prompt).toContain("which one is faster?");
+			expect(reopenedThread.entries.map(entry => entry.text)).toEqual([
+				"which one is faster?",
+				"Answer to: @alice: which one is faster?",
+			]);
+			if (alsoToChat) {
+				expect(
+					fresh.entries.filter(entry => entry.fromThread === rootId).map(entry => entry.text),
+				).toEqual(["which one is faster?", "Answer to: @alice: which one is faster?"]);
+			}
+			await Bun.sleep(20);
+			expect(w.prompts).toHaveLength(2);
+			await Chat.close(fresh);
+		});
+	}
+
+	test("under Atomic, a thread's reply a restart cut off after a change goes on, given its message again", async () => {
+		let w = await buildWorld({ HARNESS: "atomic", MODEL: "stub/model" }, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let hold = Promise.withResolvers<void>();
+		w.setEmitExtra(() => hold.promise);
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: crypto.randomUUID(),
+			to: "planner",
+			thread: rootId,
+			text: "@chopin switch the store",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		await settle(() => thread.busy && w.prompts.length === 1);
+		await thread.beforeWrite!();
+		Chat.holdStarts();
+		Chat.interrupt(thread, Chat.RESTART_INTERRUPTED);
+		hold.resolve();
+		await settle(() => !thread.busy);
+		await Plan.persist(w.plan);
+		let rows = await w.storage.chatQueue.list(w.channel.id);
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+		Chat.holdStarts(false);
+		w.setEmitExtra(undefined);
+		await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: fresh }));
+		await settle(() => w.prompts.length === 2);
+		let prompt = w.prompts[1]!.prompt;
+		expect(prompt).toContain("Chopin restarted while you were answering @alice's message");
+		expect(prompt).toContain("switch the store");
+		await settle(() => !fresh.childChats!.get(rootId)!.busy);
+		await Chat.close(fresh);
+	});
+
+	test("a thread's reply a restart cut off after it saved that a change is about to run is not run again: the thread offers Retry", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let hold = Promise.withResolvers<void>();
+		w.setEmitExtra(() => hold.promise);
+		let askedId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: askedId,
+			to: "planner",
+			thread: rootId,
+			text: "@chopin switch the store",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		await settle(() => thread.busy && w.prompts.length === 1);
+		// A change is about to run, its line not shown yet: the thread saves that its turn may have
+		// changed something. Then the process restarts.
+		await thread.beforeWrite!();
+		Chat.holdStarts();
+		Chat.interrupt(thread, Chat.RESTART_INTERRUPTED);
+		hold.resolve();
+		await settle(() => !thread.busy);
+		await Plan.persist(w.plan);
+		let rows = await w.storage.chatQueue.list(w.channel.id);
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+		Chat.holdStarts(false);
+		w.setEmitExtra(undefined);
+		await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: fresh }));
+		let reopened = fresh.childChats!.get(rootId)!;
+		await Bun.sleep(20);
+		expect(w.prompts).toHaveLength(1);
+		expect(reopened.queue).toEqual([]);
+		expect(reopened.entries.at(-1)?.turnFailure?.request).toBe(askedId);
+		await Chat.close(fresh);
+	});
+
+	test("a thread's row that no longer has a waiting message goes when its thread is loaded, though nothing waits there", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root.",
+			ts: 0,
+		});
+		let replyId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "reply",
+			requestId: replyId,
+			to: "room",
+			thread: rootId,
+			text: "Just a reply.",
+			ts: 0,
+		});
+		await w.storage.chatQueue.put(w.lease, {
+			channelId: w.channel.id,
+			thread: rootId,
+			entryId: replyId,
+			userId: "U_alice",
+			handle: "alice",
+			createdAt: new Date(),
+		});
+		await Plan.persist(w.plan);
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries));
+		await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: fresh }));
+		await settle(async () => (await w.storage.chatQueue.list(w.channel.id)).length === 0);
+		expect(fresh.childChats!.get(rootId)!.queue).toEqual([]);
+		await Chat.close(fresh);
+	});
+
+	test("a thread's waiting message whose sender can no longer edit is let go when its turn would start, saying why in the thread", async () => {
+		let { thread, waitingId, release, w } = await waitingInThread({
+			writes: async () => false,
+		}, false);
+		release();
+		await settle(() =>
+			!thread.busy
+			&& thread.entries.some(entry => /can no longer edit this document/.test(entry.text))
+		);
+		expect(w.prompts).toHaveLength(1);
+		expect(thread.entries.find(entry => entry.id === waitingId)?.queued?.position).toBeUndefined();
+		expect(await w.storage.chatQueue.list(w.channel.id)).toEqual([]);
+	});
+});
+
+describe("messages waiting for the document's machine, in Chat and in a thread", () => {
+	/** A world whose Planner is being started, with a message to it waiting in Chat and one in a thread. */
+	async function waitingForMachine() {
+		let w = await buildWorld();
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		w.context.plannerNotAttached = async () => refusal("still-starting");
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "in-chat",
+			requestId: crypto.randomUUID(),
+			to: "planner",
+			text: "in Chat",
+			ts: 0,
+		});
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "in-thread",
+			requestId: crypto.randomUUID(),
+			to: "planner",
+			thread: rootId,
+			text: "in the thread",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		expect(w.plan.chat.queue.map(item => item.text)).toEqual(["in Chat"]);
+		expect(thread.queue.map(item => item.text)).toEqual(["in the thread"]);
+		return { w, thread };
+	}
+
+	test("both end, in Chat and in the thread, as its machine doesn't start", async () => {
+		let { w, thread } = await waitingForMachine();
+		let why = (handle: string) =>
+			chopinWords(`Its machine didn't start, so @${handle}'s message wasn't answered.`);
+		expect(await Threads.endWaitingForMachine(w.context, why)).toBe(2);
+		expect(w.plan.chat.queue).toEqual([]);
+		expect(thread.queue).toEqual([]);
+		expect(w.plan.chat.entries.at(-1)?.turnFailure).toMatchObject({ code: "machine-didnt-start" });
+		expect(thread.entries.at(-1)?.turnFailure).toMatchObject({ code: "machine-didnt-start" });
+	});
+
+	test("both start, in Chat and in the thread, as its Planner attaches", async () => {
+		let { w } = await waitingForMachine();
+		w.context.plannerNotAttached = undefined;
+		await Threads.resumeLines(w.context);
+		await settle(() => w.prompts.length === 2);
+		expect(w.prompts.map(prompt => prompt.prompt).join("\n")).toContain("in Chat");
+		expect(w.prompts.map(prompt => prompt.prompt).join("\n")).toContain("in the thread");
+	});
+
+	test("skips reading chatQueue when greeting a document with no stored threads, and reads it when a stored thread exists", async () => {
+		let w = await buildWorld();
+		let alice = w.makeSocket("alice", "U_alice");
+		let lists = spyOn(w.storage.chatQueue, "list");
+		try {
+			await Threads.greetThreads(w.context, alice.ws);
+			expect(lists).toHaveBeenCalledTimes(0);
+		} finally {
+			lists.mockRestore();
+		}
+
+		// With a stored thread carrying a queued message, a fresh room reload reads chatQueue once
+		// and restores that thread's queued message.
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root-stored",
+			requestId: rootId,
+			to: "room",
+			text: "Root with stored thread",
+			ts: 0,
+		});
+		w.context.plannerNotAttached = async () => refusal("still-starting");
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "queued-in-thread",
+			requestId: crypto.randomUUID(),
+			to: "planner",
+			thread: rootId,
+			text: "queued thread message",
+			ts: 0,
+		});
+		let freshChat = Chat.restore(w.plan.chat.entries, false);
+		let freshContext: Chat.Room = { ...w.context, chat: freshChat };
+		let reloadLists = spyOn(w.storage.chatQueue, "list");
+		try {
+			await Threads.greetThreads(freshContext, alice.ws);
+			expect(reloadLists).toHaveBeenCalledTimes(1);
+			expect(freshChat.childChats?.get(rootId)?.queue.map(item => item.text)).toEqual([
+				"queued thread message",
+			]);
+		} finally {
+			reloadLists.mockRestore();
+		}
 	});
 });

@@ -10,6 +10,7 @@ import { decideReplying } from "../conversation-plan/decisions.test-fixtures";
 import { Admission } from "../auth/admission";
 import { Sessions } from "../auth/session";
 import { fullPlanner } from "../harness/atomic/full";
+import { ProviderFailure } from "../harness/turn-errors";
 import { ToolBoundaryError } from "../harness/remote/link";
 import { createHumanInput, PendingInputs } from "../harness/atomic/human-input";
 import { forgetWorkspaces } from "../harness/atomic/workspace";
@@ -19,6 +20,7 @@ import * as Questions from "../questions/service";
 import { member } from "../questions/text-response.test-fixtures";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { configured, LOCAL } from "../testing/config";
+import { PROVIDER_SECRETS, providerWordsWithSecrets } from "./provider-secrets.test-fixtures";
 import * as Chat from "./service";
 
 import type { Server } from "bun";
@@ -82,11 +84,7 @@ async function setup(config: Config = { agent: true } as Config) {
 		sessions,
 		clock: () => new Date(),
 		admission: new Admission(authConfig, github),
-		machines: new Machines(storage, () => new Date(), {
-			origin: "https://chopin.test",
-			clientId: "test",
-		}),
-		pairings: {},
+		machines: new Machines(storage, () => new Date(), {}),
 	};
 	let channel = await storage.channels.create({
 		id: crypto.randomUUID(),
@@ -202,7 +200,7 @@ test("streams a fragmented Chat question, then repairs it within the same Planne
 });
 
 test.each(["new", "existing", "unanchored", "replayed", "changed", "discarded", "discarded-new"])(
-	"a rejected reply reports only durable captures the turn made or repeated (%s)",
+	"a flagged reply reports only durable captures the turn made or repeated (%s)",
 	async kind => {
 		let { context } = await setup();
 		let options = {
@@ -287,14 +285,14 @@ test.each(["new", "existing", "unanchored", "replayed", "changed", "discarded", 
 		expect(turns).toBe(2);
 		let entries = context.chat.entries.map(entry => entry.text);
 		expect(entries).not.toContain("Decisions await Save.");
+		// A repair still flagged is the Planner's answer: the turn ends without a failure either way.
+		expect(context.chat.entries.some(entry => entry.turnFailure)).toBe(false);
 		if (kind === "new") {
 			expect(entries).toContain("Added 1 inline decision to the document.");
-			expect(entries.some(text => text?.includes("could not move"))).toBe(false);
 		} else if (kind === "replayed") {
 			expect(entries).toContain("1 inline decision is already in the document.");
-			expect(entries.some(text => text?.includes("could not move"))).toBe(false);
 			expect(context.plan.records.size).toBe(1);
-		} else expect(entries.some(text => text?.includes("could not move"))).toBe(true);
+		} else expect(entries.some(text => text?.includes("inline decision"))).toBe(false);
 		if (kind === "changed") {
 			expect(entries.some(text => text?.includes("already in the document"))).toBe(false);
 			expect(context.plan.records.size).toBe(1);
@@ -531,21 +529,25 @@ test("an invoked instruction with focus names the child in its turn", async () =
 	expect(seen[0]!.prompt).toContain(`child id ${focus.channelId}`);
 });
 
-test("failed persistence, an unavailable Planner and a busy one that takes no message mid-run start no invoked turn", async () => {
+test("failed persistence and an unavailable Planner start no invoked turn, and a busy one that takes no message mid-run keeps it in line", async () => {
 	let { context, events, user } = await setup();
 	context.config.agent = false;
 	expect(await Chat.invoke(context, user, "Review")).toBe("planner-unavailable");
 	context.config.agent = true;
-	context.chat.busy = true;
-	expect(await Chat.invoke(context, user, "Review")).toBe("planner-busy");
-	expect(context.chat.waiting).toEqual([]);
-	context.chat.busy = false;
+	let persist = context.persist;
 	context.persist = async () => {
 		throw new Error("storage failed");
 	};
 	await expect(Chat.invoke(context, user, "Review")).rejects.toThrow("storage failed");
 	expect(context.chat.entries).toEqual([]);
 	expect(events).toEqual([]);
+	expect(context.chat.running).toBeUndefined();
+	context.persist = persist;
+	context.chat.busy = true;
+	expect(await Chat.invoke(context, user, "Review")).toBeUndefined();
+	expect(context.chat.waiting).toEqual([]);
+	expect(context.chat.queue.map(item => [item.handle, item.text])).toEqual([["ana", "Review"]]);
+	expect(context.chat.entries[0]!.queued).toEqual({ rev: 1, position: 1 });
 	expect(context.chat.running).toBeUndefined();
 });
 
@@ -724,13 +726,15 @@ test("a failed foreground turn aborts late work and keeps a Planner that waits o
 	expect(planner.calls).toEqual([]);
 	expect(context.chat.retained?.session).toBe(planner.session as never);
 	expect(context.chat.busy).toBe(false);
-	expect(context.chat.entries.at(-1)?.text).toBe("The reply could not be verified.");
+	expect(context.chat.entries.at(-1)?.text).toBe(
+		"The model or its provider failed for another reason.",
+	);
 	planner.settle();
 	await until(() => context.chat.retained === undefined);
 	expect(planner.calls).toEqual(["destroy"]);
 });
 
-test("a reply that cannot move its questions into decisions fails the turn but keeps the session and its open question past 30 minutes", async () => {
+test("a reply still asking after its repair ends the turn and keeps the session and its open question past 30 minutes", async () => {
 	let { context, user, backend } = await setup(configured(ATOMIC));
 	let planner = plannerSession();
 	let withdrawn = new AbortController();
@@ -775,8 +779,8 @@ test("a reply that cannot move its questions into decisions fails the turn but k
 		await context.chat.running;
 		await tick();
 		let said = () => context.chat.entries.map(entry => entry.text);
-		expect(said().some(text => text.includes("could not move its questions"))).toBe(true);
-		// Both replies were shown as they streamed; the turn says it could not move the question.
+		expect(context.chat.entries.some(entry => entry.turnFailure)).toBe(false);
+		// Both replies were shown as they streamed, and the second ends the turn.
 		expect(said().filter(text => text === "Which scope should the plan cover?")).toHaveLength(2);
 		expect(planner.calls).not.toContain("destroy");
 		expect(context.chat.retained).toBeDefined();
@@ -800,7 +804,7 @@ test("a reply that cannot move its questions into decisions fails the turn but k
  * A Planner whose only open work is a question it asked: the session's own signal ends with the
  * session, as a host tool's does under Atomic.
  */
-async function askingPlanner(kind: "refused" | "settled" = "refused") {
+async function askingPlanner(kind: "flagged" | "settled" = "flagged") {
 	let fixture = await setup(configured(ATOMIC));
 	let { context } = fixture;
 	let inputs = new PendingInputs();
@@ -846,15 +850,15 @@ async function askingPlanner(kind: "refused" | "settled" = "refused") {
 	};
 }
 
-test("a refused reply keeps a Planner that only waits on a question it asked, however long nobody answers, and lets it go once that ends", async () => {
+test("a reply still asking after its repair keeps a Planner that only waits on a question it asked, however long nobody answers, and lets it go once that ends", async () => {
 	let { context, user, backend, planner, withdrawn, asked, status } = await askingPlanner();
 	try {
 		await Chat.invoke(context, user, "Plan it");
 		await context.chat.running;
 		await tick();
 		let said = () => context.chat.entries.map(entry => entry.text);
-		expect(said().some(text => text.includes("could not move its questions"))).toBe(true);
-		// Both replies were shown as they streamed; the turn says it could not move the question.
+		expect(context.chat.entries.some(entry => entry.turnFailure)).toBe(false);
+		// Both replies were shown as they streamed, and the second ends the turn.
 		expect(said().filter(text => text === "Which scope should the plan cover?")).toHaveLength(2);
 		expect(planner.calls).not.toContain("destroy");
 		expect(withdrawn.signal.aborted).toBe(false);
@@ -878,7 +882,7 @@ test("a refused reply keeps a Planner that only waits on a question it asked, ho
 	}
 });
 
-test("a Planner that ended its turn with a question still open is kept, not only after a refused reply", async () => {
+test("a Planner that ended its turn with a question still open is kept, not only after a flagged reply", async () => {
 	let { context, user, planner, withdrawn, status } = await askingPlanner("settled");
 	await Chat.invoke(context, user, "Plan it");
 	await context.chat.running;
@@ -925,7 +929,7 @@ test("a turn the Planner's dropped link ended keeps the session whose client may
 	await tick();
 	let said = () => context.chat.entries.map(entry => entry.text);
 	expect(said()).toContain(
-		"The machine's connection dropped during this reply. Its open questions are kept; ask again once it has reconnected.",
+		"This session's machine disconnected during this reply. Its open questions are kept, and whoever sent the message can retry it once the machine is back.",
 	);
 	expect(planner.calls).not.toContain("destroy");
 	expect(context.chat.retained).toBeDefined();
@@ -1171,10 +1175,10 @@ test("a failed turn's notice says why it ended, for the member message and child
 	} as never);
 	await context.chat.running;
 	let notice = context.chat.entries.at(-1)!;
-	expect(notice.text).toBe("429 Too Many Requests");
-	expect(notice.turnFailure).toEqual({
+	expect(notice.text).toBe("The AI provider's rate limit was reached.");
+	expect<unknown>(notice.turnFailure).toEqual({
 		kind: "error",
-		detail: "429 Too Many Requests",
+		detail: "The AI provider's rate limit was reached.",
 		request: requestId,
 		focus: child,
 	});
@@ -1197,7 +1201,7 @@ test("a turn the Planner's link dropped under says dropped, which a client leave
 	await Chat.invoke(context, user, "Run the workflow");
 	await context.chat.running;
 	let notice = context.chat.entries.at(-1)!;
-	expect(notice.text).toContain("connection dropped during this reply");
+	expect(notice.text).toContain("Its open questions are kept");
 	expect(notice.turnFailure?.kind).toBe("dropped");
 });
 
@@ -1252,7 +1256,7 @@ test("a tool the remote Planner used without declaring it ends the turn as a too
 	}
 });
 
-test("an error the model's stream reports ends the turn with the words it gave, in one entry, not Chopin's own generic line", async () => {
+test("an error the model's stream reports ends the turn with the kind its words tell, in one entry, not Chopin's own generic line", async () => {
 	let { context, user } = await setup(configured(ATOMIC));
 	failingMemberTurn(context, async function*() {
 		yield { type: "text-delta", id: "m", text: "Which" };
@@ -1262,8 +1266,59 @@ test("an error the model's stream reports ends the turn with the words it gave, 
 	await context.chat.running;
 	let failed = context.chat.entries.filter(entry => entry.turnFailure);
 	expect(failed).toHaveLength(1);
-	expect(failed[0]!.text).toBe("429 Too Many Requests");
-	expect(failed[0]!.turnFailure).toMatchObject({ kind: "error", detail: "429 Too Many Requests" });
+	expect(failed[0]!.text).toBe("The AI provider's rate limit was reached.");
+	expect(failed[0]!.turnFailure).toMatchObject({
+		kind: "error",
+		detail: "The AI provider's rate limit was reached.",
+	});
+});
+
+test("no credential a provider's failure echoes reaches the room, its broadcast or the stored Chat, in any shape, thrown or streamed", async () => {
+	for (let [shape, words] of Object.entries(providerWordsWithSecrets())) {
+		for (
+			let failing of [
+				async () => {
+					throw new ProviderFailure(words, { status: 401, provider: "limited", model: "model" });
+				},
+				async function*() {
+					yield { type: "text-delta", id: "m", text: "Which" };
+					yield { type: "error", error: new Error(words) };
+				},
+				async function*() {
+					yield { type: "error", error: words };
+				},
+			]
+		) {
+			let { context, user, events, backend } = await setup(configured(ATOMIC));
+			let logged: unknown[] = [];
+			let log = console.error;
+			console.error = (...args: unknown[]) => void logged.push(args);
+			try {
+				failingMemberTurn(context, failing as never);
+				await Chat.invoke(context, user, "Shorten the summary");
+				await context.chat.running;
+			} finally {
+				console.error = log;
+			}
+			let failed = context.chat.entries.filter(entry => entry.turnFailure);
+			expect(failed).toHaveLength(1);
+			expect(failed[0]!.turnFailure!.detail).toStartWith(
+				"The AI provider refused the sign-in or key it was given",
+			);
+			await context.persist();
+			let reopened = await Plan.open(context.room, backend, context.server);
+			try {
+				let told = JSON.stringify([context.chat.entries, events, reopened.chat.entries]);
+				for (let secret of PROVIDER_SECRETS) {
+					expect({ shape, leaked: told.includes(secret) }).toEqual({ shape, leaked: false });
+				}
+				// The server's own log keeps the provider's words, through its redaction.
+				expect(JSON.stringify(logged)).toContain("401");
+			} finally {
+				await Plan.close(reopened);
+			}
+		}
+	}
 });
 
 test("a stream that timed out ends the turn as timed out, however the harness names it, with none of its words", async () => {

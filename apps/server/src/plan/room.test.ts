@@ -209,6 +209,9 @@ describe("recovery", () => {
 		let document = await room.create("# Title\n");
 		let checkpoint = Y.encodeStateAsUpdate(document.doc);
 		let destroy = spyOn(Y.Doc.prototype, "destroy");
+		// Another document let go of while the restoration settles, as one an earlier test opened may be.
+		let other = new Y.Doc();
+		setTimeout(() => other.destroy(), 0);
 		try {
 			await expect(
 				room.restore(document.epoch, checkpoint, "# Title\n", [{
@@ -216,7 +219,11 @@ describe("recovery", () => {
 					update: new Uint8Array([255]),
 				}]),
 			).rejects.toThrow();
-			expect(destroy).toHaveBeenCalledTimes(1);
+			// Only documents restored from this checkpoint hold this document's own edits.
+			let restorations = destroy.mock.contexts.filter(doc =>
+				(doc as Y.Doc).store.clients.has(document.doc.clientID)
+			);
+			expect(restorations).toHaveLength(1);
 		} finally {
 			destroy.mockRestore();
 			document.doc.destroy();
@@ -491,5 +498,112 @@ describe("round trip proof", () => {
 
 	it("rejects source the dialect does not allow", () => {
 		expect(() => room.validate('<Unknown id="x" />\n')).toThrow();
+	});
+
+	it("accepts disclosures as agents write them", () => {
+		expect(() =>
+			room.validate(
+				'<Details summary="Scenario: a viewer gets 403">\n\n```gherkin\nScenario: x\n```\n\n'
+					+ "<Figure>\n\n![a](https://example.com/a.png)\n\n<Caption>c</Caption>\n\n</Figure>\n\n"
+					+ "</Details>\n",
+			)
+		).not.toThrow();
+	});
+
+	it("accepts captioned figures as agents write them", () => {
+		expect(() =>
+			room.validate(
+				"<Figure>\n\n![The cart](https://example.com/cart.png)\n\n"
+					+ "<Caption>The cart keeps one line per product.</Caption>\n\n</Figure>\n\n"
+					+ "<Figure>\n\n```mermaid\ngraph LR\n  A --> B\n```\n\n"
+					+ "<Caption>A to B.</Caption>\n\n</Figure>\n",
+			)
+		).not.toThrow();
+	});
+});
+
+describe("conversion", () => {
+	/** A tree as `parsed` gives it: without source positions. */
+	function unplaced<T>(value: T): T {
+		return JSON.parse(JSON.stringify(value, (key, item) => key === "position" ? undefined : item));
+	}
+
+	/** The source and tree a document converts to, worked out by a document that never converted it. */
+	async function fresh(document: room.Document) {
+		let copy = await room.restore(
+			document.epoch,
+			Y.encodeStateAsUpdate(document.doc),
+			room.project(document),
+			[],
+		);
+		try {
+			let source = room.project(copy);
+			return { source, tree: unplaced(dialect.parse(source)) };
+		} finally {
+			copy.doc.destroy();
+		}
+	}
+
+	it("converts each edit's document as a document converted for the first time does", async () => {
+		let document = await room.create("# Title\n\nFirst.\n");
+		let client = peer();
+		Y.applyUpdate(client.doc, room.sync(document), "remote");
+		await room.settle();
+		for (let word of ["one", "two", "*three*", "| a |\n| - |\n| b |"]) {
+			// Read before the edit too, so what is kept for one state is there when the next arrives.
+			room.project(document);
+			room.parsed(document);
+			let before = Y.encodeStateVector(client.doc);
+			client.editor.update(() => {
+				let paragraph = $createParagraphNode();
+				paragraph.append($createTextNode(word));
+				$getRoot().append(paragraph);
+			}, { discrete: true });
+			let outcome = await room.apply(document, [Y.encodeStateAsUpdate(client.doc, before)]);
+			expect(outcome.ok).toBe(true);
+			let expected = await fresh(document);
+			expect(room.project(document)).toBe(expected.source);
+			expect(room.parsed(document)).toEqual(expected.tree);
+		}
+		expect(room.project(document)).toContain("three");
+	});
+
+	it("gives each caller a tree of its own to change", async () => {
+		let document = await room.create("# Title\n\nFirst.\n");
+		let digests = room.digests(document);
+		let tree = room.parsed(document);
+		tree.children.length = 0;
+		expect(room.parsed(document).children).toHaveLength(2);
+		// Measuring whether questionnaires fit adds them to a tree of its own.
+		expect(room.fitsQuestionnaires(document, [questionnaire("q1", "q1-a", "Yes", "Ship?")]))
+			.toBe(true);
+		expect(room.parsed(document).children).toHaveLength(2);
+		expect(room.digests(document)).toEqual(digests);
+	});
+
+	it("parses a document once for a batch", async () => {
+		let document = await room.create("# Title\n\nFirst.\n");
+		let client = peer();
+		Y.applyUpdate(client.doc, room.sync(document), "remote");
+		await room.settle();
+		room.digests(document);
+		let before = Y.encodeStateVector(client.doc);
+		client.editor.update(() => {
+			let paragraph = $createParagraphNode();
+			paragraph.append($createTextNode("Second."));
+			$getRoot().append(paragraph);
+		}, { discrete: true });
+		let parse = spyOn(dialect, "parse");
+		try {
+			expect((await room.apply(document, [Y.encodeStateAsUpdate(client.doc, before)])).ok)
+				.toBe(true);
+			room.digests(document);
+			room.anchorsOfBlocks(document);
+			room.firstSection(document);
+			room.hasProse(document);
+			expect(parse).toHaveBeenCalledTimes(1);
+		} finally {
+			parse.mockRestore();
+		}
 	});
 });

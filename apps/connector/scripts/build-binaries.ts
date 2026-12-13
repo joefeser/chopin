@@ -1,8 +1,10 @@
-import { statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { EMBEDDED_BRIDGE } from "../src/bridge";
+import { bunRuntime } from "./bun-runtimes";
 
 /**
  * Compile the connector into standalone `chopin` executables that run without Bun installed.
@@ -28,7 +30,7 @@ export function binaryName(target: string) {
 }
 
 /**
- * The MCP bridge a run's microVM runs on its image's Node (see `guestBridge`), bundled for Node and
+ * The MCP bridge a run's launch runs on its tools' Node (see `guestBridge`), bundled for Node and
  * written to `into` under the name the binary embeds it by: no extension, so the binary carries it
  * as a file, not as code of its own.
  */
@@ -47,6 +49,37 @@ export async function bridgeBundle(into: string) {
 	return path;
 }
 
+/**
+ * The programs a Windows chopin carries for its one-time setup to install (see `windows-setup.ts`):
+ * the session helper and the checkout projection, from the folder `CHOPIN_WINDOWS_PROGRAMS` names,
+ * where CI puts what it built of `apps/session-helper`.
+ */
+export function windowsPrograms(target: string): string[] {
+	if (!target.includes("windows")) return [];
+	let from = process.env.CHOPIN_WINDOWS_PROGRAMS;
+	if (!from) {
+		throw new Error(
+			"A Windows chopin carries the session helper: set CHOPIN_WINDOWS_PROGRAMS to the folder that holds chopin-session-helper.exe and chopin-checkout-projection.exe (apps/session-helper's release build).",
+		);
+	}
+	return ["chopin-session-helper.exe", "chopin-checkout-projection.exe"].map(name =>
+		resolve(from, name)
+	);
+}
+
+/**
+ * The SHA-256 of each program `windowsPrograms` embeds, by name, which the binary carries
+ * (`CHOPIN_WINDOWS_PROGRAM_HASHES`): the elevated half of `chopin windows setup` checks each copy
+ * against it once it is where only administrators can write, before running it.
+ */
+export function windowsProgramHashes(programs: string[]): Record<string, string> {
+	return Object.fromEntries(
+		programs.map(
+			path => [basename(path), createHash("sha256").update(readFileSync(path)).digest("hex")],
+		),
+	);
+}
+
 export function hostTarget() {
 	return `bun-${process.platform === "win32" ? "windows" : process.platform}-${process.arch}`;
 }
@@ -63,7 +96,10 @@ export async function buildBinaries(
 	try {
 		for (let target of targets) {
 			let outfile = resolve(outdir, binaryName(target));
-			let embedded = [await bridgeBundle(scratch)];
+			let programs = windowsPrograms(target);
+			let embedded = [await bridgeBundle(scratch), ...programs];
+			// Bun's pinned runtime for a target built elsewhere than its own platform, where one is pinned.
+			let runtime = await bunRuntime(target, scratch);
 			let result = Bun.spawnSync([
 				process.execPath,
 				"build",
@@ -79,8 +115,17 @@ export async function buildBinaries(
 				"--minify",
 				"--sourcemap",
 				`--target=${target}`,
+				...runtime ? ["--compile-executable-path", runtime] : [],
 				"--define",
 				`CHOPIN_CLI_VERSION=${JSON.stringify(version)}`,
+				...programs.length
+					? [
+						"--define",
+						`CHOPIN_WINDOWS_PROGRAM_HASHES=${
+							JSON.stringify(JSON.stringify(windowsProgramHashes(programs)))
+						}`,
+					]
+					: [],
 				"--outfile",
 				outfile,
 			], { cwd: scratch, stdout: "pipe", stderr: "pipe" });
@@ -91,6 +136,9 @@ export async function buildBinaries(
 			// and so would the map the embedded bridge gets.
 			await rm(`${outfile}.map`, { force: true });
 			await rm(join(dirname(outfile), `${EMBEDDED_BRIDGE}.js.map`), { force: true });
+			for (let program of windowsPrograms(target)) {
+				await rm(join(dirname(outfile), `${basename(program, ".exe")}.js.map`), { force: true });
+			}
 			built.push(outfile);
 		}
 	} finally {
