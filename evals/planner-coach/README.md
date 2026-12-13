@@ -1,85 +1,55 @@
 # Planner coaching behavioral evaluation
 
-Eleven [frozen synthetic scenarios](scenarios.json.freeze) exercise coaching inside
-an invoked Planner turn. Coworker confusion and human correction have two fixed
-human turns. The cohort checksum prevents silently changing inputs between policies.
-This is a development diagnostic, not a benchmark or a test of idle scheduling.
+This guide shows contributors how to validate and run Chopin's opt-in Planner coaching evaluation across 11 [frozen synthetic scenarios](scenarios.json.freeze), including two-turn coworker confusion and user correction cases. It is a manual development diagnostic—normal test commands never make live model calls.
 
-List or validate cases without provider calls:
+## Validate cases offline
 
-```sh
+Run the offline scenario listing, dry-run validation, unit tests, and typecheck from the repository root:
+
+```bash
 bun evals/planner-coach/run.ts --list
 bun evals/planner-coach/run.ts --cases coworker-confusion,user-correction
-```
-
-Live runs require an explicit `--live`, a full instructions file, and an existing
-`gh auth` login. The credential is read in-process and registered through the
-production harness credential registry. It is never passed in a command argument
-or used to read GitHub source. The runner forces the production Copilot SDK adapter
-before loading agent modules, regardless of the local `.env` harness selection.
-
-```sh
-bun evals/planner-coach/run.ts \
-  --live --instructions /private/tmp/full-planner-instructions.txt \
-  --cases coworker-confusion,user-correction \
-  --label baseline --model gpt-6-luna \
-  --out /private/tmp/planner-coach-runs --run-id baseline-01 \
-  --max-tools 16 --turn-timeout-ms 120000 --question-wait-ms 2000
-```
-
-Use the same cases, model and limits with each candidate policy. `--cases all`
-selects the cohort. Each run ID creates a new directory and refuses overwrite.
-
-The runner uses `createPlannerAgent`, `openPlannerSession`, real document, graph
-and decision tools, and the memory test storage adapter. It never connects a
-database. Repository and pull-request tools retain production schemas but read
-only committed synthetic fixtures. The fixture's decision interface is invented
-for the scenarios and is **not evidence of Chopin's actual UI**. Research and local
-investigation proposals return explicit fixture refusals. Build, background work,
-real source retrieval, timing and browser integration are outside this evaluation.
-
-Each completed case saves complete text and stream parts, actual tool inputs/results and
-document snapshots. The manifest records policy and cohort hashes, model, Git head,
-dirty diff hash including untracked files, limits, flags, fixture boundaries,
-failures and undelivered follow-ups. Exact credentials and recognizable bearer or
-GitHub tokens are redacted. Output remains private local material; inspect artifacts
-before sharing them and keep run directories outside commits.
-A cap or timeout retains a bounded partial transcript and an explicit failure.
-
-Each disposable Copilot turn receives up to 100 prior human/Planner Chat entries
-under a 50,000-character bound, matching the hosted Chat bootstrap's limits. The
-exact prompt is retained. Tool results stay in traces; durable document changes
-are recovered with real reads. An owned memory writer lease is extended for the
-whole bounded scenario plus opening and cleanup allowances. Real publication
-persists each edit, and the runner reconstructs the stored document before teardown
-to compare it with the final live source.
-
-A real `open_decisions` captures anchored cards and returns without waiting. They stay open
-after the turn, and frozen later Chat inputs do not submit their shared drafts. A blocking
-`ask` still waits for a person. At the configured decision bound the runner aborts
-the turn, production cleanup withdraws the unanswered card, and the case stops as
-`awaiting-human`; its canned next Chat message is not submitted as an answer. A
-Chat question is a policy failure; frozen human turns remain historical inputs. Tool/time limits abort
-work, and streams/tools must settle before another turn. Failed cleanup stops the
-case. These paths are visible in the traces and are not silently scored as success.
-
-The generated scorecard starts **unscored**. An independent human or agent reviewer
-reads the transcript, tool results and final document, assigns 0/1/2 on each axis,
-and supplies concrete evidence references and rationale. Review useful written/choice cards
-and any prohibited Chat input requests manually, alongside the scenario expectations.
-Mechanical checks cover revision use, structured decision-tool question count, tool authority,
-attempted mutations after a stop and successful evidence reads. They do not measure
-grounding, usefulness, respectful coaching or whether a claim follows its source.
-Report live rubric judgments separately from scripted runner tests.
-
-Verify the runner without live requests:
-
-```sh
 bun test evals/planner-coach
 bunx --no-install tsgo --noEmit --skipLibCheck -p evals/planner-coach
 ```
 
-Normal test commands never opt into paid provider turns. The runner has no new
-dependencies; it uses the existing server tool factories and installed workspace
-packages. Source modules remain small so execution, fixture behavior and scoring
-can be reviewed independently.
+## Run live turns
+
+Live runs drive the GitHub Copilot Software Development Kit (SDK) adapter against in-memory storage and synthetic repository fixtures, writing redacted traces and an unscored scorecard to `--out`.
+
+### Before you begin
+
+You need the following:
+
+- A full Planner instructions file on disk.
+- An authenticated `gh auth` sign-in (read in-process, never passed on the command line).
+- An output directory outside every Git checkout (passed as an absolute path to `--out`).
+
+### Run a live batch
+
+Run the coaching harness with `--live`:
+
+```bash
+bun evals/planner-coach/run.ts \
+  --live --instructions INSTRUCTIONS_FILE \
+  --cases coworker-confusion,user-correction \
+  --label baseline --model gpt-6-luna \
+  --out OUTPUT_DIR --run-id RUN_ID \
+  --max-tools 16 --turn-timeout-ms 120000 --question-wait-ms 2000
+```
+
+Replace the following:
+
+- `INSTRUCTIONS_FILE`: path to the Planner instructions text file.
+- `OUTPUT_DIR`: absolute path to an output directory outside Git, for example `/tmp/planner-coach-runs`.
+- `RUN_ID`: directory-safe run identifier of at most 80 characters, for example `baseline-01`.
+
+Pass `--cases all` to run the full cohort. Keep the same cases, model, and limits across baseline and candidate runs. Treat all output artifacts as private local material: inspect them before sharing and keep output directories outside Git commits.
+
+## Fixture boundaries and scoring
+
+Keep these test boundaries in mind when interpreting results:
+
+- The harness runs `createPlannerAgent`, `openPlannerSession`, and real document, graph, and decision tools against in-memory storage with synthetic read-only repository fixtures (no database, builds, background jobs, or real GitHub reads). The fixture's decision interface is synthetic and isn't evidence of Chopin's actual UI.
+- Each turn receives up to 100 prior Chat entries (50,000-character cap). `open_decisions` creates real anchored cards; blocking `ask` stops at `--question-wait-ms` as `awaiting-human`.
+- Mechanical checks verify revision use, tool authority, structured decision calls, and evidence reads—they don't measure grounding, usefulness, respectful coaching, or whether a claim follows its source. Scorecards start **unscored** and require independent human or reviewer rubric grading (`0`, `1`, or `2` per axis) with trace evidence. Report live rubric judgments separately from scripted runner tests.

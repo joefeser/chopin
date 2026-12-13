@@ -38,6 +38,17 @@ export type EnqueueJob = {
 	idempotencyKey: string;
 	input: JsonValue;
 	availableAt?: Date;
+	/**
+	 * Who caused the work, whose AI accounts it runs on: kept in its input as `payerId`, so a restart
+	 * still knows, and never part of what makes two requests the same; null for work nobody caused,
+	 * which runs on nobody's. A repeated request keeps the first one's.
+	 */
+	payerId?: string | null;
+	/**
+	 * Enqueue only while the target's latest job is of this generation (`TargetMovedOn` otherwise):
+	 * for a retry, which must never supersede a newer request's job.
+	 */
+	whileGeneration?: number;
 };
 
 export type JobMutation = {
@@ -270,6 +281,10 @@ function detail(value: BackgroundJobDetail): JobDetail {
 	};
 }
 
+function isRecord(value: JsonValue): value is { [key: string]: JsonValue } {
+	return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
 function fingerprint(
 	definition: JobDefinition,
 	origin: BackgroundJobOrigin,
@@ -473,6 +488,15 @@ export class JobService {
 		};
 	}
 
+	/**
+	 * The generation of `type`'s job target `targetKey` now: 0 where no job was ever enqueued for it.
+	 * A request that reads it as it arrives enqueues with it (`whileGeneration`), so it never
+	 * supersedes a job a newer request queued meanwhile.
+	 */
+	async generation(channelId: string, type: string, targetKey: string): Promise<number> {
+		return (await this.#storage.jobs.target(channelId, `${type}:${targetKey}`))?.generation ?? 0;
+	}
+
 	async get(channelId: string, jobId: string): Promise<JobDetail | undefined> {
 		let found = await this.#storage.jobs.get(channelId, jobId);
 		return found && detail(found);
@@ -537,10 +561,15 @@ export class JobService {
 				normalized.source,
 				requestedAt,
 			),
-			input: normalized.value,
+			input: request.payerId !== undefined && isRecord(normalized.value)
+				? { ...normalized.value, payerId: request.payerId }
+				: normalized.value,
 			availableAt: requestedAt ?? now,
 			now,
 			lease: this.#lease(),
+			...(request.whileGeneration === undefined
+				? {}
+				: { whileGeneration: request.whileGeneration }),
 		});
 		if (!saved.repeated) this.#didChange(saved.job);
 		if (!saved.repeated) await this.#changed(request.channelId);

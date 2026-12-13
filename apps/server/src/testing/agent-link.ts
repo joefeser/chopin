@@ -1,4 +1,5 @@
 import { createConnection, createServer } from "node:net";
+import { fileURLToPath } from "node:url";
 
 import { AGENT_PATH, AGENT_SUBPROTOCOL } from "@chopin/agent-link";
 import { AgentRefused, agentUrl, connectAgent, WIRE } from "@chopin/agent-link/client";
@@ -9,11 +10,14 @@ import { Sessions } from "../auth/session";
 import { PlannerAttachments } from "../harness/remote/attachments";
 import { admitAgent, AGENT_UPGRADE_HEADERS, openAgentSocket } from "../harness/remote/endpoint";
 import { MemoryStorage } from "../storage/memory/adapter";
+import { holdsMachineMay } from "./machine-may";
 
+import type { CapabilityCatalog } from "@chopin/agent-link";
 import type { AgentClient, AgentHandlers, TurnContext } from "@chopin/agent-link/client";
 import type { AddressInfo, Socket } from "node:net";
 import type { ServerWebSocket } from "bun";
 import type { GitHubTokenGrant, Repository, RepositoryPage } from "../github/client";
+import type { SessionEnd } from "../auth/session";
 import type { AttachmentAuth, PlannerAttachmentOptions } from "../harness/remote/attachments";
 import type { AgentAi, AgentAuth, AgentHooks, AgentSocketData } from "../harness/remote/endpoint";
 import type { AgentLink } from "../harness/remote/link";
@@ -44,6 +48,13 @@ export function machineToken(login: string, revision = 1): string {
 
 function machineAccount(token: string) {
 	return Object.values(ACCOUNTS).find(value => token.startsWith(`${value.login}-machine-`));
+}
+
+/** The account a browser login's token is, renewed or not. */
+function loginAccount(token: string) {
+	return Object.values(ACCOUNTS).find(value =>
+		token === loginToken(value.login) || token.startsWith(`${loginToken(value.login)}-`)
+	);
 }
 
 /** octo-org/score, or another repository of the same accounts' by its own node ID. */
@@ -87,7 +98,7 @@ export async function linkAuth(
 		await storage.users.put({ id: account.id, login: account.login, avatarUrl: "", now });
 	}
 	let clock = { skewMs: 0 };
-	let revocations = new Set<(sessionId: string) => Promise<void>>();
+	let revocations = new Set<(sessionId: string, ended?: SessionEnd) => Promise<void>>();
 	let rotations = new Set<(sessionId: string, revision: number) => Promise<void>>();
 	let sessions = new Sessions(storage, false, () => new Date(Date.now() + clock.skewMs), {
 		...(options.persistent ? { persistence: LINK_PERSISTENCE } : {}),
@@ -95,8 +106,8 @@ export async function linkAuth(
 		beforeRefresh: async (id, revision) => {
 			for (let rotating of rotations) await rotating(id, revision);
 		},
-		onRevoked: async id => {
-			for (let revoked of revocations) await revoked(id);
+		onRevoked: async (id, ended) => {
+			for (let revoked of revocations) await revoked(id, ended);
 		},
 	});
 	let logins = new Map<string, string>();
@@ -140,13 +151,13 @@ export async function linkAuth(
 		},
 		github: {
 			async repository(token: string, owner: string, name: string): Promise<Repository> {
-				let account = ACCOUNTS[token] ?? machineAccount(token);
+				let account = ACCOUNTS[token] ?? loginAccount(token) ?? machineAccount(token);
 				if (!account) throw new GitHubError("Not Found", 404);
 				return scoreRepository(owner, name, account.push);
 			},
 			/** The App is installed on octo-org/score and may write contents and pull requests. */
 			async installedRepository(token: string, owner: string, name: string) {
-				let account = machineAccount(token);
+				let account = loginAccount(token) ?? machineAccount(token);
 				return account
 					? {
 						repository: scoreRepository(owner, name, account.push),
@@ -155,10 +166,7 @@ export async function linkAuth(
 					: undefined;
 			},
 			async repositoryAccess(token: string, owner: string, name: string) {
-				let account =
-					Object.values(ACCOUNTS).find(value =>
-						token === loginToken(value.login) || token.startsWith(`${loginToken(value.login)}-`)
-					) ?? machineAccount(token);
+				let account = loginAccount(token) ?? machineAccount(token);
 				return account ? scoreRepository(owner, name, account.push) : undefined;
 			},
 			/** The head of octo-org/score's default branch, which a machine with no checkout clones. */
@@ -223,6 +231,23 @@ export async function linkAuth(
 			let cookie = cookies.get(login)!;
 			return sessions.revoke(new Request("https://chopin.test/", { headers: { cookie } }));
 		},
+		/**
+		 * Signs in, as `U_<login>`, people GitHub here doesn't know, as a browser that sends a message
+		 * always is: a Copilot SDK turn they cause runs on their login's token.
+		 */
+		async signIn(...people: string[]) {
+			for (let login of people) {
+				await storage.users.put({ id: `U_${login}`, login, avatarUrl: "", now: new Date() });
+				let issued = await sessions.issue(`U_${login}`, {
+					accessToken: loginToken(login),
+					accessExpiresIn: 28_800,
+					refreshToken: "refresh-token",
+					refreshExpiresIn: 86_400,
+				});
+				logins.set(login, issued.id);
+				cookies.set(login, issued.cookie.split(";")[0]!);
+			}
+		},
 	};
 }
 
@@ -239,14 +264,32 @@ export function linkServer(
 	planners?: MachinePlanners,
 	holds: {
 		attachments?: PlannerAttachments;
-		options?: PlannerAttachmentOptions;
+		/** Without a gate of their own, a test's holds ask storage's (`holdsMachineMay`). */
+		options?: Omit<PlannerAttachmentOptions, "machineMay"> & Partial<PlannerAttachmentOptions>;
 		catalogChanged?: AgentHooks["catalogChanged"];
+		turnHeld?: AgentHooks["turnHeld"];
+		flushed?: AgentHooks["flushed"];
+		jobFlushed?: AgentHooks["jobFlushed"];
+		snapshotStart?: AgentHooks["snapshotStart"];
+		snapshotFlushed?: AgentHooks["snapshotFlushed"];
+		saving?: AgentHooks["saving"];
 		ai?: AgentAi;
+		aiRetryMs?: number;
+		sessionHeldRetryMs?: number;
+		restoreTimeoutMs?: number;
+		/** False: a server without `ai` whose links still don't share their setup, as a deployment's. */
+		sharedSetup?: false;
+		granted?: AgentHooks["granted"];
+		gateTimeoutMs?: number;
+		pendingTimeoutMs?: number;
 	} = {},
 ) {
 	let links: AgentLink[] = [];
 	let sockets = new Set<ServerWebSocket<AgentSocketData>>();
-	let attachments = holds.attachments ?? new PlannerAttachments(auth, graceMs, holds.options);
+	let attachments = holds.attachments ?? new PlannerAttachments(auth, graceMs, {
+		...holds.options,
+		machineMay: holds.options?.machineMay ?? holdsMachineMay(auth.storage),
+	});
 	let server = Bun.serve<AgentSocketData>({
 		hostname: "127.0.0.1",
 		port: 0,
@@ -269,7 +312,31 @@ export function linkServer(
 					revalidateEveryMs,
 					...liveness,
 					catalogChanged: holds.catalogChanged,
-					...(holds.ai ? { ai: holds.ai } : {}),
+					...(holds.turnHeld ? { turnHeld: holds.turnHeld } : {}),
+					...(holds.flushed ? { flushed: holds.flushed } : {}),
+					...(holds.jobFlushed ? { jobFlushed: holds.jobFlushed } : {}),
+					...(holds.snapshotStart ? { snapshotStart: holds.snapshotStart } : {}),
+					...(holds.snapshotFlushed ? { snapshotFlushed: holds.snapshotFlushed } : {}),
+					...(holds.saving ? { saving: holds.saving } : {}),
+					// A server that hands out no launches: its links share their machine's setup, as before
+					// turns ran on each person's accounts, which no deployment does.
+					...(holds.ai
+						? { ai: holds.ai }
+						: holds.sharedSetup === false
+						? {}
+						: { sharedSetup: true as const }),
+					...(holds.aiRetryMs === undefined ? {} : { aiRetryMs: holds.aiRetryMs }),
+					...(holds.granted ? { granted: holds.granted } : {}),
+					...(holds.gateTimeoutMs === undefined ? {} : { gateTimeoutMs: holds.gateTimeoutMs }),
+					...(holds.pendingTimeoutMs === undefined
+						? {}
+						: { pendingTimeoutMs: holds.pendingTimeoutMs }),
+					...(holds.sessionHeldRetryMs === undefined
+						? {}
+						: { sessionHeldRetryMs: holds.sessionHeldRetryMs }),
+					...(holds.restoreTimeoutMs === undefined
+						? {}
+						: { restoreTimeoutMs: holds.restoreTimeoutMs }),
 					register(_channelId, link) {
 						links.push(link);
 						return () => {
@@ -671,9 +738,10 @@ export function attach(
 	document: string,
 	handlers: AgentHandlers,
 	token = MEMBER_TOKEN,
+	options: { turnLaunches?: boolean } = {},
 ): Promise<AgentClient> {
 	// Tests of a drop that ends everything need a client that does not ask to be resumed.
-	return connectAgent({ url, token, document, handlers, resumable: false });
+	return connectAgent({ url, token, document, handlers, resumable: false, ...options });
 }
 
 /**
@@ -681,7 +749,8 @@ export function attach(
  * docs/agent-connection.md states the `restart-notice` rule: connect again at once, and retry a
  * `resume` the server refused with `retry` every 250 ms until the `reconnectWithinMs` the server
  * announced has passed, then on the backend's own backoff (`fallbackMs`). Any other refusal is
- * final and thrown. Resolves with the client that got its sessions back.
+ * final and thrown. Resolves with the client that got its sessions back. `token` may be read
+ * again for each attempt, as a pool runner's Planner reads its renewed credential before each.
  */
 export async function resumeAfterRestart(
 	previous: AgentClient,
@@ -689,8 +758,10 @@ export async function resumeAfterRestart(
 		url: string;
 		document: string;
 		handlers: AgentHandlers;
-		token?: string;
+		token?: string | (() => string);
 		fallbackMs?: number;
+		/** What the client offers, reported again once it has resumed. */
+		capabilities?: CapabilityCatalog;
 	},
 ): Promise<{ client: AgentClient; attempts: number }> {
 	let closed = await previous.closed;
@@ -699,12 +770,14 @@ export async function resumeAfterRestart(
 	let deadline = Date.now() + (closed.reconnectWithinMs ?? 0);
 	for (let attempts = 1;; attempts++) {
 		try {
+			let token = typeof options.token === "function" ? options.token() : options.token;
 			let client = await connectAgent({
 				url: options.url,
-				token: options.token ?? MEMBER_TOKEN,
+				token: token ?? MEMBER_TOKEN,
 				document: options.document,
 				handlers: options.handlers,
 				resume,
+				...(options.capabilities ? { capabilities: options.capabilities } : {}),
 			});
 			return { client, attempts };
 		} catch (error) {
@@ -727,7 +800,7 @@ export async function nodeClient(url: string, document: string) {
 	if (probe.stdout.toString().trim() !== "true") return undefined;
 	let child = Bun.spawn([
 		node,
-		new URL("./agent-link-node-client.mjs", import.meta.url).pathname,
+		fileURLToPath(new URL("./agent-link-node-client.mjs", import.meta.url)),
 		url,
 		MEMBER_TOKEN,
 		document,

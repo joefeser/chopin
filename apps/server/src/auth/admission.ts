@@ -1,21 +1,26 @@
-import { createHash } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 
 import { GitHubError } from "../github/client";
+import { TwoClockMoment } from "../two-clocks";
 
 import type { AuthConfig } from "./config";
+import type { AllowedTeams } from "./teams";
 import type { GitHub, GitHubUser } from "../github/client";
 
 type Decision = { kind: "allowed"; user: GitHubUser } | { kind: "denied" };
 
 type CachedDecision = {
-	expiresAt: number;
+	asked: TwoClockMoment;
 	decision: Promise<Decision>;
 };
 
+/** How long a decision is relied on before it is asked again, by the wall and monotonic clocks. */
 const CACHE_MS = 30_000;
 
+const CACHE_KEY = randomBytes(32);
+
 function tokenKey(token: string): string {
-	return createHash("sha256").update(token).digest("base64url");
+	return createHmac("sha256", CACHE_KEY).update(token).digest("base64url");
 }
 
 /** A verified GitHub identity that is outside this instance's admission policy. */
@@ -26,21 +31,38 @@ export class AdmissionDenied extends Error {
 	}
 }
 
-/** Resolve provider identity and the instance-wide user/organization policy. */
+/** Resolve provider identity and the instance-wide user, organization and team policy. */
 export class Admission {
 	readonly #config: AuthConfig;
 	readonly #github: GitHub;
 	readonly #clock: () => number;
+	readonly #monotonic: () => number;
+	readonly #teams: AllowedTeams | undefined;
 	readonly #cache = new Map<string, CachedDecision>();
 
-	constructor(config: AuthConfig, github: GitHub, clock: () => number = Date.now) {
+	/**
+	 * A decision is relied on for `CACHE_MS` by both `clock`, the wall clock, and `monotonic`, this
+	 * process's monotonic clock in milliseconds (`TwoClockMoment`): setting the wall clock back
+	 * doesn't stretch it, nor does a suspend. `monotonic` is `performance.now()` unless a test gives
+	 * another.
+	 */
+	constructor(
+		config: AuthConfig,
+		github: GitHub,
+		clock: () => number = Date.now,
+		teams?: AllowedTeams,
+		monotonic: () => number = () => performance.now(),
+	) {
 		this.#config = config;
 		this.#github = github;
 		this.#clock = clock;
+		this.#monotonic = monotonic;
+		this.#teams = teams;
 	}
 
 	get restricted(): boolean {
-		return !!this.#config.allowedUsers?.size || !!this.#config.allowedOrganizations?.size;
+		return !!this.#config.allowedUsers?.size || !!this.#config.allowedOrganizations?.size
+			|| !!this.#config.allowedTeams?.length;
 	}
 
 	async user(token: string): Promise<GitHubUser> {
@@ -62,14 +84,16 @@ export class Admission {
 	}
 
 	async #decision(token: string): Promise<Decision> {
-		let now = this.#clock();
 		for (let [key, value] of this.#cache) {
-			if (value.expiresAt <= now) this.#cache.delete(key);
+			if (value.asked.left(CACHE_MS) <= 0) this.#cache.delete(key);
 		}
 		let key = tokenKey(token);
 		let cached = this.#cache.get(key);
 		if (!cached) {
-			cached = { expiresAt: now + CACHE_MS, decision: this.#resolve(token) };
+			cached = {
+				asked: new TwoClockMoment(this.#clock, this.#monotonic),
+				decision: this.#resolve(token),
+			};
 			this.#cache.set(key, cached);
 		}
 		try {
@@ -97,14 +121,29 @@ export class Admission {
 			return { kind: "allowed", user };
 		}
 
-		let unavailable = false;
-		for (let organization of this.#config.allowedOrganizations ?? []) {
-			try {
+		// Only an active membership admits. A lookup that fails admits nobody, and stops no later
+		// organization or team from admitting.
+		let members = [
+			...[...this.#config.allowedOrganizations ?? []].map(organization => async () => {
 				let membership = await this.#github.organizationMembership(token, organization);
-				if (
-					membership?.state === "active"
-					&& (membership.role === "admin" || membership.role === "member")
-				) return { kind: "allowed", user };
+				return membership?.state === "active"
+					&& (membership.role === "admin" || membership.role === "member");
+			}),
+			...(this.#config.allowedTeams ?? []).map(team => async () => {
+				if (!this.#teams) {
+					throw new GitHubError("GitHub team membership is temporarily unavailable", 503);
+				}
+				let ids = await this.#teams.ids(team);
+				if (!ids) return false;
+				let membership = await this.#github.teamMembership(token, ids, user.login);
+				return membership?.state === "active"
+					&& (membership.role === "member" || membership.role === "maintainer");
+			}),
+		];
+		let unavailable = false;
+		for (let member of members) {
+			try {
+				if (await member()) return { kind: "allowed", user };
 			} catch (err) {
 				if (err instanceof GitHubError && err.status === 401) throw err;
 				if (err instanceof GitHubError) unavailable = true;

@@ -10,6 +10,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { SQL } from "bun";
 
 import { connectAgent } from "../packages/agent-link/src/client";
+import { isSafeProcessGroupId, signalProcessGroup } from "../scripts/process-group";
 import { chatInput, fillChat } from "./chat-input";
 import { allBanners, bannerEntrances, watchBanners } from "./banner";
 import { height, inBetween } from "./motion";
@@ -35,7 +36,7 @@ import { HARNESS, HOST, ROOT } from "./servers";
 import type { BrowserContext, Locator, Page } from "@playwright/test";
 import type { AgentClient, AgentHandlers } from "../packages/agent-link/src/client";
 
-const PORT = e2ePort(8793);
+const PORT = e2ePort("planner-attachment");
 const ORIGIN = `http://${HOST}:${PORT}`;
 const DATABASE = e2eDatabaseName("chopin_planner_attachment");
 const GRACE_MS = 8_000;
@@ -133,14 +134,14 @@ async function remoteServer(database: string) {
 
 test.afterEach(async () => {
 	for (let child of processes.splice(0)) {
-		if (child.exitCode !== null || child.pid === undefined) continue;
+		if (child.exitCode !== null || !isSafeProcessGroupId(child.pid)) continue;
 		let exit = new Promise<void>(resolve => child.once("close", () => resolve()));
-		process.kill(-child.pid, "SIGTERM");
+		signalProcessGroup(child.pid, "SIGTERM");
 		await exit;
 	}
 });
 
-test("with no machine button, nothing of the document's remote Planner is drawn in Chat, a screen reader hears each state once, and nothing is said while it is attached", async ({ browser, page }) => {
+test("nothing of the document's remote Planner is drawn in Chat, a screen reader hears each state once, and nothing is said while it is attached", async ({ browser, page }) => {
 	test.setTimeout(120_000);
 	let database = await freshDatabase();
 	await migrate(database);
@@ -157,13 +158,12 @@ test("with no machine button, nothing of the document's remote Planner is drawn 
 	let status = strip(page);
 	let composer = page.locator(".chat-composer");
 	let surface = page.locator(".chat-composer .composer-surface");
-	// This person has no machine, so no button: the page's one live region says it, once, and
-	// nothing is drawn in Chat, above the composer or anywhere else.
+	// No machine is connected: the page's one live region says it, once, and nothing is drawn in
+	// Chat, above the composer or anywhere else.
 	await expect(announced(page)).toHaveText(NONE);
 	await expectSaidOnce(page, NONE);
 	await expect(status).toHaveCount(0);
 	await expect(allBanners(page)).toHaveCount(0);
-	await expect(page.getByRole("button", { name: /^Runs on/ })).toHaveCount(0);
 	await expect(chatPane(page)).not.toContainText(NONE);
 	let field = await surface.boundingBox();
 	await snap(composer, "planner-none-desktop");
@@ -205,7 +205,9 @@ test("with no machine button, nothing of the document's remote Planner is drawn 
 		let detaching = await trace(composer, height, async () => {
 			await client!.detach();
 			await expect(announced(page)).toHaveText(
-				new RegExp(`^@${HANDLE}'s machine stepped away\\. Your work is kept until \\d{1,2}:\\d{2}`),
+				new RegExp(
+					`^This session's machine stepped away\\. Your work is kept until \\d{1,2}:\\d{2}`,
+				),
 			);
 		});
 		expect(inBetween(detaching)).toEqual([]);
@@ -221,7 +223,7 @@ test("with no machine button, nothing of the document's remote Planner is drawn 
 		let said = await heard(page);
 		expect(said).toHaveLength(3);
 		expect(said[0]).toBe(NONE);
-		expect(said[1]).toMatch(/^@mona's machine stepped away\. Your work is kept until /);
+		expect(said[1]).toMatch(/^This session's machine stepped away\. Your work is kept until /);
 		expect(said[2]).toBe(NONE);
 		await expect(status).toHaveCount(0);
 		expect(await surface.boundingBox()).toMatchObject({
@@ -270,7 +272,7 @@ test("a new comment is sent to Chopin by default only while a Planner is attache
 	let field = card.getByRole("textbox", { name: "Comment" });
 	await field.fill("Can you shorten this?");
 	await card.getByRole("button", { name: "Post comment", exact: true }).click();
-	await expect(card.getByRole("alert")).toContainText("Connect a machine to get a reply.");
+	await expect(card.getByRole("alert")).toContainText("so this message wasn't sent.");
 	await page.keyboard.press("Escape");
 	await expect(card).toHaveCount(0);
 	await expect(page.getByText("Can you shorten this?")).toHaveCount(0);
@@ -369,6 +371,65 @@ test("signing out closes that login's sockets at once, and the Planner is never 
 	await client.detach();
 	await other.close();
 	await leaving.close();
+});
+
+test("a Planner turn under way when its person signs out of the browser runs to its end, with nobody left in the document", async ({ page }) => {
+	// Longer than the half minute after which a document nobody has open closes.
+	test.setTimeout(150_000);
+	let database = await freshDatabase();
+	await migrate(database);
+	await remoteServer(database);
+	registerTestDatabase(PORT, database);
+	let room = crypto.randomUUID();
+	await createChannel(PORT, room);
+	await authenticate(page, HANDLE, ORIGIN);
+	await page.goto(`${ORIGIN}${roomPath(room)}`);
+	await ready(page);
+
+	let started = Promise.withResolvers<void>();
+	let release = Promise.withResolvers<void>();
+	let ended = Promise.withResolvers<"finished" | "aborted">();
+	let client = await connectAgent({
+		url: ORIGIN,
+		token: `ghu_e2e_${HANDLE}_1`,
+		document: room,
+		handlers: {
+			async turn(context) {
+				started.resolve();
+				let aborted = new Promise<void>(resolve =>
+					context.signal.addEventListener("abort", () => resolve(), { once: true })
+				);
+				await Promise.race([release.promise, aborted]);
+				ended.resolve(context.signal.aborted ? "aborted" : "finished");
+			},
+		},
+	});
+	try {
+		await expectPlannerAttached(page);
+		let input = chatInput(page);
+		await fillChat(input, "@chopin take your time");
+		await input.press("Enter");
+		await started.promise;
+
+		let signedOut = await page.evaluate(async () =>
+			(await fetch("/auth/logout", { method: "POST" })).status
+		);
+		expect(signedOut).toBe(204);
+		// Nobody has the document open now; the turn's reply is still to come. The page is closed
+		// rather than sent elsewhere: the sign-out may already be moving it, which a navigation of the
+		// test's own would race.
+		await page.close();
+		let early = await Promise.race([
+			ended.promise,
+			new Promise<"running">(resolve => setTimeout(() => resolve("running"), 45_000)),
+		]);
+		expect(early).toBe("running");
+		release.resolve();
+		expect(await ended.promise).toBe("finished");
+	} finally {
+		release.resolve();
+		await client.detach();
+	}
 });
 
 test("an attached Planner's Markdown question reads as a heading over a list, and its answer returns", async ({ page }) => {
@@ -640,9 +701,9 @@ test("a Planner whose connection drops is shown as disconnected for longer than 
 		let held = await link.resumption;
 		expect(held).toBeDefined();
 
-		// Disconnected, not stopped: a screen reader is told (this person has no machine button), and
-		// the Decision is as it was.
-		await expectTold(page, `@${HANDLE}'s machine is offline. Your work is kept.`);
+		// Disconnected, not stopped: the page says so, and the Decision is as it was.
+		let away = "This session's machine is offline. Your work is kept.";
+		await expectTold(page, away);
 		// The machine's state is not told in Chat.
 		await expect(chatPane(page).getByText(/The machine (disconnected|reconnected)/)).toHaveCount(0);
 		await expect(decision.getByRole("button", { name: "Save", exact: true })).toBeVisible();
@@ -658,20 +719,20 @@ test("a Planner whose connection drops is shown as disconnected for longer than 
 		await handset.getByRole("navigation", { name: "Workspace view" })
 			.getByRole("button", { name: /^Chat/ }).click();
 		await expect.poll(async () => (await chatPane(handset).boundingBox())?.x).toBe(0);
-		await expectTold(handset, /is offline\. Your work is kept/);
+		await expectTold(handset, away);
 		await expectNoHorizontalOverflow(handset);
 		await snap(handset, "link-drop-disconnected-phone");
 
 		// Well past the grace period, nothing has ended: the Decision is open.
 		await page.waitForTimeout(GRACE_MS + 4_000);
-		await expectTold(page, /is offline\. Your work is kept/);
+		await expectTold(page, away);
 		await expect(decision.getByRole("button", { name: "Save", exact: true })).toBeVisible();
 
 		// A reload asks the server again and hears the same: disconnected, with its work kept.
 		await page.reload();
 		await ready(page);
 		// The server says the same again, and the live region with it.
-		await expectTold(page, /is offline\. Your work is kept/);
+		await expectTold(page, away);
 		await expect(decision.getByRole("button", { name: "Save", exact: true })).toBeVisible();
 
 		// The Decision stays answerable while the Planner is away; the answer is kept for it.
@@ -687,7 +748,7 @@ test("a Planner whose connection drops is shown as disconnected for longer than 
 			resume: held!,
 		});
 		// A screen reader is told the machine is back; nothing is drawn of it.
-		await expect(announced(page)).toContainText("The machine is back.");
+		await expect(announced(page)).toContainText("This session's machine is back.");
 		await expect(planner).toHaveCount(0);
 		// Nothing confirms it in Chat.
 		await expect(chatPane(page).getByText(/The machine (disconnected|reconnected)/)).toHaveCount(0);

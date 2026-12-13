@@ -1,56 +1,112 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, utimes, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { mkdir, readFile, utimes } from "node:fs/promises";
+import { basename, join } from "node:path";
 import type { Readable } from "node:stream";
 import type { PlannerAssignment } from "@chopin/protocol/connector";
-import { redacted } from "./connection";
+import { checkedHow, startFailureKind } from "@chopin/protocol/planner-start";
 import {
 	classifyConnectorError,
 	connectorMessage,
+	type HostedCapabilities,
 	plannerCredential,
 	type PlannerStartFailure,
 	reportPlannerFailure,
+	reportSnapshotStatus,
+	requestSnapshotGrant,
+	serverHostedCapabilities,
+	snapshotAlias,
 } from "./machine";
 import { ConnectorError } from "./mcp";
 import { backoff, delay, HEALTHY_MS, transient } from "./reconnect";
 import type { Output } from "./output";
+import { type MemoryGitToken, memoryGitToken } from "./git-token";
 import {
 	githubEnvironment,
-	githubIdentity,
 	GitHubRefused,
 	type GitHubToken,
 	githubToken,
-	withoutGitHub,
+	githubToolsEnvironment,
+	type MemoryGitHubToken,
+	memoryGitHubToken,
+	revokeGitHubToken,
 } from "./github-token";
-import { type PlannerTokenFile, plannerTokenFile } from "./planner-token";
-import { type McpTokenFile, mcpTokenFile } from "./mcp-token";
 import {
-	agentFolder,
-	assignSlot,
-	type ChosenPlanners,
-	plannerDisk,
-	plannerServer,
-	plannerSlot,
-	type StartFailures,
-	tokenFolder,
-} from "./workspace";
+	type AiRelay,
+	type RelayedGit,
+	type RelayedMcp,
+	type RelayedPlanner,
+	relayReach,
+	startAiRelay,
+	useGitProxyPush,
+} from "./ai-relay";
+import { formatRelayCredentialFile } from "./credential-relay";
+import {
+	GITHUB_TOOLS,
+	RELAY_CREDENTIALS,
+	RELAY_GIT,
+	RELAY_GIT_HEADER,
+	withoutRelayGit,
+} from "./hosted-services";
+import {
+	type MemoryPlannerToken,
+	memoryPlannerToken,
+	type PlannerTokenFile,
+	plannerTokenFile,
+} from "./planner-token";
+import { type McpTokenFile, mcpTokenFile, type MemoryMcpToken, memoryMcpToken } from "./mcp-token";
+import { signalProcessGroup } from "./processes";
+import { agentFolder, plannerDisk, type StartFailures, tokenFolder } from "./workspace";
 import type { Checkouts } from "./checkouts";
+import {
+	endGuestLaunch,
+	forgetGuestPlanner,
+	type GuestFolder,
+	guestFolder,
+	guestPlannerSlot,
+	makeGuestFolder,
+	makeGuestPlannerFolder,
+} from "./guests";
 import { type Sandbox, SandboxRefused, spawnIn } from "./sandbox";
 import { gitSync, repositoryAt } from "./git-host";
-import { unhide } from "./windows-host";
-import { guestRepositoryPath } from "./nvx";
-import { type PlannerSpares, type Spare, SPARE_PROTOCOL } from "./planner-spare";
+import { type FastForward, guestRepositoryPath } from "./launch-spec";
+import type { SnapshotGrant } from "./snapshot-grant";
 import type { LaunchGate } from "./launch-gate";
 import { forgetResetDisk, holdDisk, stampPlannerReset } from "./planner-disks";
 import { managedEnvironment, privateAgentState } from "./ai-agent";
-import { type AgentStore, forgetAgentStore, keepSessionsIn } from "./machine-store";
+import {
+	type AgentStore,
+	forgetAgentStore,
+	keepSessionsIn,
+	LaunchStore,
+	launchStore,
+	launchStores,
+	MACHINE_STORE_UNAVAILABLE_LINE,
+	type MachineStores,
+	MachineStoreUnavailable,
+	type SessionStore,
+	stopLaunchStore,
+} from "./machine-store";
+import { atMost, background, later } from "./background";
+import { wholeExit } from "./windows-exit";
+import { errorLine, redacted, shownText } from "./terminal-text";
+import { type LaunchLines, launchLines } from "./launch-lines";
+import { PlannerImage, PlannerSnapshotBlocked } from "./planner-image";
+import type { HostSnapshotPaths } from "./snapshot-engine";
+import { startSnapshotService } from "./snapshot-service";
 
 /** How long a stopped Planner backend has to exit before it is killed. */
 const STOP_GRACE_MS = 5000;
 /** The longest a launch holds its gate slot without hearing its workload start. */
 const BOOT_SLOT_MS = 60_000;
+const IMAGE_WAIT_MS = 9 * 60_000;
+const IMAGE_RETRY_MS = 5_000;
+/**
+ * How long a Planner Chopin withdrew as it yields (see `PlannerControl.yielded`) has to exit by
+ * itself before it is stopped. Chopin has closed its link, which a backend closes its sessions and
+ * exits on.
+ */
+export const YIELD_CLOSE_MS = 30_000;
 
 /**
  * Split a `--planner-command` line into its words as a POSIX shell would, without expanding
@@ -91,26 +147,42 @@ export function commandWords(line: string): string[] {
 	return words;
 }
 
+/** What the terminal and the records call a backend's document: its id, as its address names its title. */
+function named(backend: { id: string }) {
+	return backend.id;
+}
+
 /**
- * Run `command` as each document's Planner backend until `signal` aborts. Every launch gets a fresh
- * Planner credential, passed only in its environment as CHOPIN_URL, CHOPIN_DOCUMENT and
- * CHOPIN_PLANNER_TOKEN, beside CHOPIN_CHECKOUT, the checkout of the document's repository it runs
- * reads (registered, or cloned and fetched again before each launch; see `checkouts`), and
- * CHOPIN_WORKTREE, its own clone of it in its microVM, kept on its disk (see `plannerGuest`). A
- * backend that exits, as one whose link closed or whose credential was refused does, is started
- * again on the reconnect
- * backoff. A revoked machine or a document Chopin refuses stops that document's backend. One that
- * exits within `healthyMs` is recorded in `failures` for `chopin status`, until one stays up that
- * long.
+ * The Planners Chopin asks this machine to run, each a launch of its document's people: `assign`
+ * starts a backend for each document new to the list and stops each one no longer on it, saying so
+ * in chopin's output. Every launch gets a fresh Planner credential, passed only in its environment
+ * as CHOPIN_URL, CHOPIN_DOCUMENT and CHOPIN_PLANNER_TOKEN, beside CHOPIN_CHECKOUT, its own clone of
+ * the document's repository (see `checkouts`), and CHOPIN_WORKTREE, its clone in its sandbox, kept
+ * on its disk (see `plannerGuest`). A backend that exits within `healthyMs` is recorded in
+ * `failures` for `chopin status`, until one stays up that long. `running` names the documents asked
+ * for, by id, for the next Planner poll. `stop` stops them all.
+ *
+ * A backend that exits by itself starts again only once Chopin still asks for it: Chopin closes
+ * the link of a Planner it stops asking for, so the exit can come before the poll's answer. Until
+ * an answer, `running` leaves the document out, which Chopin answers at once if it still wants it;
+ * `unchanged` hears an answer that changed nothing, so one that leaves it out withdraws it.
+ * `retry` names the documents a person asked to have started again now: one that exited starts
+ * without waiting out its backoff, and one that is running is left as it is.
+ *
+ * A Planner Chopin withdraws as it yields (`yielded`) has `YIELD_CLOSE_MS` to exit by itself before
+ * it is stopped, and its slot goes once it has (see `servePlanner`). `leaving` names each yielded
+ * document until its launch here has gone; only a Chopin that sends `yielded` takes `leaving` in the
+ * poll, which an earlier one refuses. Any withdrawn document placed here again before its last launch
+ * here has gone starts after it.
+ * `changed` has the Planner poll asked again at once when a backend exits by itself or a withdrawn
+ * one has gone, so Chopin hears it without waiting out the poll.
  */
-export async function servePlanners(options: {
+export function dispatchedPlanners(options: {
 	url: string;
 	machine: string;
-	documents: string[];
 	command: string[];
-	/** The checkout of each document's repository, which its backend runs in. */
 	checkouts: Checkouts;
-	/** The connector's base dir, which holds the Planners' worktrees. */
+	/** The connector's base dir, which holds the Planners' folders. */
 	directory: string;
 	output: Output;
 	signal: AbortSignal;
@@ -120,189 +192,241 @@ export async function servePlanners(options: {
 	healthyMs?: number;
 	/** How long before it expires the GitHub token is replaced; for tests. */
 	renewGitHubBeforeMs?: number;
-	/** Where each backend starts: a microVM of its own. */
+	/** Where each backend starts: a sandbox of its own. */
 	sandbox: Sandbox;
 	agentStore?: AgentStore;
-	/** The machine's spare Planners, which a new document's Planner starts on. */
-	spares?: PlannerSpares;
-	/** How many Planner microVMs boot at once; a cold launch waits for a slot (see `launchGate`). */
+	/** The machine's store as each launch finds it as it starts, in place of `agentStore`. */
+	machineStore?: MachineStores;
+	/** How many Planners boot at once; a launch waits for a slot (see `launchGate`). */
 	gate?: LaunchGate;
-}) {
-	await Promise.all(options.documents.map(document => servePlanner({ ...options, document })));
-}
-
-/**
- * The Planners Chopin asks this machine to run, for documents its owner chose it for: `assign`
- * starts a backend, as `servePlanners` does, for each document new to the list and stops each
- * one no longer on it, saying so in chopin's output. `running` names the documents asked for, by
- * id, for the next Planner poll. A document `--planner` already runs is never started twice.
- * `chosen` keeps the documents it started, for `chopin status`. `stop` stops them all.
- *
- * A backend that exits by itself starts again only once Chopin still asks for it: Chopin closes
- * the link of a Planner it stops asking for, so the exit can come before the poll's answer. Until
- * an answer, `running` leaves the document out, which Chopin answers at once if it still wants it;
- * `unchanged` hears an answer that changed nothing, so one that leaves it out withdraws it.
- * `retry` names the documents a person asked to have started again now: one that exited starts
- * without waiting out its backoff, and one that is running is left as it is.
- */
-export function dispatchedPlanners(options: {
-	url: string;
-	machine: string;
-	/** The `--planner` documents, by URL or id, which run on their own. */
-	documents: string[];
-	command: string[];
-	checkouts: Checkouts;
-	directory: string;
-	output: Output;
-	signal: AbortSignal;
-	failures?: StartFailures;
-	chosen?: ChosenPlanners;
-	env?: Record<string, string>;
-	healthyMs?: number;
-	/** How long before it expires the GitHub token is replaced; for tests. */
-	renewGitHubBeforeMs?: number;
-	sandbox: Sandbox;
-	agentStore?: AgentStore;
-	spares?: PlannerSpares;
-	gate?: LaunchGate;
+	snapshot?: HostSnapshotPaths;
+	/** How long a yielded Planner has to exit by itself (`YIELD_CLOSE_MS`); for tests. */
+	yieldCloseMs?: number;
+	/** Hosted services declared for the Planner command (`--planner-uses`). */
+	plannerUses?: readonly string[];
+	/** Whether Chopin advertises `gitRelay: true`, for tests; `serverHostedCapabilities` by default. */
+	gitRelay?: (signal: AbortSignal) => Promise<boolean>;
+	/** Hosted service capabilities advertised by Chopin, for tests; `serverHostedCapabilities` by default. */
+	hostedCapabilities?: (signal: AbortSignal) => Promise<HostedCapabilities>;
+	/** Upstream base URL for the git relay, for tests; `https://github.com` by default. */
+	gitUpstreamBase?: string;
+	/** Redirect base URL for sibling repositories on the git relay, for tests. */
+	gitRedirectBase?: string;
 	/**
-	 * A Planner Chopin stopped asking for has exited and let go of its disk: its document's id, so
-	 * the machine asks Chopin now (`planner/kept`) whether to forget that disk, as when its document
-	 * was deleted, rather than at the next hourly sweep.
+	 * Revokes a GitHub token minted for a relayed Planner launch once it ends or is abandoned, for
+	 * tests; `revokeGitHubToken` by default.
 	 */
-	withdrawn?: (id: string) => void;
+	revokeGitHub?: (token: string, signal: AbortSignal) => Promise<void>;
 }) {
 	type Backend = {
 		url: string;
-		own: boolean;
+		/** Its document's id, by which the terminal and the records name it. */
+		id: string;
 		stop: AbortController;
 		served: Promise<void>;
 		/** Set while it exited by itself and waits on Chopin's answer: whether to start it again. */
 		exited?: (again: boolean) => void;
+		/**
+		 * Set while it stopped for good (see `held`): only a person's asking for it again starts it, and
+		 * Chopin's naming it unchanged doesn't.
+		 */
+		halted?: (again: boolean) => void;
 		/** Set while it waits out its backoff before starting again: cuts that wait short. */
 		hurry?: () => void;
 		/** A person asked for it again while it waited on Chopin's answer: skip the next backoff. */
 		hurried?: boolean;
+		/** Chopin withdrew it as it yields: it doesn't start again, and its slot goes with it. */
+		yielded?: boolean;
+		withdrawn?: boolean;
 	};
 	let running = new Map<string, Backend>();
-	let own = new Set(options.documents);
-	let withdraw = (id: string, backend: Backend, reason?: string) => {
+	/** Withdrawn backends whose launch hasn't gone yet, by document id; the yielded ones are `leaving`. */
+	let departing = new Map<string, Backend>();
+	let changes = new AbortController();
+	/** The Planner poll is asked again at once (see `changed`). */
+	let changed = () => {
+		let now = changes;
+		changes = new AbortController();
+		now.abort();
+	};
+	let withdraw = (id: string, backend: Backend, reason?: string, yielded = false) => {
+		backend.withdrawn = true;
 		running.delete(id);
-		backend.stop.abort();
-		if (!backend.own) {
-			void backend.served.catch(() => {}).then(() => {
-				if (!options.signal.aborted) options.withdrawn?.(id);
-			});
-		}
-		if (!backend.own && !options.signal.aborted) {
+		let late: ReturnType<typeof setTimeout> | undefined;
+		if (yielded) {
+			backend.yielded = true;
+			// One that exited by itself waits on Chopin's answer, which this is; one stopped for good has
+			// nothing running to wait for.
+			if (backend.exited) backend.exited(false);
+			else if (backend.halted) backend.halted(false);
+			else if (backend.hurry) backend.stop.abort();
+			else {
+				late = later(
+					"stop a Planner that yielded",
+					options.yieldCloseMs ?? YIELD_CLOSE_MS,
+					() => backend.stop.abort(),
+				);
+				late.unref?.();
+			}
+		} else backend.stop.abort();
+		departing.set(id, backend);
+		background(
+			"let go of a Planner that left",
+			backend.served.catch(() => {}).then(() => {
+				clearTimeout(late);
+				if (departing.get(id) === backend) departing.delete(id);
+				changed();
+			}),
+		);
+		if (!options.signal.aborted) {
 			options.output.say(
-				`Stopped the Planner for ${backend.url}: ${
-					typeof reason === "string" && reason.trim()
-						? reason.trim()
-						: "Chopin no longer asks this machine to run it."
+				`Stopped the Planner for ${shownText(named(backend))}: ${
+					(typeof reason === "string" && shownText(reason))
+					|| "Chopin no longer asks this machine to run it."
 				}`,
 			);
 		}
 	};
-	let record = () =>
-		void options.chosen?.record(
-			[...running.values()].filter(backend => !backend.own).map(backend => backend.url),
-		);
 	return {
+		// One stopped for good stays named: Chopin still assigns it here, and holds a poll that names
+		// what it assigns, where it would answer one that leaves it out at once, again and again.
 		running: () => [...running].filter(([, backend]) => !backend.exited).map(([id]) => id),
-		assign(planners: PlannerAssignment[], stopped?: Record<string, string>, retry?: string[]) {
+		// Those of them stopped for good, which a Chopin that takes them hears apart, as running nowhere.
+		// Each is among `running`'s: a backend waits either on Chopin's answer once it exited by itself
+		// (`exited`) or on a person's asking once it stopped for good (`halted`), one at a time, as its
+		// launch loop asks one and then the other.
+		held: () => [...running].filter(([, backend]) => backend.halted).map(([id]) => id),
+		leaving: () => [...departing].filter(([, backend]) => backend.yielded).map(([id]) => id),
+		changed: () => changes.signal,
+		assign(
+			planners: PlannerAssignment[],
+			stopped?: Record<string, string>,
+			retry?: string[],
+			yielded?: string[],
+		) {
 			let wanted = new Map(planners.map(value => [value.id, value]));
 			let now = new Set(retry);
+			let yielding = new Set(yielded);
 			for (let [id, backend] of running) {
 				let planner = wanted.get(id);
 				if (!planner) {
-					withdraw(id, backend, stopped?.[id]);
+					withdraw(id, backend, stopped?.[id], yielding.has(id));
 					continue;
 				}
 				// A renamed document keeps its id; Chopin names its new address.
-				if (!backend.own) backend.url = planner.url;
+				backend.url = planner.url;
 				// Only a backend that is not running is hurried: a running one may hold work.
 				if (now.has(id)) {
 					if (backend.hurry) backend.hurry();
 					else if (backend.exited) backend.hurried = true;
+					// One that stopped for good starts again only as a person asked.
+					backend.halted?.(true);
 				}
 				backend.exited?.(true);
 			}
 			for (let [id, planner] of wanted) {
 				if (running.has(id) || options.signal.aborted) continue;
 				let stop = new AbortController();
-				let mine = own.has(id) || own.has(planner.url);
-				let backend: Backend = { url: planner.url, own: mine, stop, served: Promise.resolve() };
+				let backend: Backend = { url: planner.url, id, stop, served: Promise.resolve() };
 				let signal = AbortSignal.any([options.signal, stop.signal]);
-				if (!mine) {
-					backend.served = servePlanner({
-						...options,
-						document: planner.url,
-						address: () => backend.url,
-						id: planner.id,
-						signal,
-						pause: async (ms: number) => {
-							let now = () =>
-								options.output.say(
-									options.output.style.dim(
-										`… Starting the Planner for ${backend.url} again now, as someone asked.`,
-									),
-								);
-							if (backend.hurried) {
-								backend.hurried = false;
-								now();
-								return;
-							}
-							let cut = new AbortController();
-							backend.hurry = () => {
-								now();
-								cut.abort();
+				// Placed here again while its last launch here is still going: it starts once that has.
+				let before = departing.get(id)?.served.catch(() => {});
+				backend.served = servePlanner({
+					...options,
+					document: planner.url,
+					address: () => backend.url,
+					id: planner.id,
+					signal,
+					yielded: () => backend.yielded === true,
+					withdrawn: () => backend.withdrawn === true,
+					...before ? { after: before } : {},
+					pause: async (ms: number) => {
+						let now = () =>
+							options.output.say(
+								options.output.style.dim(
+									`… Starting the Planner for ${
+										shownText(named(backend))
+									} again now, as someone asked.`,
+								),
+							);
+						if (backend.hurried) {
+							backend.hurried = false;
+							now();
+							return;
+						}
+						let cut = new AbortController();
+						backend.hurry = () => {
+							now();
+							cut.abort();
+						};
+						await delay(ms, AbortSignal.any([signal, cut.signal]));
+						backend.hurry = undefined;
+					},
+					again: () =>
+						new Promise<boolean>(resolve => {
+							let answer = (again: boolean) => {
+								backend.exited = undefined;
+								signal.removeEventListener("abort", stopped);
+								resolve(again);
 							};
-							await delay(ms, AbortSignal.any([signal, cut.signal]));
-							backend.hurry = undefined;
-						},
-						again: () =>
-							new Promise<boolean>(resolve => {
-								let answer = (again: boolean) => {
-									backend.exited = undefined;
-									signal.removeEventListener("abort", stopped);
-									resolve(again);
-								};
-								let stopped = () => answer(false);
-								backend.exited = answer;
-								signal.addEventListener("abort", stopped, { once: true });
-								if (signal.aborted) stopped();
-							}),
-					});
-				}
+							let stopped = () => answer(false);
+							backend.exited = answer;
+							signal.addEventListener("abort", stopped, { once: true });
+							if (signal.aborted) stopped();
+							// The poll no longer names it: Chopin hears so now.
+							else changed();
+						}),
+					held: () =>
+						new Promise<boolean>(resolve => {
+							let answer = (again: boolean) => {
+								backend.halted = undefined;
+								signal.removeEventListener("abort", stopped);
+								resolve(again);
+							};
+							let stopped = () => answer(false);
+							backend.halted = answer;
+							signal.addEventListener("abort", stopped, { once: true });
+							if (signal.aborted) stopped();
+							// The poll names it held now: Chopin hears so at once.
+							else changed();
+						}),
+				});
 				running.set(id, backend);
 			}
-			record();
 		},
 		/** Chopin answered a Planner poll naming `asked` with no change: it wants exactly those. */
 		unchanged(asked: string[]) {
 			let wanted = new Set(asked);
-			let withdrawn = false;
 			for (let [id, backend] of running) {
 				if (!backend.exited) continue;
 				if (wanted.has(id)) backend.exited(true);
-				else {
-					withdraw(id, backend);
-					withdrawn = true;
-				}
+				else withdraw(id, backend);
 			}
-			if (withdrawn) record();
 		},
 		async stop() {
-			for (let backend of running.values()) backend.stop.abort();
-			await Promise.all([...running.values()].map(backend => backend.served));
+			let all = [...running.values(), ...departing.values()];
+			for (let backend of all) backend.stop.abort();
+			await Promise.all(all.map(backend => backend.served));
 			running.clear();
-			await options.chosen?.record([]);
 		},
 	};
 }
 
-async function servePlanner(options: {
+/**
+ * What Chopin is told of a failed start, which it shows the document's people: how the backend
+ * ended where it is an exit code or a signal, and the kind of failure its last line tells. Its last
+ * lines go to Chopin apart from these, scrubbed, and only where it takes them (`lines`).
+ */
+export function toldChopin(
+	how: string,
+	line?: string,
+	/** How it ended in full, where its launcher named more than `how` says (see `wholeExit`): words only. */
+	shown?: string,
+): Pick<PlannerStartFailure, "how" | "reason"> {
+	return { how: checkedHow(shown ?? how) ?? "", reason: startFailureKind(how, line) };
+}
+
+type ServedPlanner = {
 	url: string;
 	machine: string;
 	document: string;
@@ -322,16 +446,165 @@ async function servePlanner(options: {
 	renewGitHubBeforeMs?: number;
 	sandbox: Sandbox;
 	agentStore?: AgentStore;
-	spares?: PlannerSpares;
+	machineStore?: MachineStores;
 	gate?: LaunchGate;
+	snapshot?: HostSnapshotPaths;
+	plannerUses?: readonly string[];
+	gitRelay?: (signal: AbortSignal) => Promise<boolean>;
+	hostedCapabilities?: (signal: AbortSignal) => Promise<HostedCapabilities>;
+	gitUpstreamBase?: string;
+	gitRedirectBase?: string;
+	revokeGitHub?: (token: string, signal: AbortSignal) => Promise<void>;
+	withdrawn?: () => boolean;
 	/**
-	 * For a dispatched Planner: once the backend exits by itself, whether Chopin still asks for it,
-	 * so it starts again. Without it, a backend that exits is always started again.
+	 * Once the backend exits by itself, whether Chopin still asks for it, so it starts again.
+	 * Without it, a backend that exits is always started again.
 	 */
 	again?: () => Promise<boolean>;
+	/**
+	 * Once it stopped for good, as a start that would fail the same way every time: whether a person
+	 * asked for it again, so it starts again; Chopin's naming it unchanged doesn't. Without it, a
+	 * backend that stopped for good is never started again.
+	 */
+	held?: () => Promise<boolean>;
 	/** Waits out a backoff before starting again, which a person's asking may cut short. */
 	pause?: (ms: number) => Promise<void>;
-}) {
+	/** Its last launch here, withdrawn and still going: it starts once that has gone. */
+	after?: Promise<void>;
+	/**
+	 * Whether Chopin withdrew it as it yields: once its backend exits it doesn't start again, as it
+	 * goes on elsewhere from its repository's session store.
+	 */
+	yielded?: () => boolean;
+};
+
+/**
+ * Planners' slots still being removed, by slot: the next Planner of the same document here, as one
+ * Chopin asks for again at once, starts once its predecessor's disk is gone.
+ */
+let leaving = new Map<string, Promise<void>>();
+
+/**
+ * Serves one document's Planner on this machine (see `runPlanner`). It keeps its disk in
+ * `<base>/guests/planners` (see `guests.ts`), which goes once it no longer runs here: Chopin stopped
+ * asking this machine for it, the machine left Chopin, or the connector stops. It starts again on
+ * any machine from its sessions in its repository's database.
+ */
+async function servePlanner(options: ServedPlanner) {
+	await options.after;
+	let place: PlannerPlace = {};
+	try {
+		await runPlanner(options, place);
+	} finally {
+		if (place.launch) await endGuestLaunch(place.launch).catch(() => {});
+		if (place.image && options.withdrawn?.()) {
+			await place.image.detach().catch(() =>
+				options.output.error(
+					"Couldn't detach a withdrawn Planner's image. Check the pool image helper.",
+				)
+			);
+		}
+		let slot = place.slot;
+		if (slot) {
+			let left = leavePlanner(slot, options.sandbox, options.output);
+			leaving.set(slot, left);
+			await left;
+			if (leaving.get(slot) === left) leaving.delete(slot);
+		}
+	}
+}
+
+/**
+ * Removes a Planner's slot (its disk, and its tokens and agents' state where they are beside it) once
+ * it no longer runs on this machine, holding its disk meanwhile.
+ */
+async function leavePlanner(slot: string, sandbox: Sandbox, output: Output) {
+	let disk = plannerDisk(slot);
+	let release = existsSync(disk) ? await holdDisk(disk).catch(() => undefined) : undefined;
+	try {
+		await forgetGuestPlanner(slot, sandbox.forgetDisk?.bind(sandbox));
+	} catch (error) {
+		output.say(
+			output.style.dim(
+				`… Couldn't remove the disk of a Planner that left this machine (${
+					errorLine(error)
+				}); chopin removes it when it starts again.`,
+			),
+		);
+	} finally {
+		await release?.();
+	}
+}
+
+/** What a document's Planner has on this machine: its disk's slot and its launch's folder. */
+type PlannerPlace = { slot?: string; launch?: GuestFolder; image?: PlannerImage };
+
+async function freshGrant(
+	options: ServedPlanner,
+	planner: string,
+	id: string,
+	signal: AbortSignal,
+) {
+	for (;;) {
+		let answer = await requestSnapshotGrant(options.url, options.machine, planner, id, signal);
+		if (answer.kind !== "pending") return answer;
+		let status = answer.reason === "base-unavailable"
+			? "base-unavailable" as const
+			: "store-unavailable" as const;
+		await reportSnapshotStatus(options.url, options.machine, planner, status, signal).catch(
+			() => {},
+		);
+		await delay(Math.max(IMAGE_RETRY_MS, answer.retryAfterMs ?? 0), signal);
+		signal.throwIfAborted();
+	}
+}
+
+async function selectPlannerImage(
+	options: ServedPlanner,
+	place: PlannerPlace,
+	planner: string,
+	id: string,
+) {
+	if (!options.snapshot || options.sandbox.report.engine !== "mxc") return undefined;
+	let deadline = AbortSignal.timeout(IMAGE_WAIT_MS);
+	let signal = AbortSignal.any([options.signal, deadline]);
+	let args = [options.url, options.machine, planner] as const;
+	try {
+		let answer = await freshGrant(options, planner, id, signal);
+		if (answer.kind === "legacy") return undefined;
+		await reportSnapshotStatus(...args, "restoring", signal);
+		let image = place.image ??= new PlannerImage(
+			options.snapshot,
+			id,
+			undefined,
+			line => options.output.error(line),
+		);
+		let wake = await image.wake(answer.grant, signal, snapshotAlias(...args), async () => {
+			let refreshed = await freshGrant(options, planner, id, signal);
+			if (refreshed.kind !== "image") {
+				throw new PlannerSnapshotBlocked(
+					"snapshot-refused",
+					"Chopin stopped authorizing the image while it was prepared.",
+				);
+			}
+			return refreshed.grant;
+		});
+		return { image, wake, grant: answer.grant };
+	} catch (error) {
+		if (deadline.aborted && !options.signal.aborted) {
+			throw new PlannerSnapshotBlocked(
+				"timed-out",
+				"The Planner's saved files weren't ready before its start deadline.",
+			);
+		}
+		if (error instanceof PlannerSnapshotBlocked && error.reason === "store-unavailable") {
+			await reportSnapshotStatus(...args, "store-unavailable", signal).catch(() => {});
+		}
+		throw error;
+	}
+}
+
+async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 	let { output, signal } = options;
 	let healthyMs = options.healthyMs ?? HEALTHY_MS;
 	let values = Object.values(options.env ?? {});
@@ -344,21 +617,21 @@ async function servePlanner(options: {
 	// Best effort: a person reading the document, not the Planner, is who this is for.
 	let report = (document: string, failure: PlannerStartFailure | undefined) => {
 		if (unsupported || signal.aborted) return;
-		void reportPlannerFailure(
-			options.url,
-			options.machine,
-			document,
-			failure,
-			AbortSignal.any([signal, AbortSignal.timeout(REPORT_MS)]),
-		).catch(error => {
-			// A server from before the report does not know the route, and never will.
-			if (error instanceof ConnectorError && error.status === 404) unsupported = true;
-		});
+		background(
+			"tell Chopin how a Planner started",
+			reportPlannerFailure(
+				options.url,
+				options.machine,
+				document,
+				failure,
+				AbortSignal.any([signal, AbortSignal.timeout(REPORT_MS)]),
+			).catch(error => {
+				// A server from before the report does not know the route, and never will.
+				if (error instanceof ConnectorError && error.status === 404) unsupported = true;
+			}),
+		);
 	};
 	for (let attempt = 0; !signal.aborted;) {
-		// From now until it boots, or takes a spare, no spare boots beside it (see
-		// `LaunchGate.coming`), so a burst's documents never share the machine with its refill.
-		let coming = options.gate?.coming();
 		let document = current();
 		let started = Date.now();
 		let credential;
@@ -372,14 +645,15 @@ async function servePlanner(options: {
 				signal,
 			);
 		} catch (error) {
-			coming?.();
 			if (signal.aborted) return;
 			if (!transient(classifyConnectorError(error))) {
-				let reason = redacted(
+				// Held from now, so someone asking for it again while its stop is recorded isn't lost.
+				let resumed = options.held?.();
+				let reason = shownText(
 					connectorMessage(error) ?? (error instanceof Error ? error.message : String(error)),
-					values,
-				);
-				output.error(`Stopped the Planner for ${document}: ${reason}`);
+					{ masked: text => redacted(text, values) },
+				) || "Chopin refused.";
+				output.error(`Stopped the Planner for ${shownText(document)}: ${reason}`);
 				// Status shows it stopped, not still retrying an earlier failed start.
 				await options.failures?.failed({
 					kind: "planner",
@@ -388,11 +662,23 @@ async function servePlanner(options: {
 					stopped: true,
 					at: Date.now(),
 				});
-				return;
+				// Started again only once someone asks for it, as Chopin may answer otherwise then.
+				if (!resumed || !(await resumed)) return;
+				if (signal.aborted || options.withdrawn?.() || options.yielded?.()) return;
+				continue;
 			}
 			let wait = backoff(attempt++);
+			// Where its person must sign in again, Chopin's own words say so and where: nothing on this
+			// machine fixes it.
+			let signIn = error instanceof ConnectorError && error.code === "requester-sign-in-required"
+				? shownText(error.said ?? "", { masked: text => redacted(text, values) })
+				: "";
 			output.say(
-				output.style.dim(`… Can't get a Planner credential for ${document}; retrying in `)
+				output.style.dim(
+					signIn
+						? `… ${signIn} Asking again in `
+						: `… Can't get a Planner credential for ${shownText(document)}; retrying in `,
+				)
 					+ output.style.dim(`${Math.ceil(wait / 1000)}s.`),
 			);
 			await pause(wait);
@@ -403,162 +689,406 @@ async function servePlanner(options: {
 		// Reports name the document by its id, which Chopin can check without asking GitHub.
 		let reportedAs = credential.document ?? options.id ?? document;
 		let id = credential.document ?? options.id ?? document;
-		let worktree = await plannerSlot(options.directory, repository, id);
-		// A writer reset this Planner in Chopin since its disk was made: it starts afresh here too.
-		await forgetResetDisk(worktree, credential.reset, { document, repository, output }).catch(
-			() => {},
-		);
-		let launched = Date.now();
-		let tokens: PlannerTokenFile | undefined;
-		let mcp: McpTokenFile | undefined;
-		let outcome: { how: string; stderr?: string; reason?: string } | undefined;
-		let github: GitHubToken | undefined;
-		// A document with no worktree here yet starts on the repository's spare, which has its code
-		// loaded already; any other, or one with no spare ready, starts cold.
-		// A backend whose sessions run on people's AI accounts in Chopin starts only on a spare that
-		// started so too.
-		options.spares?.managed(credential.ai === true);
-		let spare = options.spares && !existsSync(plannerDisk(worktree))
-			? await options.spares.take(repository, credential.ai === true)
-			: undefined;
-		let handled = false;
-		if (spare) {
-			// It needs no boot of its own.
-			coming?.();
-			let ran = await onSpare(
-				{ ...options, document, id, repository, credential },
-				spare,
-				() => {
-					output.say(`› Planner for ${document} started.`);
-					return setTimeout(() => {
-						void options.failures?.started(document);
-						if (reported) {
-							reported = false;
-							report(reportedAs, undefined);
-						}
-					}, healthyMs);
-				},
-			);
-			if (signal.aborted && ran.kind !== "ran") return;
-			if (ran.kind === "refused") {
-				// The machine can't push there: no spare is kept for the repository either.
-				options.spares?.refused(repository);
-				output.error(`Stopped the Planner for ${document}: ${ran.error.message}`);
+		/**
+		 * What this machine's terminal, log and records call the document: its id, as its address
+		 * names its title.
+		 */
+		let shown = id;
+		let snapshot: Awaited<ReturnType<typeof selectPlannerImage>>;
+		try {
+			snapshot = await selectPlannerImage(options, place, credential.token, id);
+		} catch (error) {
+			if (signal.aborted) return;
+			let message = error instanceof PlannerSnapshotBlocked || error instanceof ConnectorError
+				? error.message
+				: "Couldn't prepare the Planner's saved files. Check the pool image and machine log.";
+			// An image larger than the pool image helper can check stays so: started again, it would be
+			// refused again, so it stops, in the helper's words, which name its size and the limit.
+			if (error instanceof ConnectorError && error.code === "pool-image-too-large") {
+				// Held from now, so someone asking for it again while its stop is recorded isn't lost.
+				let resumed = options.held?.();
+				output.error(`Stopped the Planner for ${shownText(shown)}: ${shownText(message)}`);
+				await reportSnapshotStatus(options.url, options.machine, credential.token, "ready", signal)
+					.catch(() => {});
 				await options.failures?.failed({
 					kind: "planner",
-					document,
-					how: ran.error.message,
+					document: shown,
+					how: message,
 					stopped: true,
 					at: Date.now(),
 				});
-				report(reportedAs, { attempts: 1, how: plain(ran.error.message), at: Date.now() });
-				await ran.tokens?.stop();
-				await ran.mcp?.stop();
-				return;
+				// Chopin is told only that it failed: none of the helper's words reach it.
+				report(reportedAs, { attempts: 1, how: "", reason: "other", at: Date.now() });
+				// Not started again unless someone asks for it, and then only while Chopin still has it
+				// here: one withdrawn since that ask, as it yields or not, is gone.
+				if (!resumed || !(await resumed)) return;
+				if (signal.aborted || options.withdrawn?.() || options.yielded?.()) return;
+				continue;
 			}
-			if (ran.kind === "ran") {
-				handled = true;
-				({ outcome, tokens, mcp, github, launched } = ran);
-				worktree = spare.slot;
-			} else {
-				output.say(
-					output.style.dim(
-						`… Couldn't hand ${document} to the spare Planner (${ran.why}); starting it as before.`,
-					),
-				);
-				launched = Date.now();
-				// It boots cold after all.
-				coming = options.gate?.coming();
+			output.error(`Can't start the Planner for ${shownText(shown)}: ${shownText(message)}`);
+			let storageWait = error instanceof PlannerSnapshotBlocked
+				&& (error.reason === "store-unavailable" || error.reason === "timed-out");
+			if (!storageWait) {
+				await reportSnapshotStatus(options.url, options.machine, credential.token, "ready", signal)
+					.catch(() => {});
+				report(reportedAs, { attempts: ++streak, ...toldChopin(message), at: Date.now() });
 			}
+			if (options.again && !(await options.again())) return;
+			await pause(backoff(attempt++));
+			continue;
 		}
-		// A cold launch boots a microVM once its GitHub token and checkout are there: it waits for a
-		// slot of the machine's launch gate, documents in the order they asked, and gives it back once
-		// its workload starts or the launch ends. No slot is held while Chopin or GitHub is waited on.
-		let slot: (() => void) | undefined;
+		// Its tokens, agent state and disk in folders of its own (see `guests.ts`), and nothing it
+		// prints in the machine's log.
+		let slot = place.slot ??= guestPlannerSlot(options.directory, id);
+		// The disk of its predecessor here, which Chopin stopped asking for, is gone first.
+		await leaving.get(slot);
+		await makeGuestPlannerFolder(options.directory);
+		let own = place.launch = guestFolder(options.directory, `planner-${id}`);
+		await makeGuestFolder(own);
+		let worktree = slot;
+		// A writer reset this Planner in Chopin since its disk was made: it starts afresh here too.
+		await forgetResetDisk(worktree, credential.reset, { document: shown, repository, output })
+			.catch(
+				() => {},
+			);
+		let launched = Date.now();
+		let tokens: PlannerTokenFile | undefined;
+		let mcp: McpTokenFile | undefined;
+		let memoryTokens: MemoryPlannerToken | undefined;
+		let memoryMcp: MemoryMcpToken | undefined;
+		let relayedMcp: RelayedMcp | undefined;
+		let relayedPlanner: RelayedPlanner | undefined;
+		let credentialRelayFiles: { mcpFile: string; plannerFile: string } | undefined;
+		/** Where its backend keeps its Atomic sessions: its people's AI accounts in Chopin. */
+		let sessions: Promise<SessionStore | undefined> = Promise.resolve(undefined);
+		let outcome: { how: string; shown?: string; reason?: string; heard?: LaunchLines } | undefined;
+		let github: GitHubToken | undefined;
+		let fullGithub: MemoryGitHubToken | undefined;
+		let gitToken: MemoryGitToken | undefined;
+		let relayedGit: RelayedGit | undefined;
+		let ownRelay: AiRelay | undefined;
+		let handled = false;
+		// It boots once its GitHub token and checkout are there: it waits for a slot of the machine's
+		// launch gate, documents in the order they asked, and gives it back once its workload starts or
+		// the launch ends. No slot is held while Chopin or GitHub is waited on.
+		let gated: (() => void) | undefined;
 		let booted = () => {
-			slot?.();
-			coming?.();
+			gated?.();
 		};
 		// Its tokens are kept in a folder of their own, which is all of them a sandbox is shown.
-		let tokenDirectory = tokenFolder(worktree);
-		if (!handled) await mkdir(tokenDirectory, { recursive: true, mode: 0o700 }).catch(() => {});
+		let tokenDirectory = tokenFolder(own.slot);
+		await mkdir(tokenDirectory, { recursive: true, mode: 0o700 }).catch(() => {});
 		// Chopin's GitHub token for the document's repository, which the backend needs before it
-		// starts: a refusal stops this Planner with the reason, and the machine never falls back to its
-		// own GitHub login. Chopin out of reach is retried, as a failed start is.
-		// A cold launch holds its disk until its backend exits, so no sweep removes it meanwhile (a
-		// spare holds its own from its start). Held by another process, the launch fails and is tried
-		// again.
-		let releaseDisk: (() => Promise<void>) | undefined;
-		if (!handled) {
-			releaseDisk = await holdDisk(plannerDisk(worktree)).catch((error: unknown) => {
+		// starts: a refusal stops this Planner with the reason. Chopin out of reach is retried, as a
+		// failed start is. It holds its disk until its backend exits. Held by another process, the
+		// launch fails and is tried again.
+		// A machine that couldn't set up the store Chopin keeps starts no Planner, and says so before
+		// it asks GitHub or clones anything, so nothing else stands in front of why.
+		let stores = launchStores(options);
+		if (stores.storeProblem) {
+			let refused = new MachineStoreUnavailable(stores.storeProblem);
+			let heard = launchLines();
+			heard.hear(`${MACHINE_STORE_UNAVAILABLE_LINE}\n`);
+			outcome = { how: refused.message, heard };
+			handled = true;
+			output.error(
+				`Can't start the Planner for ${shownText(shown)}: ${shownText(refused.message)}`,
+			);
+		}
+		let releaseDisk = handled
+			? undefined
+			: await holdDisk(plannerDisk(worktree)).catch((error: unknown) => {
 				outcome = { how: error instanceof Error ? error.message : String(error) };
 				handled = true;
 				return undefined;
 			});
+		let useGitRelay = false;
+		let useGitProxy = false;
+		let wantGithubTools = false;
+		let useGithubTools = false;
+		let declaresRelayGit = options.plannerUses?.includes(RELAY_GIT) ?? false;
+		let declaresGithubTools = options.plannerUses?.includes(GITHUB_TOOLS) ?? false;
+		let useCredentialRelay = options.plannerUses?.includes(RELAY_CREDENTIALS) ?? false;
+		let declaresRelayGitHeader = options.plannerUses?.includes(RELAY_GIT_HEADER) ?? false;
+		let missing = withoutRelayGit(options.plannerUses ?? []);
+		if (!handled && missing) {
+			outcome = {
+				how:
+					`Planner declared "${missing}" without "relay-git": "${missing}" requires "relay-git".`,
+			};
+			handled = true;
+			output.error(
+				`Can't start the Planner for ${shownText(shown)}: ${shownText(outcome.how)}`,
+			);
+		}
+		if (!handled && declaresRelayGit) {
+			try {
+				let capabilities: HostedCapabilities = options.hostedCapabilities
+					? await options.hostedCapabilities(signal)
+					: options.gitRelay
+					? { gitRelay: await options.gitRelay(signal), githubTools: false, gitPush: false }
+					: await serverHostedCapabilities(options.url, signal);
+				useGitRelay = capabilities.gitRelay;
+				useGitProxy = useGitRelay && capabilities.gitPush;
+				wantGithubTools = useGitProxy && declaresGithubTools && capabilities.githubTools;
+			} catch (error) {
+				if (signal.aborted) {
+					await releaseDisk?.();
+					return;
+				}
+				outcome = { how: error instanceof Error ? error.message : String(error) };
+				handled = true;
+				output.error(
+					`Can't start the Planner for ${shownText(shown)}: ${shownText(outcome.how)}`,
+				);
+			}
 		}
 		if (!handled) {
-			// When Chopin was asked: its token says the machine could push there then, not later.
-			let tokenAsked = Date.now();
-			let asked = githubToken({
-				url: options.url,
-				machine: options.machine,
-				repository,
-				purpose: "planner",
-				...(credential.document ?? options.id
-					? { document: credential.document ?? options.id }
-					: {}),
-				folder: tokenDirectory,
-				...(options.renewGitHubBeforeMs === undefined
-					? {}
-					: { renewBeforeMs: options.renewGitHubBeforeMs }),
-			});
+			let documentForGrant = credential.document ?? options.id;
+			let revoke = options.revokeGitHub ?? revokeGitHubToken;
+			let askSandboxToken = () =>
+				githubToken({
+					url: options.url,
+					machine: options.machine,
+					repository,
+					purpose: "planner",
+					...(documentForGrant ? { document: documentForGrant } : {}),
+					...(useGitRelay
+						? { uses: [RELAY_GIT], revoke }
+						: options.revokeGitHub
+						? { revoke }
+						: {}),
+					folder: tokenDirectory,
+					...(options.renewGitHubBeforeMs === undefined
+						? {}
+						: { renewBeforeMs: options.renewGitHubBeforeMs }),
+				});
+			let asked: Promise<GitHubToken> | undefined = wantGithubTools ? undefined : askSandboxToken();
+			let askedGit = useGitProxy
+				? memoryGitToken({
+					url: options.url,
+					machine: options.machine,
+					credential: { planner: credential.token },
+					scheduled: false,
+				})
+				: undefined;
+			let askedFull = useGitRelay && !useGitProxy
+				? memoryGitHubToken({
+					url: options.url,
+					machine: options.machine,
+					repository,
+					purpose: "planner",
+					...(documentForGrant ? { document: documentForGrant } : {}),
+					revoke,
+					...(options.renewGitHubBeforeMs === undefined
+						? {}
+						: { renewBeforeMs: options.renewGitHubBeforeMs }),
+				})
+				: undefined;
+			asked?.catch(() => {});
+			askedGit?.catch(() => {});
+			askedFull?.catch(() => {});
+			let gitEnded = false;
+			let heldGitToken: MemoryGitToken | undefined;
+			let heldFullGithub: MemoryGitHubToken | undefined;
+			let endGitRelay = () => {
+				gitEnded = true;
+				relayedGit?.close();
+				heldGitToken?.revokeNow();
+				heldFullGithub?.revokeNow();
+			};
+			let openedRelay = askedGit
+				? askedGit.then(heldGit => {
+					heldGitToken = heldGit;
+					if (gitEnded) {
+						heldGit.revokeNow();
+						throw new Error("This Planner's credentials ended before its git relay opened.");
+					}
+					let relay = options.sandbox.aiRelay?.openGit
+						? options.sandbox.aiRelay
+						: (ownRelay ??= startAiRelay());
+					relayedGit = relay.openGit!({
+						repository,
+						token: () => heldGit.current(),
+						authScheme: "bearer",
+						proxyPush: true,
+						upstreamBase: options.gitUpstreamBase ?? `${options.url.replace(/\/$/, "")}/git`,
+						...(options.gitRedirectBase ? { redirectBase: options.gitRedirectBase } : {}),
+						onUnauthorized: () => heldGit.refreshOnUnauthorized(),
+					});
+					return relayedGit;
+				})
+				: askedFull?.then(heldFull => {
+					heldFullGithub = heldFull;
+					if (gitEnded) {
+						heldFull.revokeNow();
+						throw new Error("This Planner's credentials ended before its git relay opened.");
+					}
+					let relay = options.sandbox.aiRelay?.openGit
+						? options.sandbox.aiRelay
+						: (ownRelay ??= startAiRelay());
+					relayedGit = relay.openGit!({
+						repository,
+						token: () => heldFull.current(),
+						...(options.gitUpstreamBase ? { upstreamBase: options.gitUpstreamBase } : {}),
+						...(options.gitRedirectBase ? { redirectBase: options.gitRedirectBase } : {}),
+					});
+					return relayedGit;
+				});
+			openedRelay?.catch(() => {});
 			// What needs no GitHub token is made while Chopin mints it: the files the backend reads its
-			// Chopin credentials from, and its own worktree of a checkout the person registered. A clone
-			// waits for the token, which fetching it takes.
-			let resolved = options.checkouts.resolve(repository, () => asked).then(value => value.root);
-			// Making its disk takes a microVM too, as short as it is: a slot of its own, meanwhile.
+			// Chopin credentials from. Its clone waits for the token, which cloning takes.
+			let resolved = (openedRelay
+				? openedRelay.then(relay =>
+					options.checkouts.guest(
+						repository,
+						() =>
+							asked ?? Promise.reject(new Error("github-tools launch has no sandbox GitHub token")),
+						own.repo,
+						true,
+						{ baseUrl: relay.hostHeaderBaseUrl, key: relay.key },
+					)
+				)
+				: options.checkouts.guest(repository, () => asked!, own.repo, true)).then(value =>
+					value.root
+				);
+			// Making its disk holds a slot of its own, meanwhile.
 			let prepared = resolved.then(
 				async () => {
-					let making = await options.gate?.acquire("document", signal).catch(() => undefined);
+					let making = await options.gate?.acquire(signal).catch(() => undefined);
 					if (options.gate && !making) return;
 					try {
-						await prepareDisk(options, document, worktree, credential.reset);
+						if (!snapshot) await prepareDisk(options, shown, worktree, credential.reset);
 					} finally {
 						making?.();
 					}
 				},
 				() => {},
 			);
-			let files = credentialFiles(options, document, tokenDirectory, credential);
+			// Its backend keeps its sessions where its own Atomic directory says: a login of its own to
+			// its repository's database, renewed with its credential.
+			/** Why its login to its repository's database couldn't be had: it doesn't start. */
+			let storeRefused: Error | undefined;
+			sessions = launchStore(
+				stores.agentStore,
+				{ planner: credential.token },
+				privateAgentState(agentFolder(own.slot)).ATOMIC_CODING_AGENT_DIR,
+				{ signal },
+			).catch((error: unknown) => {
+				storeRefused = error instanceof Error ? error : new Error(String(error));
+				return undefined;
+			});
+			// By the document's id, as its launch asked: a rename changes its address.
+			let files = useCredentialRelay
+				? relayedCredentialFiles(
+					options,
+					id,
+					tokenDirectory,
+					credential,
+					() =>
+						options.sandbox.aiRelay?.openMcp && options.sandbox.aiRelay?.openPlanner
+							? options.sandbox.aiRelay
+							: (ownRelay ??= startAiRelay()),
+					sessions,
+					askedGit,
+					endGitRelay,
+				)
+				: credentialFiles(
+					options,
+					id,
+					tokenDirectory,
+					credential,
+					sessions,
+					askedGit,
+					endGitRelay,
+				);
 			// Not yet read where a failure stops the launch first.
 			resolved.catch(() => {});
 			files.catch(() => {});
 			/** The launch stops before it starts: what was made for it meanwhile is let go. */
 			let abandon = async () => {
 				await prepared;
+				endGitRelay();
 				let made = await files.catch(() => undefined);
-				await made?.tokens?.stop();
-				await made?.mcp.stop();
+				if (made && "relayedMcp" in made) {
+					made.relayedMcp.close();
+					made.relayedPlanner.close();
+					await made.memoryTokens.stop();
+					await made.memoryMcp.stop();
+				} else if (made) {
+					await made.tokens?.stop();
+					await made.mcp.stop();
+				}
+				await ownRelay?.close().catch(() => {});
+				await stopLaunchStore(await sessions);
+				await asked?.then(value => value.stop()).catch(() => {});
+				await askedGit?.then(value => value.stop()).catch(() => {});
+				await askedFull?.then(value => value.stop()).catch(() => {});
 				await releaseDisk?.();
 			};
 			try {
-				github = await asked;
+				if (askedGit) {
+					if (wantGithubTools) {
+						gitToken = await askedGit;
+						await openedRelay;
+						if (!useGitProxyPush(relayedGit)) {
+							throw new Error(
+								"Chopin negotiated github-tools, but the launch git relay did not enable proxy-backed pushes.",
+							);
+						}
+						if (!gitToken.identity) {
+							throw new Error(
+								"Chopin advertised githubTools without returning a commit identity for the git proxy token.",
+							);
+						}
+						useGithubTools = true;
+					} else {
+						let [narrowedResult, gitResult] = await Promise.allSettled([asked!, askedGit]);
+						if (narrowedResult.status === "rejected" || gitResult.status === "rejected") {
+							throw narrowedResult.status === "rejected"
+								? narrowedResult.reason
+								: (gitResult as PromiseRejectedResult).reason;
+						}
+						github = narrowedResult.value;
+						gitToken = gitResult.value;
+						await openedRelay;
+					}
+				} else if (askedFull) {
+					let [narrowedResult, fullResult] = await Promise.allSettled([asked!, askedFull]);
+					if (narrowedResult.status === "rejected" || fullResult.status === "rejected") {
+						throw narrowedResult.status === "rejected"
+							? narrowedResult.reason
+							: (fullResult as PromiseRejectedResult).reason;
+					}
+					github = narrowedResult.value;
+					fullGithub = fullResult.value;
+					await openedRelay;
+				} else {
+					github = await asked!;
+				}
 			} catch (error) {
 				await abandon();
 				booted();
 				if (signal.aborted) return;
 				if (error instanceof GitHubRefused) {
-					options.spares?.refused(repository);
-					output.error(`Stopped the Planner for ${document}: ${error.message}`);
+					// Held from now, so someone asking for it again while its stop is recorded isn't lost.
+					let resumed = options.held?.();
+					output.error(`Stopped the Planner for ${shownText(shown)}: ${shownText(error.message)}`);
 					await options.failures?.failed({
 						kind: "planner",
-						document,
+						document: shown,
 						how: error.message,
 						stopped: true,
 						at: Date.now(),
 					});
-					report(reportedAs, { attempts: 1, how: plain(error.message), at: Date.now() });
-					return;
+					report(reportedAs, { attempts: 1, ...toldChopin(error.message), at: Date.now() });
+					// Nothing of this launch stays while it waits, but its document's disk.
+					await endGuestLaunch(own).catch(() => {});
+					place.launch = undefined;
+					// Started again only once someone asks for it, as GitHub access may have changed then.
+					if (!resumed || !(await resumed)) return;
+					if (signal.aborted || options.withdrawn?.() || options.yielded?.()) return;
+					continue;
 				}
 				outcome = {
 					how: `Couldn't get a GitHub token for ${repository} from Chopin (${
@@ -566,19 +1096,41 @@ async function servePlanner(options: {
 					})`,
 				};
 			}
-			let checkout = github
+			let gitReady = Boolean(github || (useGithubTools && gitToken?.identity));
+			let checkout = gitReady
 				? await resolved.catch((error: unknown) => {
 					outcome = { how: error instanceof Error ? error.message : String(error) };
 					return undefined;
 				})
 				: undefined;
-			if (github && !checkout) await abandon();
+			// It never keeps its sessions in the machine's own database in place of its own login: it
+			// starts again once Chopin can give it one.
+			let preparedFiles: Awaited<typeof files> | undefined;
+			if (checkout) {
+				await sessions;
+				if (storeRefused) {
+					outcome = { how: storeRefused.message };
+					checkout = undefined;
+				}
+			}
+			if (checkout) {
+				preparedFiles = await files.catch((error: unknown) => {
+					outcome = {
+						how: `Couldn't prepare credentials for ${shownText(shown)} (${
+							redacted(error instanceof Error ? error.message : String(error)).split("\n")[0]
+						})`,
+					};
+					return undefined;
+				});
+				if (!preparedFiles) checkout = undefined;
+			}
+			if (gitReady && !checkout) await abandon();
 			if (checkout && options.gate) {
 				// Its disk first, which gives its own slot back: a launch never holds one slot while it
 				// waits for another.
 				await prepared;
-				slot = await options.gate.acquire("document", signal).catch(() => undefined);
-				if (!slot) {
+				gated = await options.gate.acquire(signal).catch(() => undefined);
+				if (!gated) {
 					// Stopped while it waited: nothing started.
 					await abandon();
 					await github?.stop();
@@ -587,71 +1139,216 @@ async function servePlanner(options: {
 				}
 			}
 			if (checkout) {
-				output.say(`› Planner for ${document} started.`);
-				// Its repository, cloned or registered, keeps a spare for the next new document.
-				options.spares?.served(repository, tokenAsked);
-				let healthy = setTimeout(() => {
-					void options.failures?.started(document);
+				output.say(`› Planner for ${shownText(shown)} started.`);
+				let healthy = later("record a Planner that stayed up", healthyMs, () => {
+					let recorded = options.failures?.started(shown);
 					// Once it stays up, what was told to Chopin about its failing is no longer true.
 					if (reported) {
 						reported = false;
 						report(reportedAs, undefined);
 					}
-				}, healthyMs);
-				({ mcp, tokens } = await files);
+					return recorded;
+				});
+				if (preparedFiles && "relayedMcp" in preparedFiles) {
+					memoryMcp = preparedFiles.memoryMcp;
+					memoryTokens = preparedFiles.memoryTokens;
+					relayedMcp = preparedFiles.relayedMcp;
+					relayedPlanner = preparedFiles.relayedPlanner;
+					credentialRelayFiles = {
+						mcpFile: preparedFiles.mcpFile,
+						plannerFile: preparedFiles.plannerFile,
+					};
+				} else if (preparedFiles) {
+					({ mcp, tokens } = preparedFiles);
+				}
 				await prepared;
 				// A token that lapsed without a renewal stops the backend, which starts again with a new one.
-				let lapsed = github!.expired;
-				outcome = await launch(
-					{
-						...options,
-						document,
-						cwd: checkout,
-						signal: AbortSignal.any([signal, lapsed]),
-						managed: credential.ai === true,
-						booted,
-					},
-					credential.token,
-					worktree,
-					github!,
-					repository,
-					tokens,
-					mcp,
-				);
-				if (lapsed.aborted && !signal.aborted) {
-					outcome = { how: (lapsed.reason as Error).message };
+				let lapsed = github?.expired;
+				let fullLapsed = fullGithub?.expired ?? gitToken?.expired;
+				// Chopin renewed its credential as another kind of launch, or a guest's for good no more.
+				let ended = memoryTokens?.ended ?? tokens?.ended;
+				let store = await sessions;
+				// A Planner woken from its repository's base moves to its branch's head, and Chopin hears how
+				// far the branch moved since the base was built.
+				let fastForward = snapshot?.wake.restored === "base"
+					? baseMoved(snapshot.grant, checkout)
+					: undefined;
+				if (fastForward) {
+					await reportSnapshotStatus(
+						options.url,
+						options.machine,
+						credential.token,
+						"ready",
+						signal,
+						{ baseCommit: fastForward.baseCommit, head: fastForward.head },
+					).catch(() => {});
 				}
+				let restored = snapshot && restoredLaunch(snapshot.image, fastForward);
+				let snapshotService = snapshot && startSnapshotService({
+					wake: snapshot.wake,
+					async save(input, captured, saveSignal, serviceSecrets) {
+						let planner = memoryTokens
+							? (memoryTokens.current() ?? credential.token)
+							: tokens
+							? (await readFile(tokens.file, "utf8")).trim()
+							: credential.token;
+						let answer = await requestSnapshotGrant(
+							options.url,
+							options.machine,
+							planner,
+							id,
+							saveSignal,
+						);
+						if (answer.kind !== "image") return { saved: false, reason: "store-unavailable" };
+						// Only sandbox-facing credentials go into `PlannerImage.save`'s file-backed `scan.json`.
+						// Relay-held real tokens stay memory-only and never enter the Planner launch, so they are
+						// excluded here rather than written in plaintext to host disk; stand-ins stay in the scan.
+						let scanSecrets = useCredentialRelay
+							? [
+								...relayedGit ? [relayedGit.key] : [],
+								...relayedMcp ? [relayedMcp.key, relayedMcp.standIn] : [],
+								...relayedPlanner ? [relayedPlanner.key, relayedPlanner.standIn] : [],
+								...github?.secrets() ?? [],
+								...store?.secrets() ?? [],
+								...serviceSecrets,
+							]
+							: [
+								credential.token,
+								planner,
+								...relayedGit ? [relayedGit.key] : [],
+								...tokens?.secrets() ?? [],
+								...mcp?.secrets() ?? [],
+								...github?.secrets() ?? [],
+								...store?.secrets() ?? [],
+								...serviceSecrets,
+							];
+						return snapshot.image.save(
+							answer.grant,
+							input,
+							captured,
+							scanSecrets,
+							saveSignal,
+						);
+					},
+				});
+				// Guests reach the service only while this launch runs.
+				let closePort = snapshotService
+					&& options.sandbox.allowLaunchPort?.(Number(new URL(snapshotService.url).port));
+				try {
+					outcome = await launch(
+						{
+							...options,
+							document,
+							shownAs: shown,
+							cwd: checkout,
+							signal: AbortSignal.any([
+								signal,
+								...lapsed ? [lapsed] : [],
+								...fullLapsed ? [fullLapsed] : [],
+								...ended ? [ended] : [],
+							]),
+							guest: own,
+							booted,
+							// Never the machine's own store in place of one Chopin refused: then none.
+							agentStore: store,
+							...(relayedGit ? relayReach(relayedGit, declaresRelayGitHeader) : {}),
+							...(credentialRelayFiles ? { credentialRelay: credentialRelayFiles } : {}),
+							...(useGithubTools && gitToken?.identity && relayedGit
+								? {
+									githubTools: {
+										identity: {
+											identity: gitToken.identity,
+											...(gitToken.starter ? { starter: gitToken.starter } : {}),
+										},
+										...relayReach(relayedGit, declaresRelayGitHeader),
+									},
+								}
+								: {}),
+							snapshot: snapshot && snapshotService
+								? {
+									image: snapshot.image,
+									service: snapshotService.url,
+									...(restored ? { fastForward: restored } : {}),
+								}
+								: undefined,
+						},
+						credential.token,
+						worktree,
+						github,
+						repository,
+						tokens,
+						mcp,
+					);
+				} finally {
+					closePort?.();
+					await snapshotService?.close();
+				}
+				if (lapsed?.aborted && !signal.aborted) {
+					outcome = { how: (lapsed.reason as Error).message };
+				} else if (fullLapsed?.aborted && !signal.aborted) {
+					outcome = { how: (fullLapsed.reason as Error).message };
+				} else if (ended?.aborted && !signal.aborted) {
+					outcome = { how: (ended.reason as Error).message };
+				}
+				endGitRelay();
+				relayedMcp?.close();
+				relayedPlanner?.close();
 				await tokens?.stop();
 				await mcp?.stop();
+				await memoryTokens?.stop();
+				await memoryMcp?.stop();
+				await stopLaunchStore(store);
 				clearTimeout(healthy);
 			} else {
-				output.error(`Can't start the Planner for ${document}: ${outcome!.how}`);
+				output.error(
+					`Can't start the Planner for ${shownText(shown)}: ${shownText(outcome!.how)}`,
+				);
 			}
 		}
-		let { how, stderr, reason } = outcome!;
+		let { how, shown: whole, reason, heard } = outcome!;
 		booted();
+		relayedGit?.close();
+		relayedMcp?.close();
+		relayedPlanner?.close();
+		await ownRelay?.close().catch(() => {});
 		await releaseDisk?.();
+		await gitToken?.stop();
+		await fullGithub?.stop();
 		await github?.stop();
-		if (signal.aborted) return;
-		// Renamed while it ran: say so by its new address.
+		// What its launch left here was its own: the next one clones again with its own token.
+		await endGuestLaunch(own).catch(() => {});
+		place.launch = undefined;
+		// Withdrawn as it yields, it exited by itself, as its link closed: it goes on elsewhere.
+		if (signal.aborted || options.yielded?.()) return;
 		document = current();
 		// What the backend printed may hold its credential, a GitHub token or an --env value.
 		let secrets = [
 			credential.token,
 			...tokens?.secrets() ?? [],
 			...mcp?.secrets() ?? [],
+			...memoryTokens?.secrets() ?? [],
+			...memoryMcp?.secrets() ?? [],
+			...relayedMcp ? [relayedMcp.key, relayedMcp.standIn] : [],
+			...relayedPlanner ? [relayedPlanner.key, relayedPlanner.standIn] : [],
+			...relayedGit ? [relayedGit.key] : [],
 			...github?.secrets() ?? [],
+			...gitToken?.secrets() ?? [],
+			...fullGithub?.secrets() ?? [],
+			...(await sessions)?.secrets() ?? [],
 			...values,
 		];
+		let masked = (text: string) => redacted(text, secrets);
+		// What its stderr last said, and its launcher's own words, scrubbed of its secrets.
+		let lines = heard?.lines(masked) ?? [];
 		let ended = Date.now();
 		let early = ended - launched < healthyMs;
 		streak = early ? streak + 1 : 0;
 		let failed = (at: number, retryAt?: number) =>
 			options.failures?.failed({
 				kind: "planner",
-				document,
-				how,
-				...(stderr ? { stderr } : {}),
+				document: shown,
+				how: whole ?? how,
+				...(lines.length ? { lines } : {}),
 				at,
 				...(retryAt === undefined ? {} : { retryAt }),
 			}, secrets);
@@ -670,204 +1367,21 @@ async function servePlanner(options: {
 			reported = true;
 			report(reportedAs, {
 				attempts: streak,
-				how: plain(redacted(how, secrets)),
-				...(reason ? { reason: plain(redacted(reason, secrets)) } : {}),
+				...toldChopin(how, reason, whole),
+				// Where Chopin takes them: an older one refuses a failure with lines.
+				...(credential.takesLines && lines.length ? { lines } : {}),
 				at: ended,
 			});
 		}
 		output.say(
 			output.style.dim(
-				`… Planner for ${document} exited (${redacted(how, secrets)}); starting it again in ${
-					Math.ceil(wait / 1000)
-				}s.`,
+				`… Planner for ${shownText(shown)} exited (${
+					shownText(whole ?? how, { masked })
+				}); starting it again in ${Math.ceil(wait / 1000)}s.`,
 			),
 		);
 		await pause(wait);
 	}
-}
-
-/** How a document's Planner went on a spare: it ran, Chopin refused its GitHub token, or no hand-over. */
-type SpareRan =
-	| {
-		kind: "ran";
-		outcome: { how: string; stderr?: string; reason?: string };
-		tokens?: PlannerTokenFile;
-		mcp: McpTokenFile;
-		github?: GitHubToken;
-		launched: number;
-	}
-	| { kind: "refused"; error: GitHubRefused; tokens?: PlannerTokenFile; mcp?: McpTokenFile }
-	| { kind: "fallback"; why: string };
-
-/**
- * Hand a document to the repository's spare and run it as the document's Planner backend until it
- * exits or `signal` aborts (see `planner-spare.ts`). What needs no GitHub token is done first and
- * at once: the credential files in the spare's token folder and its worktree at the checkout's
- * HEAD; then the slot becomes the document's worktree for good and the spare is told the document.
- * Chopin's GitHub token follows in its own time, as a file and a `github` line: a refusal stops the
- * backend with the reason, and Chopin out of reach is tried again while the backend runs. Before
- * the hand-over, any failure lets the spare go and the document starts cold (`fallback`).
- */
-async function onSpare(
-	options: {
-		url: string;
-		machine: string;
-		document: string;
-		id: string;
-		repository: string;
-		credential: Awaited<ReturnType<typeof plannerCredential>>;
-		directory: string;
-		output: Output;
-		signal: AbortSignal;
-		env?: Record<string, string>;
-		renewGitHubBeforeMs?: number;
-	},
-	spare: Spare,
-	started: () => ReturnType<typeof setTimeout>,
-): Promise<SpareRan> {
-	let { output, signal, document, repository, credential } = options;
-	let ask = () =>
-		githubToken({
-			url: options.url,
-			machine: options.machine,
-			repository,
-			purpose: "planner",
-			document: options.id,
-			folder: spare.tokens,
-			...(options.renewGitHubBeforeMs === undefined
-				? {}
-				: { renewBeforeMs: options.renewGitHubBeforeMs }),
-		});
-	let asked = ask();
-	asked.catch(() => {});
-	let files = credentialFiles(options, document, spare.tokens, credential);
-	files.catch(() => {});
-	let made = await Promise.all([files, spare.refresh()]).then(
-		([value]) => value,
-		(error: unknown) => error instanceof Error ? error : new Error(String(error)),
-	);
-	if (made instanceof Error || !spare.alive() || signal.aborted) {
-		let held = await files.catch(() => undefined);
-		await held?.tokens?.stop();
-		await held?.mcp.stop();
-		void asked.then(github => github.stop(), () => {});
-		await spare.discard();
-		return {
-			kind: "fallback",
-			why: made instanceof Error
-				? redacted(made.message).split("\n")[0]!
-				: spare.alive()
-				? "stopped"
-				: "it had exited",
-		};
-	}
-	let { tokens, mcp } = made;
-	await assignSlot(options.directory, repository, options.id, spare.slot);
-	await stampPlannerReset(spare.slot, credential.reset).catch(() => {});
-	let launched = Date.now();
-	let healthy = started();
-	let values = Object.values(options.env ?? {});
-	let github: GitHubToken | undefined;
-	let secrets = () => [
-		credential.token,
-		...tokens?.secrets() ?? [],
-		...mcp.secrets(),
-		...github?.secrets() ?? [],
-		...values,
-	];
-	let first: string | undefined;
-	let tail: string[] = [];
-	let drained = spare.listen({
-		secrets,
-		stderr: text => {
-			let lines = text.split("\n").map(line => line.trim()).filter(Boolean);
-			first ??= lines[0];
-			tail.push(...lines.map(line => line.slice(0, 1000)));
-			if (tail.length > TAIL_LINES) tail.splice(0, tail.length - TAIL_LINES);
-		},
-	});
-	// No secret is ever in a line: the credentials are in the files its environment names.
-	spare.send({
-		type: "assign",
-		protocol: SPARE_PROTOCOL,
-		document,
-		documentId: options.id,
-		env: { CHOPIN_DOCUMENT: document },
-		github: "pending",
-	});
-	// Ended by a refusal of its GitHub token, or by that token lapsing without a renewal.
-	let ended = new AbortController();
-	let done = new AbortController();
-	let refused: GitHubRefused | undefined;
-	let identified = (async () => {
-		let next = asked;
-		for (let attempt = 0;;) {
-			try {
-				github = await next;
-				break;
-			} catch (error) {
-				if (done.signal.aborted || signal.aborted) return;
-				if (error instanceof GitHubRefused) {
-					refused = error;
-					spare.send({ type: "stop", reason: error.message });
-					ended.abort(error);
-					return;
-				}
-				let wait = backoff(attempt++);
-				output.say(
-					output.style.dim(
-						`… Couldn't get a GitHub token for ${repository} from Chopin (${
-							redacted(error instanceof Error ? error.message : String(error)).split("\n")[0]
-						}); its Planner runs without one meanwhile, trying again in ${
-							Math.ceil(wait / 1000)
-						}s.`,
-					),
-				);
-				await delay(wait, AbortSignal.any([done.signal, signal]));
-				if (done.signal.aborted || signal.aborted) return;
-				next = ask();
-			}
-		}
-		spare.send({
-			type: "github",
-			env: {
-				CHOPIN_GITHUB_TOKEN_EXPIRES_AT: new Date(github.expiresAt).toISOString(),
-				...githubIdentity(github),
-			},
-		});
-		let lapsed = github.expired;
-		if (lapsed.aborted) ended.abort(lapsed.reason);
-		else lapsed.addEventListener("abort", () => ended.abort(lapsed.reason), { once: true });
-	})();
-	let halt = AbortSignal.any([signal, ended.signal]);
-	let stop!: () => void;
-	let stopped = new Promise<undefined>(resolve => {
-		stop = () => resolve(undefined);
-		halt.addEventListener("abort", stop, { once: true });
-		if (halt.aborted) stop();
-	});
-	let how = await Promise.race([spare.exited, stopped]);
-	halt.removeEventListener("abort", stop);
-	if (how === undefined || process.platform !== "win32") await spare.stop();
-	how ??= await spare.exited;
-	done.abort();
-	await identified;
-	clearTimeout(healthy);
-	await Promise.race([drained, new Promise(resolve => setTimeout(resolve, 500))]);
-	if (refused) {
-		await github?.stop();
-		return { kind: "refused", error: refused, tokens, mcp };
-	}
-	if (ended.signal.aborted && !signal.aborted) how = (ended.signal.reason as Error).message;
-	let reason = startFailureReason(tail);
-	return {
-		kind: "ran",
-		outcome: { how, ...(first ? { stderr: first } : {}), ...(reason ? { reason } : {}) },
-		...(tokens ? { tokens } : {}),
-		mcp,
-		...(github ? { github } : {}),
-		launched,
-	};
 }
 
 /**
@@ -875,11 +1389,89 @@ async function onSpare(
  * credential to read anew: its Planner credential, and the token minted from it that Chopin's own
  * tools take, renewed with it, never a GitHub token.
  */
+async function relayedCredentialFiles(
+	options: { url: string; machine: string; sandbox: Pick<Sandbox, "relayProxy"> },
+	document: string,
+	folder: string,
+	credential: Awaited<ReturnType<typeof plannerCredential>>,
+	getRelay: () => AiRelay,
+	sessions?: Promise<SessionStore | undefined>,
+	gitToken?: Promise<MemoryGitToken | undefined>,
+	onGitEnded?: () => void,
+) {
+	let relay = getRelay();
+	let relayProxy = options.sandbox.relayProxy;
+	let mcpFile = join(folder, "mcp");
+	let plannerFile = join(folder, "planner");
+	let memoryMcp: MemoryMcpToken | undefined;
+	let memoryTokens: MemoryPlannerToken | undefined;
+	let relayedMcp = relay.openMcp!({
+		origin: options.url,
+		token: () => memoryMcp?.current(),
+		refresh: signal => memoryMcp ? memoryMcp.refresh(signal) : Promise.resolve(undefined),
+	});
+	let relayedPlanner = relay.openPlanner!({
+		origin: options.url,
+		token: () => memoryTokens?.current(),
+		refresh: signal => memoryTokens ? memoryTokens.refresh(signal) : Promise.resolve(undefined),
+	});
+	try {
+		memoryMcp = await memoryMcpToken({
+			url: options.url,
+			machine: options.machine,
+			credential: { planner: credential.token },
+			scheduled: false,
+			standIn: {
+				file: mcpFile,
+				contents: formatRelayCredentialFile(relayedMcp.url, relayedMcp.standIn),
+				...(relayProxy ? { proxy: relayProxy } : {}),
+			},
+		});
+		memoryTokens = await memoryPlannerToken({
+			url: options.url,
+			machine: options.machine,
+			document,
+			first: credential,
+			standIn: {
+				file: plannerFile,
+				contents: formatRelayCredentialFile(relayedPlanner.url, relayedPlanner.standIn),
+				...(relayProxy ? { proxy: relayProxy } : {}),
+			},
+			onEnded: () => {
+				relayedPlanner.close();
+				relayedMcp.close();
+				memoryMcp?.revokeNow();
+				onGitEnded?.();
+			},
+			renewed: async token => {
+				await memoryMcp!.renew({ planner: token });
+				let heldGit = await gitToken?.catch(() => undefined);
+				if (heldGit) await heldGit.renew({ planner: token });
+				let store = await sessions;
+				if (store instanceof LaunchStore) await store.renew({ planner: token });
+			},
+		});
+		return { memoryMcp, memoryTokens, relayedMcp, relayedPlanner, mcpFile, plannerFile };
+	} catch (error) {
+		relayedMcp.close();
+		relayedPlanner.close();
+		await memoryMcp?.stop().catch(() => {});
+		await memoryTokens?.stop().catch(() => {});
+		throw error;
+	}
+}
+
 async function credentialFiles(
 	options: { url: string; machine: string },
 	document: string,
 	folder: string,
 	credential: Awaited<ReturnType<typeof plannerCredential>>,
+	/** Where its sessions are kept: a login of its own is asked for again with each new credential. */
+	sessions?: Promise<SessionStore | undefined>,
+	/** The launch's memory-only git proxy token, renewed alongside the Planner credential. */
+	gitToken?: Promise<MemoryGitToken | undefined>,
+	/** Synchronously closes the launch's git relay and revokes its git token on terminal Planner decisions. */
+	onGitEnded?: () => void,
 ) {
 	let mcp = await mcpTokenFile({
 		url: options.url,
@@ -894,7 +1486,14 @@ async function credentialFiles(
 		document,
 		file: join(folder, "planner"),
 		first: credential,
-		renewed: token => mcp.renew({ planner: token }),
+		...(onGitEnded ? { onEnded: onGitEnded } : {}),
+		renewed: async token => {
+			await mcp.renew({ planner: token });
+			let heldGit = await gitToken?.catch(() => undefined);
+			if (heldGit) await heldGit.renew({ planner: token });
+			let store = await sessions;
+			if (store instanceof LaunchStore) await store.renew({ planner: token });
+		},
 	});
 	return { mcp, tokens };
 }
@@ -912,17 +1511,13 @@ async function prepareDisk(
 	reset: number | undefined,
 ) {
 	let disk = plannerDisk(folder);
-	// Which server's document it is, so only that server's word removes it (see `sweepPlannerDisks`),
-	// and the reset of its Planner it is from after.
-	await writeFile(plannerServer(folder), `${options.url}\n`, { mode: 0o600 }).catch(() => {});
+	// The reset of its Planner it is from after.
 	await stampPlannerReset(folder, reset).catch(() => {});
 	await options.sandbox.makeDisk?.(disk).then(() => utimes(disk, new Date(), new Date())).catch(
 		error =>
 			options.output.say(
 				options.output.style.dim(
-					`… Couldn't make the disk for ${document}'s Planner: ${
-						redacted(error instanceof Error ? error.message : String(error)).split("\n")[0]
-					}`,
+					`… Couldn't make the disk for ${shownText(document)}'s Planner: ${errorLine(error)}`,
 				),
 			),
 	);
@@ -932,14 +1527,7 @@ async function prepareDisk(
 const TAIL_LINES = 8;
 /** How long the connector waits on Chopin to take a report of a failing Planner backend. */
 const REPORT_MS = 10_000;
-/** The longest reason or `how` told to Chopin, in characters. */
-const REASON_CHARS = 300;
 
-// Terminal colors and other control characters are what a backend's colored output adds.
-// oxlint-disable-next-line no-control-regex
-const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
-// oxlint-disable-next-line no-control-regex
-const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f]/g;
 const TIMESTAMP =
 	/^\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?\s*/;
 /** A line that only announces the backend is leaving, which is never why. */
@@ -947,100 +1535,79 @@ const LEAVING = /^(?:exiting|exited|shutting down|terminating|aborting|quitting)
 
 /**
  * The line of a backend's last stderr output that says why it exited: the last one that is not
- * blank and does not merely announce that it is exiting, without its colors or leading time, else
- * the last line. Undefined when it printed nothing.
+ * blank and does not merely announce that it is exiting, as the terminal shows it (see `shownText`)
+ * and without its leading time, else the last line. Undefined when it printed nothing.
  */
 export function startFailureReason(lines: string[]): string | undefined {
 	let cleaned = lines
-		.map(line => line.replace(ANSI, "").replace(TIMESTAMP, "").replace(CONTROL, " ").trim())
+		.map(line => shownText(line, { limit: Infinity }).replace(TIMESTAMP, "").trim())
 		.filter(Boolean);
 	return cleaned.findLast(line => !LEAVING.test(line)) ?? cleaned.at(-1);
 }
 
-/** Text told to Chopin: the home directory as `~`, and short. Mask secrets before this. */
-function plain(text: string, home = homedir()) {
-	let shown = home.length > 1 ? text.replaceAll(home, "~") : text;
-	return shown.length > REASON_CHARS ? `${shown.slice(0, REASON_CHARS - 1)}…` : shown;
-}
-
-/** Longer than this, a backend's output line is dropped rather than passed on unmasked. */
+/** Longer than this, a backend's output line is dropped rather than heard. */
 const LONGEST_LINE = 65_536;
 
 /**
- * Pass a backend's stdout or stderr on to this process's own a line at a time, with `secrets` and
- * anything token-shaped masked; `heard` hears the text as passed on. A line too long to hold whole
- * is dropped, a marker in its place, since a secret split across it could not be masked. Resolves
- * once the stream closes.
+ * Hears a backend's stdout or stderr a line at a time (`heard`), and passes none of it on: what it
+ * prints is its requester's. A line too long to hold whole is dropped. Resolves once the stream
+ * closes.
  */
-export function passMasked(
-	stream: Readable,
-	name: "stdout" | "stderr",
-	secrets: () => string[],
-	heard?: (text: string) => void,
-	/** Whole lines it returns false for are neither heard nor passed on, as a spare's ready line. */
-	keep: (line: string) => boolean = () => true,
-): Promise<unknown> {
-	let dropped = `[chopin: dropped a ${name} line longer than ${LONGEST_LINE} characters]`;
-	let pass = (text: string) => {
-		heard?.(text);
-		if (text) process[name].write(redacted(text, secrets()));
-	};
+export function heardLines(stream: Readable, heard?: (text: string) => void): Promise<unknown> {
 	let pending = "";
 	let dropping = false;
 	stream.setEncoding("utf8");
 	stream.on("data", (chunk: string) => {
-		// Whole lines, so a secret split between chunks is still masked.
 		let lines = (pending + chunk).split("\n");
 		pending = lines.pop()!;
 		let whole: string[] = [];
 		for (let line of lines) {
 			// The first newline ends a line already dropped.
 			if (dropping) dropping = false;
-			else if (line.length > LONGEST_LINE) whole.push(dropped);
-			else if (keep(line)) whole.push(line);
+			else if (line.length <= LONGEST_LINE) whole.push(line);
 		}
 		if (pending.length > LONGEST_LINE) {
-			if (!dropping) whole.push(dropped);
 			dropping = true;
 			pending = "";
 		}
-		if (whole.length) pass(whole.map(line => `${line}\n`).join(""));
+		if (whole.length) heard?.(whole.map(line => `${line}\n`).join(""));
 	});
-	stream.once("end", () => dropping || !keep(pending) || pass(pending));
+	stream.once("end", () => dropping || !pending || heard?.(pending));
 	return new Promise(resolve => stream.once("close", resolve));
 }
 
 /**
- * What a backend whose sessions run on people's AI accounts in Chopin (`managed`) is started with
- * besides what Chopin gives it: only what `managedEnvironment` permits of the connector's own
- * environment and the owner's `--env`, its agents' state in `<worktree>.agent` (see
- * `privateAgentState`), and `CHOPIN_AI=chopin`, which says its models come from Chopin. Otherwise,
- * the connector's environment and `--env` without the machine's GitHub setup, as before.
+ * What a backend, whose sessions run on its people's AI accounts in Chopin, is started with besides
+ * what Chopin gives it: only what `managedEnvironment` permits of the connector's own environment
+ * and the operator's `--env`, its agents' state in `<worktree>.agent` (see `privateAgentState`), and
+ * `CHOPIN_AI=chopin`, which says its models come from Chopin.
  */
 export function plannerEnvironment(
-	managed: boolean,
 	worktree: string,
 	env: Record<string, string> = {},
-	store?: AgentStore,
+	store?: SessionStore,
 	output?: Output,
+	/** Its agents' state, where it isn't `<worktree>.agent`: a guest launch's own (see `guests.ts`). */
+	agent = agentFolder(worktree),
+	/** What of the connector's environment it may start from: none of it for a guest launch. */
+	host: Record<string, string | undefined> = process.env,
 ): Record<string, string | undefined> {
-	if (!managed) return withoutGitHub({ ...process.env, ...env });
-	let places = privateAgentState(agentFolder(worktree));
+	let places = privateAgentState(agent);
 	if (store) keepSessionsIn(store, places.ATOMIC_CODING_AGENT_DIR, output);
 	else forgetAgentStore(places.ATOMIC_CODING_AGENT_DIR);
 	return {
-		...managedEnvironment(process.env, env),
+		...managedEnvironment(host, env),
 		...places,
 		CHOPIN_AI: "chopin",
 	};
 }
 
 /**
- * Run the backend once; resolves with how it exited, the first line of its stderr and the one that
- * says why it exited (see `startFailureReason`). Its stdout
- * and stderr still reach this process's own, masked by `passMasked`: its credential, the --env
- * values and anything token-shaped. Aborting stops it, then kills it. A `managed` backend, whose
- * sessions run on people's AI accounts in Chopin, starts with nothing of the owner's agent setup
+ * Run the backend once; resolves with how it exited, the line of its stderr that says why (see
+ * `startFailureReason`), which reaches Chopin as the kind of failure it tells (see `toldChopin`),
+ * and what it printed of why (`heard`, see `launchLines`). Nothing it prints is passed on to this
+ * terminal or the log. Aborting stops it, then kills it. Its sessions run
+ * on its people's AI accounts in Chopin, and it starts with nothing of the machine's agent setup
  * (`plannerEnvironment`) and reads none of it on disk (`Launch.agentHome`).
  */
 async function launch(
@@ -1052,55 +1619,118 @@ async function launch(
 		signal: AbortSignal;
 		env?: Record<string, string>;
 		sandbox: Sandbox;
-		agentStore?: AgentStore;
+		agentStore?: SessionStore;
 		output?: Output;
-		managed?: boolean;
-		/** Hears once that its workload started in its microVM, or never will (see `LaunchGate`). */
+		/** What the machine's records call the document: its id. */
+		shownAs?: string;
+		/**
+		 * Its launch's own folder (see `guests.ts`): its tokens and agent state are there, and
+		 * nothing it prints reaches the machine's log.
+		 */
+		guest: GuestFolder;
+		/** Hears once that its workload started in its sandbox, or never will (see `LaunchGate`). */
 		booted?: () => void;
+		/** Where its git reaches its git relay: with the key in the URL's path, or, with `gitRelayKey`, in a header. */
+		gitRelayBaseUrl?: string;
+		gitRelayKey?: string;
+		credentialRelay?: { mcpFile: string; plannerFile: string };
+		githubTools?: {
+			identity: Pick<GitHubToken, "identity" | "starter">;
+			gitRelayBaseUrl: string;
+			gitRelayKey?: string;
+		};
+		snapshot?: { image: PlannerImage; service: string; fastForward?: FastForward };
 	},
 	token: string,
 	worktree: string,
-	github: GitHubToken,
+	github: GitHubToken | undefined,
 	repository: string,
 	tokens?: PlannerTokenFile,
 	mcp?: McpTokenFile,
-): Promise<{ how: string; stderr?: string; reason?: string }> {
+): Promise<{ how: string; shown?: string; reason?: string; heard?: LaunchLines }> {
 	let child;
 	try {
 		child = spawnIn(options.sandbox, {
+			what: `the Planner of ${options.shownAs ?? options.document}`,
+			kind: "planner",
 			command: options.command,
 			env: {
 				// Nothing of the machine's GitHub setup: its own git, gh and agent reach GitHub with
-				// Chopin's token over https, and commit as Chopin's App (see `githubEnvironment`). Never
-				// spare mode, which only a spare is offered.
-				...withoutSpare(
-					plannerEnvironment(
-						options.managed === true,
-						worktree,
-						options.env,
-						options.agentStore,
-						options.output,
-					),
+				// Chopin's token over https, and commit as Chopin's App (see `githubEnvironment`), or
+				// with `CHOPIN_GITHUB_TOOLS=1` and no App token when `github-tools` is active. Its
+				// agents' state is in a folder of its own, from none of the connector's environment.
+				...plannerEnvironment(
+					worktree,
+					options.env,
+					options.agentStore,
+					options.output,
+					agentFolder(options.guest.slot),
+					{},
 				),
-				...githubEnvironment(github, repository),
+				...(github
+					? {
+						...githubEnvironment(
+							github,
+							repository,
+							options.gitRelayBaseUrl
+								? {
+									gitRelayBaseUrl: options.gitRelayBaseUrl,
+									...(options.gitRelayKey ? { gitRelayKey: options.gitRelayKey } : {}),
+								}
+								: undefined,
+						),
+						CHOPIN_GITHUB_TOKEN: github.token,
+						CHOPIN_GITHUB_TOKEN_EXPIRES_AT: new Date(github.expiresAt).toISOString(),
+					}
+					: options.githubTools
+					? githubToolsEnvironment(
+						options.githubTools.identity,
+						repository,
+						options.githubTools.gitRelayBaseUrl,
+						options.githubTools.gitRelayKey,
+					)
+					: {}),
 				CHOPIN_URL: options.url,
 				CHOPIN_DOCUMENT: options.document,
-				CHOPIN_PLANNER_TOKEN: token,
-				...(tokens ? { CHOPIN_PLANNER_TOKEN_FILE: tokens.file } : {}),
-				...(mcp ? { CHOPIN_MCP_TOKEN_FILE: mcp.file } : {}),
+				...(options.credentialRelay
+					? {
+						CHOPIN_PLANNER_TOKEN_FILE: options.credentialRelay.plannerFile,
+						CHOPIN_MCP_TOKEN_FILE: options.credentialRelay.mcpFile,
+					}
+					: {
+						CHOPIN_PLANNER_TOKEN: token,
+						...(tokens ? { CHOPIN_PLANNER_TOKEN_FILE: tokens.file } : {}),
+						...(mcp ? { CHOPIN_MCP_TOKEN_FILE: mcp.file } : {}),
+					}),
 				CHOPIN_CHECKOUT: options.cwd,
 				CHOPIN_WORKTREE: guestRepositoryPath(repository, options.sandbox.work),
-				CHOPIN_GITHUB_TOKEN: github.token,
-				CHOPIN_GITHUB_TOKEN_EXPIRES_AT: new Date(github.expiresAt).toISOString(),
+				...(options.snapshot
+					? { CHOPIN_SNAPSHOT_SERVICE: options.snapshot.service, ATOMIC_SNAPSHOTS: "0" }
+					: {}),
 			},
 			stdin: "ignore",
-			...plannerGuest(
-				worktree,
-				options.cwd,
-				repository,
-				options.managed === true,
-				options.sandbox.work,
-			),
+			...(options.snapshot
+				? {
+					cwd: join(
+						options.snapshot.image.exportWork,
+						basename(guestRepositoryPath(repository, options.sandbox.work)),
+					),
+					reads: [options.cwd],
+					own: [tokenFolder(options.guest.slot), agentFolder(options.guest.slot)],
+					agentHome: agentFolder(options.guest.slot),
+					snapshot: {
+						exportsDirectory: options.snapshot.image.paths.exportsDirectory,
+						slot: options.snapshot.image.slot,
+					},
+					...(options.snapshot.fastForward ? { fastForward: options.snapshot.fastForward } : {}),
+				}
+				: plannerGuest(
+					worktree,
+					options.cwd,
+					repository,
+					options.sandbox.work,
+					options.guest.slot,
+				)),
 		});
 	} catch (error) {
 		options.booted?.();
@@ -1111,25 +1741,25 @@ async function launch(
 		clearTimeout(late);
 		options.booted?.();
 	};
-	let late = setTimeout(booted, BOOT_SLOT_MS);
+	let late = later("let the next Planner boot", BOOT_SLOT_MS, booted);
 	late.unref?.();
 	child.once("workload", booted);
-	// Read as each line is passed on, so a GitHub token renewed meanwhile is masked too.
-	let secrets = () => [
-		token,
-		...tokens?.secrets() ?? [],
-		...mcp?.secrets() ?? [],
-		...github.secrets(),
-		...Object.values(options.env ?? {}),
-	];
-	let first: string | undefined;
 	// The last lines it printed, for the one that says why it exited.
 	let tail: string[] = [];
+	// And for what its machine keeps and Chopin is told of why (see `launchLines`), from either
+	// stream: a backend may say why it stops on its standard output, as its log.
+	let heard = launchLines();
+	// The machine's pool had no room for it in time: what its stderr then carries is the connector's
+	// own words about the machine, which name other launches, and none of it is its own to tell.
+	let noRoom = false;
+	child.once("no-room", () => noRoom = true);
+	// Whole lines, each stream's own: one's last line, cut short, never runs into the other's.
+	let hear = (text: string) => heard.hear(text.endsWith("\n") ? text : `${text}\n`);
 	let drained = Promise.all([
-		passMasked(child.stdout!, "stdout", secrets),
-		passMasked(child.stderr!, "stderr", secrets, text => {
+		heardLines(child.stdout!, hear),
+		heardLines(child.stderr!, text => {
+			hear(text);
 			let lines = text.split("\n").map(line => line.trim()).filter(Boolean);
-			first ??= lines[0];
 			tail.push(...lines.map(line => line.slice(0, 1000)));
 			if (tail.length > TAIL_LINES) tail.splice(0, tail.length - TAIL_LINES);
 		}),
@@ -1148,40 +1778,73 @@ async function launch(
 	booted();
 	options.signal.removeEventListener("abort", stop);
 	// A backend that exited by itself may leave children in its process group; they go too. On
-	// Windows its process id may already belong to another process, so nothing more is stopped.
-	if (how === undefined || process.platform !== "win32") await stopBackend(child);
+	// Windows its process id may already belong to another process, unless it ran in a Windows
+	// session whose cleanup (`stopSession`) must still finish.
+	if (how === undefined || process.platform !== "win32" || child.stopSession) {
+		await stopBackend(child);
+	}
 	how ??= await exited;
-	await Promise.race([drained, new Promise(resolve => setTimeout(resolve, 500))]);
+	await atMost(drained, 500);
+	// On Windows Bun keeps only an exit code's low byte: the session helper's launcher names the
+	// rest last, a line that is the connector's to read, never the backend's why.
+	let whole = wholeExit(how, tail);
+	if (whole) {
+		tail.pop();
+		heard.forget(whole.line);
+	}
 	let reason = startFailureReason(tail);
-	return { how, ...(first ? { stderr: first } : {}), ...(reason ? { reason } : {}) };
+	return {
+		how,
+		...(whole ? { shown: whole.how } : {}),
+		...(reason ? { reason } : {}),
+		...(noRoom ? {} : { heard }),
+	};
 }
 
 /**
- * What a document's Planner backend is given in its microVM: the person's checkout to read, its
- * uncommitted files included; its own repository, cloned on its disk from the checkout's git
- * directory, which it reads and never writes, with the objects it needs copied so the clone outlives
- * the person's garbage collection; its tokens, and its agents' state where it runs on people's AI
- * accounts. Its disk, `<folder>.disk`, is where its repository lasts between its starts.
+ * What a document's Planner backend is given in its sandbox: its own checkout to read, made with
+ * its launch's own token; its own repository, cloned on its disk from that checkout's git directory,
+ * which it reads and never writes, with the objects it needs copied so the clone outlives the
+ * checkout; its tokens and its agents' state, in its launch's own folder, `launch` (see
+ * `guests.ts`). Its disk, `<folder>.disk`, is where its repository lasts between its starts.
  */
+/**
+ * What a restored Planner's launch runs before its agent (`FastForward`): a move to `moved`'s head,
+ * through the folder its image names for it, and, moving or not, the removal of whatever an earlier
+ * launch from the image left in that folder. Nothing for an image no launch was ever to move.
+ */
+export function restoredLaunch(
+	image: Pick<PlannerImage, "fastForwardFolder">,
+	moved?: { source: string; head: string },
+): FastForward | undefined {
+	let folder = image.fastForwardFolder(!!moved);
+	if (!folder) return undefined;
+	return { folder, ...moved ? { source: moved.source, head: moved.head } : {} };
+}
+
+/**
+ * How far a Planner woken from its repository's base is behind its branch: the commit the base was
+ * built from, the head of `checkout`, the host's own checkout of the branch, and its git directory,
+ * which the guest fetches the head from. None when the branch is still where the base was built.
+ */
+export function baseMoved(grant: SnapshotGrant, checkout: string) {
+	let baseCommit = grant.base.commit;
+	if (!baseCommit) return undefined;
+	let source = repositoryAt(checkout)?.commonDir;
+	let head = gitSync(["rev-parse", "--verify", "HEAD"], { cwd: checkout }).stdout?.trim();
+	if (!source || !head || !/^[0-9a-f]{40}$/.test(head) || head === baseCommit) return undefined;
+	return { baseCommit, head, source };
+}
+
 export function plannerGuest(
 	folder: string,
 	checkout: string,
 	repository: string,
-	managed: boolean,
 	work: string,
+	launch: string,
 ) {
 	let source = repositoryAt(checkout)?.commonDir;
 	if (!source) throw new SandboxRefused(`Not run: ${checkout} is not a git checkout.`);
-	// Shared inside the checkout, a `.git` Git for Windows hid can't be read in the guest.
-	if (process.platform === "win32" && !unhide(join(checkout, ".git"))) {
-		throw new SandboxRefused(
-			`Not run: ${
-				join(checkout, ".git")
-			} is hidden, which a microVM can't read, and its Hidden attribute couldn't be cleared.`,
-		);
-	}
-	// A new clone starts where the checkout is, which a linked worktree of the person's may be apart
-	// from the repository's own HEAD.
 	let head = gitSync(["rev-parse", "--verify", "HEAD"], { cwd: checkout }).stdout?.trim();
 	return {
 		cwd: guestRepositoryPath(repository, work),
@@ -1194,148 +1857,9 @@ export function plannerGuest(
 			...head && /^[0-9a-f]{40,64}$/.test(head) ? { commit: head } : {},
 		},
 		disk: plannerDisk(folder),
-		own: [tokenFolder(folder), ...managed ? [agentFolder(folder)] : []],
-		...managed ? { agentHome: agentFolder(folder) } : {},
+		own: [tokenFolder(launch), agentFolder(launch)],
+		agentHome: agentFolder(launch),
 	};
-}
-
-/** Reads the first non-empty line from `stream` (capped) until the stream closes. */
-function firstOutputLine(stream: NodeJS.ReadableStream, set: (line: string) => void) {
-	return new Promise<void>(resolve => {
-		let buffered = "";
-		stream.setEncoding("utf8");
-		stream.on("data", (chunk: string) => {
-			if (buffered.length > 8_192) return;
-			buffered += chunk;
-			let line = buffered.split(/\r?\n/).map(item => item.trim()).find(Boolean);
-			if (line) set(line.slice(0, 500));
-		});
-		stream.once("end", () => resolve());
-		stream.once("close", () => resolve());
-		stream.once("error", () => resolve());
-	});
-}
-
-/** How long a Planner command is given to clean up after a forgotten document. */
-export const FORGET_TIMEOUT_MS = 2 * 60_000;
-
-/**
- * Runs the machine's Planner command once for a document Chopin no longer has, before its slot is
- * removed, so the Planner can clean up what it kept for the document outside the disk (for example
- * sessions in the machine's agent store). Gets `CHOPIN_FORGOTTEN_DOCUMENT`, `CHOPIN_URL`, the
- * Planner's private agent state in `slot` with `agentStore` when present, and the machine's
- * sandbox/microVM, with no Chopin credential, GitHub token, checkout or worktree. Bounded by
- * `timeoutMs`; never throws, logging one dimmed line on failure.
- */
-export async function forgetPlannerDocument(options: {
-	url: string;
-	document: string;
-	slot: string;
-	command: string[];
-	sandbox: Sandbox;
-	env?: Record<string, string>;
-	agentStore?: AgentStore;
-	output?: Output;
-	signal?: AbortSignal;
-	timeoutMs?: number;
-}): Promise<void> {
-	if (!options.command.length) return;
-	let secrets = [
-		...Object.values(options.env ?? {}),
-		...options.agentStore ? [options.agentStore.login.password] : [],
-	];
-	let fail = (detail: string) => {
-		let line = redacted(detail, secrets).replace(/\s+/g, " ").trim();
-		options.output?.say(
-			options.output.style.dim(
-				`… Couldn't let the Planner of ${options.document} clean up: ${line}`,
-			),
-		);
-	};
-	let home = agentFolder(options.slot);
-	let inherited = plannerEnvironment(
-		true,
-		options.slot,
-		options.env,
-		options.agentStore,
-		options.output,
-	);
-	let env: Record<string, string | undefined> = Object.fromEntries(
-		Object.entries(withoutSpare(inherited)).filter(([name]) =>
-			name === "CHOPIN_AI" || !name.toUpperCase().startsWith("CHOPIN_")
-		),
-	);
-	env.CHOPIN_URL = options.url;
-	env.CHOPIN_FORGOTTEN_DOCUMENT = options.document;
-	let child;
-	try {
-		child = spawnIn(options.sandbox, {
-			command: options.command,
-			cwd: home,
-			env,
-			stdin: "ignore",
-			own: [home],
-			agentHome: home,
-		});
-	} catch (error) {
-		fail(error instanceof Error ? error.message : String(error));
-		return;
-	}
-	let firstStderr: string | undefined;
-	let firstStdout: string | undefined;
-	let drained = Promise.all([
-		firstOutputLine(child.stderr, line => firstStderr ??= line),
-		firstOutputLine(child.stdout, line => firstStdout ??= line),
-	]);
-	let exited = new Promise<{ ok: boolean; how: string }>(resolve => {
-		child.once("error", error => resolve({ ok: false, how: error.message }));
-		child.once("exit", (code, signal) =>
-			resolve(
-				code === 0 && !signal
-					? { ok: true, how: "exit 0" }
-					: { ok: false, how: signal ? `signal ${signal}` : `exit ${code}` },
-			));
-	});
-	let timeoutMs = options.timeoutMs ?? FORGET_TIMEOUT_MS;
-	let timedOut = false;
-	let aborted = false;
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	let stop!: () => void;
-	let onAbort = () => {
-		aborted = true;
-		stop();
-	};
-	let stopped = new Promise<undefined>(resolve => {
-		stop = () => resolve(undefined);
-		timer = setTimeout(() => {
-			timedOut = true;
-			stop();
-		}, timeoutMs);
-		timer.unref?.();
-		if (options.signal?.aborted) onAbort();
-		else options.signal?.addEventListener("abort", onAbort, { once: true });
-	});
-	let outcome = await Promise.race([exited, stopped]);
-	clearTimeout(timer);
-	options.signal?.removeEventListener("abort", onAbort);
-	if (outcome === undefined || process.platform !== "win32") await stopBackend(child);
-	outcome ??= await exited;
-	await Promise.race([drained, new Promise(resolve => setTimeout(resolve, 500))]);
-	if (outcome.ok && !timedOut && !aborted) return;
-	let detail = timedOut
-		? `timed out after ${Math.round(timeoutMs / 1_000)}s`
-		: aborted
-		? "stopped"
-		: firstStderr || firstStdout
-		? `${outcome.how}: ${firstStderr ?? firstStdout}`
-		: outcome.how;
-	fail(detail);
-}
-
-/** `env` without `CHOPIN_PLANNER_SPARE`: a cold launch is never offered spare mode. */
-function withoutSpare<T>(env: Record<string, T>): Record<string, T> {
-	let { CHOPIN_PLANNER_SPARE: _spare, ...rest } = env;
-	return rest;
 }
 
 /** How a backend's processes are stopped: on which platform, running which commands, how patiently. */
@@ -1368,14 +1892,14 @@ export async function stopBackend(
 	child: {
 		pid?: number | undefined;
 		kill(signal?: NodeJS.Signals): boolean;
-		stopMicrovm?: (graceMs: number) => Promise<void>;
+		stopSession?: (graceMs: number) => Promise<void>;
 	},
 	processes: Processes = PROCESSES,
 ): Promise<void> {
 	let pid = child.pid;
-	// A microVM on Windows ends as `startNvx` arranged: gracefully, then with its job.
-	if (processes.platform === "win32" && child.stopMicrovm) {
-		return child.stopMicrovm(processes.graceMs);
+	// A launch in a Windows session ends with its session: gracefully, then by ending the session.
+	if (child.stopSession) {
+		return child.stopSession(processes.graceMs);
 	}
 	if (processes.platform === "win32") {
 		let code = pid ? await processes.run(["taskkill", "/T", "/F", "/PID", String(pid)]) : null;
@@ -1387,19 +1911,19 @@ export async function stopBackend(
 		return;
 	}
 	// A launch still waiting for its image has no process yet: stopped, it starts none.
-	if (!pid) {
+	if (pid === undefined) {
 		try {
 			child.kill("SIGTERM");
 		} catch { /* It has already exited. */ }
 		return;
 	}
 	if (!signalGroup(pid, "SIGTERM")) return;
-	// A microVM whose start failed just as it was stopped may be starting again, in a process group
-	// of its own (see `startVm`), so the group is read each time.
+	// The group is read each time: a launch whose start failed just as it was stopped may be starting
+	// again, in a process group of its own.
 	let group = () => child.pid ?? pid;
 	let gone = async (ms: number) => {
 		for (let deadline = Date.now() + ms; Date.now() < deadline;) {
-			await new Promise(resolve => setTimeout(resolve, 50));
+			await Bun.sleep(50);
 			if (!signalGroup(group(), 0)) return true;
 		}
 		return false;
@@ -1408,12 +1932,11 @@ export async function stopBackend(
 	await gone(1000);
 }
 
-/** Signals process group `pgid`; false once no process is left in it. */
-function signalGroup(pgid: number, signal: NodeJS.Signals | 0): boolean {
+/** Signals process group `pgid`; false once no process is left in it (or `pgid` is invalid). */
+function signalGroup(pgid: number | undefined, signal: NodeJS.Signals | 0): boolean {
 	try {
-		process.kill(-pgid, signal);
+		return signalProcessGroup(pgid, signal);
+	} catch {
 		return true;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code !== "ESRCH";
 	}
 }

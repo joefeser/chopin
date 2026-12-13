@@ -1,4 +1,5 @@
 import * as Chat from "./service";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { authenticatedMemory } from "./job-authenticated-memory.test-fixtures";
 import * as Plan from "../plan/service";
 import { openPlan } from "../testing/plan";
@@ -11,6 +12,7 @@ export async function headingMemory(
 	conversationPlan = true,
 	agent = true,
 	call?: { name: string; input: Record<string, unknown> },
+	options: { plannerAway?: (id: string) => boolean } = {},
 ) {
 	let opened = await openPlan();
 	let plan = opened.plan;
@@ -26,6 +28,7 @@ export async function headingMemory(
 		},
 		server: () => opened.server,
 		unavailable: () => false,
+		...(options.plannerAway ? { plannerAway: options.plannerAway } : {}),
 		interpret: input =>
 			interpretMessage({
 				...input,
@@ -62,7 +65,7 @@ export async function headingMemory(
 		close() {
 			if (closing) return closing;
 			let stopped = runtime.stop(plan);
-			Chat.cancelQueuedJobs(context, "The document closed.");
+			Chat.cancelQueuedJobs(context, chopinWords("The document closed."));
 			identity.revokeAll();
 			closing = stopped.then(() => Plan.close(plan));
 			room.closing = closing;

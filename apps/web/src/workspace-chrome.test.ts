@@ -3,7 +3,14 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import { DocumentTitleBar } from "./document-title-bar";
-import { UndoRefusedNotice } from "./document-status-notices";
+import {
+	PASTE_TOO_LARGE,
+	PasteTooLargeNotice,
+	SAVING_PAUSED,
+	SavingPausedNotice,
+	UndoRefusedNotice,
+} from "./document-status-notices";
+import { markupText } from "./html-markup.test-fixtures";
 import { workspaceDestinations } from "./workspace-model";
 import { destinationLabel, WorkspaceViewNavigation } from "./workspace-navigation";
 
@@ -71,4 +78,23 @@ test("the title bar keeps its container, slots and the views bar beneath it", ()
 test("the undo refusal names its reason", () => {
 	expect(renderToStaticMarkup(createElement(UndoRefusedNotice, { reason: "others" })))
 		.toContain("Others have edited this since.");
+});
+
+test("the paused notice says why editing stopped, to keep the tab open, that it resumes, and that nothing is lost", () => {
+	let markup = renderToStaticMarkup(createElement(SavingPausedNotice));
+	expect(markup).toContain('role="alert"');
+	expect(markup).toContain("Editing paused");
+	expect(SAVING_PAUSED).toBe(
+		"Your changes can't be saved right now. Keep this tab open: editing resumes on its own once your earlier changes are saved, and nothing you typed is lost.",
+	);
+	expect(markupText(markup)).toContain(SAVING_PAUSED);
+});
+
+test("the paste refusal says why and what to do", () => {
+	let markup = renderToStaticMarkup(createElement(PasteTooLargeNotice));
+	expect(markupText(markup)).toContain("Can't paste");
+	expect(PASTE_TOO_LARGE).toBe(
+		"That's too much to add at once. Add it in smaller parts.",
+	);
+	expect(markupText(markup)).toContain(PASTE_TOO_LARGE);
 });

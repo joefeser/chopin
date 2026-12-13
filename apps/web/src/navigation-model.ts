@@ -12,8 +12,10 @@ export type NavigationRoute =
 	| DocumentRouteIdentitySource
 	| { page: "repositories" }
 	| { page: "repository"; owner: string; repository: string }
-	| { page: "machines" }
+	| { page: "runners"; moved?: true }
 	| { page: "ai-accounts" }
+	| { page: "connected-apps" }
+	| { page: "decisions"; channelId?: string; cardId?: string; past?: true }
 	| { page: "missing" };
 
 export const NAVIGATION_INLINE_MIN = 1198;

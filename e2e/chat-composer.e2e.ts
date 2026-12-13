@@ -262,7 +262,7 @@ test(
 		let input = chatInput(chat);
 		await fillChat(
 			input,
-			"Start now:\n1. `prove-core`: prove it.\n2. `add-tests`: add tests.\n\nNeeds task 1 first:\n3. `rewire`: rewire the handler.\n\nNeed task 3 first:\n4. `table-tests`: check tables.\n5. `secret-test`: check the secret.",
+			"Start now:\n1. `build-core`: build it.\n2. `add-tests`: add tests.\n\nNeeds task 1 first:\n3. `rewire`: rewire the handler.\n\nNeed task 3 first:\n4. `table-tests`: check tables.\n5. `secret-test`: check the secret.",
 		);
 		await input.press("Enter");
 
@@ -320,8 +320,8 @@ test("a rich paste keeps its formatting, and undo restores the replaced native s
 test("copied assistant-ui stylesheet stays off non-document pages and is applied before the first copied element mounts", async ({ baseURL, page, room }) => {
 	await enablePlanner(page);
 	await authenticate(page, "ana", baseURL!);
-	await page.goto("/machines");
-	await expect(page.getByRole("heading", { name: "Machines" })).toBeVisible();
+	await page.goto("/runners");
+	await expect(page.getByRole("heading", { name: "Runners" })).toBeVisible();
 
 	let initialStylesheets = await page.evaluate(() =>
 		[...document.styleSheets].map(sheet => sheet.href ?? "")

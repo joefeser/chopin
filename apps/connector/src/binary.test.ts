@@ -1,6 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compiledChopin } from "./testing/binary";
@@ -29,20 +29,24 @@ async function checkout() {
 }
 
 test.skipIf(!binary)(
-	"the compiled binary says where this machine's agents run: each in its own microVM, or why it can't",
+	"the compiled binary says where this machine's agents run: each in a sandbox of its own, or why it can't",
 	() => {
 		let result = Bun.spawnSync([binary!, "status", "--json"], {
 			env: {
 				...process.env,
-				CHOPIN_CONNECTOR_STATE_DIR: scratch,
+				CHOPIN_HOME: scratch,
 				CHOPIN_URL: "http://127.0.0.1:9",
 			},
 			stdout: "pipe",
 			stderr: "pipe",
 		});
 		expect(result.stderr.toString()).toBe("");
-		// It reads this machine as this process does: the same user, the same hypervisor device.
-		expect(JSON.parse(result.stdout.toString()).sandbox).toEqual(machineReport());
+		// It reads this machine as this process does; a Windows machine's says the OS its tools are for.
+		let report = machineReport();
+		expect(JSON.parse(result.stdout.toString()).sandbox).toEqual({
+			...report,
+			...report.engine === "windows" ? { imageBuild: "disk", guest: "windows" } : {},
+		});
 	},
 );
 
@@ -58,49 +62,56 @@ test.skipIf(!binary)("the compiled binary prints its version", () => {
 	expect(help.exitCode).toBe(0);
 });
 
-test.skipIf(!binary)(
-	"service install uses the server chopin connect saved, and refuses a different CHOPIN_URL",
+// A systemctl and a loginctl on its PATH record what they are asked and stand in for systemd; the
+// real ones are never run, and no user manager is in reach.
+test.skipIf(!binary || process.platform !== "linux")(
+	"the compiled binary asks a person's service manager though their shell says NODE_ENV=test, and refuses it once a test started it",
 	async () => {
-		let directory = await mkdtemp(join(scratch, "state-"));
-		let saved = "https://chopin.example";
-		let install = (url?: string) => {
-			let env: Record<string, string | undefined> = {
-				...process.env,
-				CHOPIN_CONNECTOR_STATE_DIR: directory,
-				CHOPIN_URL: url,
-			};
-			if (!url) delete env.CHOPIN_URL;
-			let result = Bun.spawnSync([binary!, "service", "install"], {
-				env,
+		let home = await mkdtemp(join(scratch, "home-"));
+		let bin = join(home, "bin");
+		await mkdir(bin);
+		let log = join(home, "managers.log");
+		for (let manager of ["systemctl", "loginctl"]) {
+			await writeFile(join(bin, manager), `#!/bin/sh\necho "${manager} $*" >> "${log}"\n`, {
+				mode: 0o755,
+			});
+		}
+		let unit = join(home, ".config", "systemd", "user", "chopin.service");
+		await mkdir(join(unit, ".."), { recursive: true });
+		await writeFile(unit, "[Service]\n");
+		let status = async (env: Record<string, string>) => {
+			await rm(log, { force: true });
+			let result = Bun.spawnSync([binary!, "status", "--json"], {
+				env: {
+					HOME: home,
+					PATH: `${bin}:/usr/bin:/bin`,
+					XDG_CONFIG_HOME: join(home, ".config"),
+					XDG_RUNTIME_DIR: home,
+					CHOPIN_HOME: join(home, "state"),
+					CHOPIN_URL: "http://127.0.0.1:9",
+					...env,
+				},
 				stdout: "pipe",
 				stderr: "pipe",
 			});
-			return { code: result.exitCode, stderr: result.stderr.toString() };
+			return {
+				code: result.exitCode,
+				service: JSON.parse(result.stdout.toString()).service,
+				asked: existsSync(log) ? (await readFile(log, "utf8")).trim().split("\n") : [],
+			};
 		};
-		expect(install()).toEqual({
-			code: 1,
-			stderr: "Run chopin connect once first, then chopin service install.\n",
-		});
-		let settings = { server: saved, checkout: scratch, command: ["agent"], planners: [] };
-		await writeFile(
-			join(directory, "config.json"),
-			JSON.stringify({ connect: { ...settings, plannerCommand: [] } }),
+		let asked = await status({ NODE_ENV: "test" });
+		expect(asked.code).toBe(0);
+		expect(asked.service.state).not.toBe("unknown");
+		expect(asked.asked[0]).toBe(
+			"systemctl --user show chopin.service --property=LoadState,ActiveState,SubState,UnitFileState,MainPID",
 		);
-		expect(install("https://other.example")).toEqual({
-			code: 1,
-			stderr: `CHOPIN_URL is https://other.example, but chopin connect saved ${saved}. Nothing `
-				+ "was installed. Run chopin connect again with the server you want, then chopin "
-				+ "service install.\n",
-		});
-		// With CHOPIN_URL unset, or naming the saved server, install goes on with the saved server
-		// as far as the pairing it checks before touching the service manager.
-		for (let url of [undefined, `${saved}/`]) {
-			expect(install(url)).toEqual({
-				code: 1,
-				stderr: `This machine is not paired with ${saved}. Run \`chopin pair\` first, then `
-					+ "install the service.\n",
-			});
-		}
+		let refused = await status({ NODE_ENV: "production", CHOPIN_TEST_NO_REAL_SERVICE: "1" });
+		expect(refused).toMatchObject({ code: 0, asked: [], service: { state: "unknown" } });
+		expect(refused.service.detail).toStartWith(
+			"chopin doesn't run this machine's service manager under bun test "
+				+ "(CHOPIN_TEST_NO_REAL_SERVICE is set).",
+		);
 	},
 	60_000,
 );
@@ -139,15 +150,29 @@ test.skipIf(!binary)(
 			join(root, "preload.js"),
 			`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran");\n`,
 		);
+		// Paired with the default server, which `status` asks about the machine before anything else.
+		let state = await mkdtemp(join(scratch, "state-"));
+		await writeFile(
+			join(state, "machine.json"),
+			JSON.stringify({
+				servers: {
+					"https://chopin.githubnext.com": {
+						token: `chopin_m_${"T".repeat(43)}`,
+						label: "box",
+						pool: true,
+					},
+				},
+			}),
+			{ mode: 0o600 },
+		);
 		let env: Record<string, string | undefined> = {
 			...process.env,
-			CHOPIN_CONNECTOR_STATE_DIR: await mkdtemp(join(scratch, "state-")),
+			CHOPIN_HOME: state,
 			HTTPS_PROXY: `http://127.0.0.1:${proxy.port}`,
 		};
 		let proxies = ["HTTP_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"];
 		for (let name of ["CHOPIN_URL", "NO_PROXY", "no_proxy", ...proxies]) delete env[name];
-		// `update` asks the server which chopin to install before anything else, wherever it runs.
-		let connector = Bun.spawn([binary!, "update", "--yes"], {
+		let connector = Bun.spawn([binary!, "status"], {
 			cwd: root,
 			env,
 			stdout: "pipe",
@@ -155,9 +180,7 @@ test.skipIf(!binary)(
 		});
 		try {
 			let code = await Promise.race([connector.exited, Bun.sleep(30_000).then(() => "timed out")]);
-			let output = await new Response(connector.stdout).text()
-				+ await new Response(connector.stderr).text();
-			expect(code, output).not.toBe(0);
+			expect(code).not.toBe("timed out");
 			expect(captured).toEqual([]);
 			// It asks the default server first, never the one the checkout's .env names.
 			expect(proxied[0]).toBe("CONNECT chopin.githubnext.com:443 HTTP/1.1");

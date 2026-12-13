@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { INTERNAL } from "@chopin/protocol/plain-words";
 
 import { ChatComposer } from "./composer";
-import { composerModelNotice } from "./model-picker-state";
+import { ACCOUNTS_LOADING, composerModelNotice, LAST_KNOWN_WAITING } from "./model-picker-state";
 
 import type { FileView } from "./attachments/files";
 import type { ChatComposerProps } from "./composer";
@@ -492,4 +492,79 @@ test("a message of only files is sent by the round button, which stops Chopin on
 	let withFile = render({ ...running, files: staged });
 	expect(withFile).toContain('aria-label="Send message"');
 	expect(withFile).not.toContain('aria-label="Stop generating"');
+});
+
+test("where the server runs a pool, the OS chip sits in the bottom row before the model pill, naming the runner's OS", () => {
+	let os = {
+		os: "windows" as const,
+		fixed: false,
+		disabled: false,
+		onChoose: () => {},
+		onNewDocument: () => {},
+	};
+	let markup = render({
+		os,
+		model: { pending: true, name: "Claude Opus 4.5", level: "high" } as never,
+	});
+	let row = markup.slice(markup.indexOf('class="composer-row"'));
+	let left = row.slice(0, row.indexOf('class="composer-actions"'));
+	let chip = left.match(/<button[^>]*class="[^"]*composer-os-chip[^"]*"[^>]*>.*?<\/button>/)![0];
+	expect(chip).toContain('aria-label="Runs on Windows"');
+	expect(chip).toContain(">Windows<");
+	expect(chip).not.toContain("disabled");
+	expect(left.indexOf("composer-os-chip")).toBeLessThan(left.indexOf("composer-model-pill"));
+	expect(render({ os: { ...os, os: "linux" } })).toContain('aria-label="Runs on Linux"');
+	expect(render({ os: { ...os, disabled: true } }).match(/<button[^>]*composer-os-chip[^>]*>/)![0])
+		.toContain('disabled=""');
+	// Fixed from the first message on, it stays where it is, still naming the OS.
+	let fixed =
+		render({ os: { ...os, fixed: true } }).match(/<button[^>]*composer-os-chip[^>]*>/)![0];
+	expect(fixed).toContain('aria-label="Runs on Windows"');
+	expect(fixed).toContain('data-fixed=""');
+	expect(fixed).not.toContain("disabled");
+	// No pool, no chip.
+	expect(render()).not.toContain("composer-os-chip");
+});
+
+test("an accounts model pill with no status keeps a neutral accessible name and tooltip, while noted pills keep their status", () => {
+	let catalog = { models: [{ id: "acme/large", name: "Large" }] };
+	let base = { catalog, choice: undefined, refusal: undefined, choose: () => {} };
+	let quiet = render({
+		model: { ...base, lastKnown: { loading: false, accounts: true } },
+	}).match(/<button[^>]*composer-model-pill[^>]*>/)![0];
+	expect(quiet).toContain('aria-label="Model: Choose a model"');
+	expect(quiet).toContain('title="Model: Choose a model"');
+	expect(quiet).toContain('data-from-accounts=""');
+	expect(quiet).not.toContain("data-last-known");
+	expect(quiet).not.toContain("aria-busy");
+	expect(quiet).not.toContain("undefined");
+
+	let loading = render({
+		model: {
+			...base,
+			lastKnown: { status: ACCOUNTS_LOADING, loading: true, accounts: true },
+		},
+	}).match(/<button[^>]*composer-model-pill[^>]*>/)![0];
+	expect(loading).toContain(
+		'aria-label="Model: Choose a model. These models are from your AI accounts. The machine\'s own list is still loading."',
+	);
+	expect(loading).toContain(
+		'title="Model: Choose a model. These models are from your AI accounts. The machine\'s own list is still loading."',
+	);
+	expect(loading).toContain('data-from-accounts=""');
+	expect(loading).not.toContain("aria-busy");
+
+	let kept = render({
+		model: {
+			...base,
+			lastKnown: { status: LAST_KNOWN_WAITING, loading: false },
+		},
+	}).match(/<button[^>]*composer-model-pill[^>]*>/)![0];
+	expect(kept).toContain(
+		'aria-label="Model: Choose a model. These are the models from last time, until the machine lists its own."',
+	);
+	expect(kept).toContain(
+		'title="Model: Choose a model. These are the models from last time, until the machine lists its own."',
+	);
+	expect(kept).toContain('data-last-known=""');
 });

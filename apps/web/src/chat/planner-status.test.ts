@@ -3,8 +3,6 @@ import { expect, test } from "bun:test";
 import {
 	clockTime,
 	NO_MACHINE,
-	plannerButtonLabel,
-	plannerGlyph,
 	plannerPresence,
 	plannerSentence,
 	plannerStatus,
@@ -24,17 +22,17 @@ test("shows nothing for a healthy Planner, or where the server reports none at a
 	expect(plannerStatus(undefined)).toBeUndefined();
 });
 
-test("says what is happening and where while a Planner starts, naming the viewer's machine plainly", () => {
+test("says the session is starting on a machine, naming none", () => {
 	expect(plannerStatus({ state: "starting", login: "mona" }, "Build box")).toEqual({
 		kind: "starting",
-		text: "Connecting to Build box",
+		text: "Starting on a machine",
 	});
 });
 
 test("a starting Planner is connecting, whichever launch it waits on: no count is carried to a person", () => {
 	expect(
 		plannerStatus({ state: "starting", login: "mona", attempt: 2 }, "Build box"),
-	).toEqual({ kind: "starting", text: "Connecting to Build box" });
+	).toEqual({ kind: "starting", text: "Starting on a machine" });
 	// A machine that cannot start is told by what it tried, not by the launch it waits on.
 	expect(plannerStatus({ ...failing(), attempt: 4 }, "Build box")).toMatchObject({
 		kind: "cant-start",
@@ -50,29 +48,52 @@ test("says nothing while the machine is not known, rather than a name that may b
 	expect(plannerStatus({ state: "none" }, null)).toEqual({ kind: "none", text: NO_MACHINE });
 	expect(plannerStatus({ state: "held", login: "mona", until: AT }, null)).toMatchObject({
 		kind: "held",
-		text: expect.stringMatching(/^@mona's machine stepped away\./),
+		text: expect.stringMatching(/^This session's machine stepped away\./),
 	});
 });
 
-test("names whose machine it is when it is not the viewer's, never the machine itself", () => {
+test("never names whose machine it is", () => {
 	expect(plannerStatus({ state: "starting", login: "mona" })).toEqual({
 		kind: "starting",
-		text: "Connecting to @mona's machine",
+		text: "Starting on a machine",
 	});
+});
+
+test("says a Planner waits its turn in the line, with its place, naming no machine, rather than connecting", () => {
+	expect(plannerStatus({ state: "starting", login: "Chopin pool", machine: "pool", waiting: 2 }))
+		.toEqual({ kind: "starting", text: "Waiting for a machine, 2nd in line" });
+});
+
+test("says plainly that the pool has no machine of the document's OS yet, rather than a place in line", () => {
+	let waiting = { state: "starting", login: "Chopin pool", machine: "pool", waiting: 1 } as const;
+	expect(plannerStatus(waiting, undefined, undefined, 0, "windows")).toEqual({
+		kind: "starting",
+		text: "This server has no Windows machines yet",
+	});
+	// Once a machine of its OS exists, it is a place in line again.
+	expect(plannerStatus(waiting, undefined, undefined, 0)).toEqual({
+		kind: "starting",
+		text: "Waiting for a machine, 1st in line",
+	});
+});
+
+test("never names the pool, nor anyone's machine", () => {
+	expect(plannerStatus({ state: "starting", login: "Chopin pool", machine: "M_1", pool: true }))
+		.toEqual({ kind: "starting", text: "Starting on a machine" });
 });
 
 test("says why a Planner that keeps failing cannot start, and what has been tried", () => {
 	expect(plannerStatus(failing(), "Build box")).toEqual({
 		kind: "cant-start",
 		attempts: 3,
-		title: "Can't connect to Build box",
+		title: "This session can't start",
 		reason: "The checkout's git config sets a credential helper",
 		detail: `Last tried at ${clockTime(AT)}.`,
 		where: "Build box",
 		login: "mona",
 	});
 	expect(plannerStatus(failing(1))).toMatchObject({
-		title: "Can't connect to @mona's machine",
+		title: "This session can't start",
 		detail: `Last tried at ${clockTime(AT)}.`,
 	});
 });
@@ -81,7 +102,7 @@ test("says a machine that has not answered has not, instead of counting launches
 	expect(plannerStatus(failing(0, "It hasn't answered yet"), "Build box")).toEqual({
 		kind: "cant-start",
 		attempts: 0,
-		title: "Can't connect to Build box",
+		title: "This session can't start",
 		reason: "It hasn't answered yet",
 		detail: `Waiting since ${clockTime(AT)}.`,
 		where: "Build box",
@@ -105,43 +126,57 @@ test("keeps the reason exactly as the machine reported it: no trimming, no stop 
 });
 
 test("says when an offline machine was last seen, as a contact's last seen is said", () => {
-	let seen = new Date(Date.now() - 60_000).toISOString();
-	expect(plannerStatus({ state: "disconnected", login: "mona" }, "Build box", seen)).toEqual({
+	// Noon on the viewer's own clock: a minute before is the same day in any time zone, whenever the
+	// test runs.
+	let now = new Date(2026, 11, 3, 12, 0).getTime();
+	let seen = new Date(now - 60_000).toISOString();
+	expect(plannerStatus({ state: "disconnected", login: "mona" }, "Build box", seen, now)).toEqual({
 		kind: "disconnected",
-		text: `Build box is offline. Last seen ${clockTime(seen)}.`,
+		text: `This session's machine is offline, last seen ${clockTime(seen)}.`,
 		where: "Build box",
 		login: "mona",
 		seen: clockTime(seen),
 	});
 	// Another day is said with its date, so a machine away since last week is not read as this morning.
-	let before = new Date(Date.now() - 3 * 86_400_000).toISOString();
-	let text = plannerStatus({ state: "disconnected", login: "mona" }, "Build box", before);
+	let before = new Date(now - 3 * 86_400_000).toISOString();
+	let text = plannerStatus({ state: "disconnected", login: "mona" }, "Build box", before, now);
 	expect(text).toMatchObject({
 		kind: "disconnected",
-		text: expect.stringMatching(/^Build box is offline\. Last seen .+\d.*\.$/),
+		text: expect.stringMatching(/^This session's machine is offline, last seen .+\d.*\.$/),
 	});
 	expect((text as { text: string }).text).not.toBe(
-		`Build box is offline. Last seen ${clockTime(before)}.`,
+		`This session's machine is offline, last seen ${clockTime(before)}.`,
 	);
+	// So is yesterday, though it was only a minute before midnight.
+	let late = new Date(2026, 11, 2, 23, 59).toISOString();
+	let justAfter = new Date(2026, 11, 3, 0, 0, 30).getTime();
+	let yesterday = plannerStatus(
+		{ state: "disconnected", login: "mona" },
+		"Build box",
+		late,
+		justAfter,
+	);
+	expect(yesterday).toMatchObject({ kind: "disconnected", seen: expect.stringMatching(/\d.*\d/) });
+	expect((yesterday as { seen: string }).seen).not.toBe(clockTime(late));
 	// Without a time, the work is still said to be kept.
 	expect(plannerStatus({ state: "disconnected", login: "mona" }, "Build box")).toEqual({
 		kind: "disconnected",
-		text: "Build box is offline. Your work is kept.",
+		text: "This session's machine is offline. Your work is kept.",
 		where: "Build box",
 		login: "mona",
 	});
 });
 
-test("says a disconnected machine is offline and the work is kept, naming it when it is the viewer's", () => {
+test("says a disconnected machine is offline and the work is kept, naming no machine", () => {
 	expect(plannerStatus({ state: "disconnected", login: "mona" }, "Build box")).toEqual({
 		kind: "disconnected",
-		text: "Build box is offline. Your work is kept.",
+		text: "This session's machine is offline. Your work is kept.",
 		where: "Build box",
 		login: "mona",
 	});
 	expect(plannerStatus({ state: "disconnected", login: "mona" })).toEqual({
 		kind: "disconnected",
-		text: "@mona's machine is offline. Your work is kept.",
+		text: "This session's machine is offline. Your work is kept.",
 		where: "@mona's machine",
 		login: "mona",
 	});
@@ -151,50 +186,25 @@ test("says a machine whose holder stepped away, that the work is kept, and until
 	let until = "2026-10-12T19:42:00.000Z";
 	expect(plannerStatus({ state: "held", login: "mona", until }, "Build box")).toEqual({
 		kind: "held",
-		text: `Build box stepped away. Your work is kept until ${clockTime(until)}.`,
+		text: `This session's machine stepped away. Your work is kept until ${clockTime(until)}.`,
 	});
 	expect(plannerStatus({ state: "held", login: "mona", until })).toEqual({
 		kind: "held",
-		text: `@mona's machine stepped away. Your work is kept until ${clockTime(until)}.`,
+		text: `This session's machine stepped away. Your work is kept until ${clockTime(until)}.`,
 	});
 });
 
 test("says that a machine is needed when none is connected", () => {
 	expect(plannerStatus({ state: "none" })).toEqual({ kind: "none", text: NO_MACHINE });
-	expect(NO_MACHINE).toBe("No machine is connected.");
+	expect(NO_MACHINE).toBe("No machine is running this session yet.");
 });
 
 test("tells each state as one sentence, a failure's with its stop", () => {
 	expect(plannerSentence(plannerStatus(failing(), "Build box")!)).toBe(
-		"Can't connect to Build box.",
+		"This session can't start.",
 	);
 	expect(plannerSentence(plannerStatus({ state: "starting", login: "mona" }, "Build box")!)).toBe(
-		"Connecting to Build box",
-	);
-});
-
-test("turns the machine button's dot into a spinner, a warning, a muted grey or no dot, and leaves only a healthy one", () => {
-	let glyph = (planner: Session.PlannerAttachment, machine?: string) =>
-		plannerGlyph(plannerStatus(planner, machine));
-	expect(glyph({ state: "starting", login: "mona" }, "Build box")).toBe("starting");
-	expect(glyph(failing())).toBe("failing");
-	expect(glyph({ state: "disconnected", login: "mona" })).toBe("away");
-	expect(glyph({ state: "held", login: "mona", until: AT })).toBe("away");
-	// No machine connected is no dot, never the machine's own green; only healthy keeps that.
-	expect(glyph({ state: "none" })).toBe("none");
-	expect(glyph({ state: "attached", login: "mona" })).toBeUndefined();
-	expect(plannerGlyph(undefined)).toBeUndefined();
-});
-
-test("adds what is happening to the machine button's name, and leaves a healthy one alone", () => {
-	let label = "Runs on Build box";
-	expect(plannerButtonLabel(label, undefined)).toBe(label);
-	expect(
-		plannerButtonLabel(label, plannerStatus({ state: "starting", login: "mona" }, "Build box")),
-	)
-		.toBe("Runs on Build box. Connecting to Build box");
-	expect(plannerButtonLabel(label, plannerStatus(failing(), "Build box"))).toBe(
-		"Runs on Build box. Can't connect to Build box.",
+		"Starting on a machine",
 	);
 });
 

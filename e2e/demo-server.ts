@@ -8,10 +8,11 @@ import { expect, test as base } from "@playwright/test";
 import { createChannel, registerTestDatabase, seedChannel } from "./database";
 import { e2ePort } from "./ports";
 import { ROOT } from "./servers";
+import { isSafeProcessGroupId, signalProcessGroup } from "../scripts/process-group";
 
 import type { Page } from "@playwright/test";
 
-export const ORIGIN = `http://127.0.0.1:${e2ePort(8791)}`;
+export const ORIGIN = `http://127.0.0.1:${e2ePort("auth")}`;
 
 type DemoServer = {
 	login(page: Page): Promise<void>;
@@ -27,19 +28,18 @@ export const test = base.extend<{ demo: DemoServer; room: string }>({
 		let stop = async () => {
 			let running = child;
 			child = undefined;
-			if (!running || running.exitCode !== null || running.signalCode !== null || !running.pid) {
+			if (
+				!running
+				|| running.exitCode !== null
+				|| running.signalCode !== null
+				|| !isSafeProcessGroupId(running.pid)
+			) {
 				return;
 			}
+			let pid = running.pid;
 			let exit = new Promise<void>(resolve => running.once("close", () => resolve()));
-			let signal = (value: NodeJS.Signals) => {
-				try {
-					process.kill(-running.pid!, value);
-				} catch (error) {
-					if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-				}
-			};
-			signal("SIGTERM");
-			let force = setTimeout(() => signal("SIGKILL"), 2_000);
+			signalProcessGroup(pid, "SIGTERM");
+			let force = setTimeout(() => signalProcessGroup(pid, "SIGKILL"), 2_000);
 			try {
 				await exit;
 			} finally {
@@ -63,7 +63,7 @@ export const test = base.extend<{ demo: DemoServer; room: string }>({
 					DEMO_PERSONAS: enabled ? "on" : "off",
 					APP_ORIGIN: ORIGIN,
 					SERVER_HOST: "127.0.0.1",
-					PORT: String(e2ePort(8791)),
+					PORT: String(e2ePort("auth")),
 					DATABASE_URL: process.env.E2E_DATABASE_URL_3!,
 					GITHUB_APP_SLUG: "chopin-e2e",
 					GITHUB_APP_CLIENT_ID: "e2e",
@@ -124,11 +124,11 @@ export const test = base.extend<{ demo: DemoServer; room: string }>({
 	},
 	room: async ({ demo }, use) => {
 		void demo;
-		registerTestDatabase(e2ePort(8791), process.env.E2E_DATABASE_URL_3!);
+		registerTestDatabase(e2ePort("auth"), process.env.E2E_DATABASE_URL_3!);
 		let room = crypto.randomUUID();
-		await createChannel(e2ePort(8791), room);
+		await createChannel(e2ePort("auth"), room);
 		await seedChannel(
-			e2ePort(8791),
+			e2ePort("auth"),
 			room,
 			"A shared passage for the local demo.\n\nA second paragraph.\n",
 		);

@@ -23,6 +23,50 @@ export function summarize(values: number[]): Summary {
 	};
 }
 
+/**
+ * What hand-over `position` brought back of the Planner links: how long after its release (or its
+ * start) each link resumed, and how many links it closed came back to none. A link resumes after
+ * the hand-over's own steps have ended (`to`), often seconds later, so a hand-over's links are its
+ * until the next hand-over is told, or, for the last, until the run begins stopping (`end`), whose
+ * own closes are none of its. A link is missed when any close of it in the hand-over has no resume
+ * after it there, however it came back from an earlier one.
+ */
+export function plannerReturns(
+	backends: Array<{ closes: Array<{ at: number }>; resumes: Array<{ at: number }> }>,
+	handOvers: Array<{ from: number; to: number; releasedAt?: number }>,
+	position: number,
+	end: number,
+): { resumes: number[]; missed: number } {
+	let { from } = handOvers[position]!;
+	let released = handOvers[position]!.releasedAt ?? from;
+	let until = handOvers[position + 1]?.from ?? end;
+	let resumes: number[] = [];
+	let missed = 0;
+	for (let backend of backends) {
+		// Each close of the link in the hand-over comes back by the first resume after it that no
+		// earlier close took, before the next hand-over: a resume no close of this hand-over's
+		// precedes is not its.
+		let taken = new Set<{ at: number }>();
+		let lost = false;
+		for (let close of backend.closes) {
+			if (close.at < from || close.at >= until) continue;
+			let back = backend.resumes.find(resume =>
+				!taken.has(resume) && resume.at > close.at && resume.at < until
+			);
+			if (!back) {
+				lost = true;
+				continue;
+			}
+			taken.add(back);
+			// One back before the release came back to the old process: it was not lost, but how long the
+			// hand-over took to bring it back says nothing of it.
+			if (back.at >= released) resumes.push(back.at - released);
+		}
+		if (lost) missed++;
+	}
+	return { resumes, missed };
+}
+
 export type CutLog = {
 	/** The phases the old process reported for its cut, in milliseconds. */
 	phases: Record<string, number>;
@@ -314,6 +358,8 @@ export type Measures = {
 	connector: { withdrawn: number };
 	build?: BuildOutcome;
 	api: { calls: number; failures: number };
+	/** How the backends' Planner credentials were renewed (`renewedCredential`), where it was. */
+	credentials?: { renewed: number; retried: number; lapses: number };
 };
 
 /** The release gates of the design's deploy-under-load test, and the budget. */
@@ -402,6 +448,16 @@ export function gates(measures: Measures): Gate[] {
 		measures.api.failures === 0,
 		`${measures.api.calls} calls, ${measures.api.failures} failed`,
 	);
+	// A renewal asked again, as one asked during a hand-over, is fine while the credential it would
+	// replace still opens links; one that ran out first would keep its backend from coming back.
+	if (measures.credentials) {
+		let { renewed, retried, lapses } = measures.credentials;
+		gate(
+			"every Planner credential was renewed before it ran out",
+			lapses === 0,
+			`${renewed} renewed, ${retried} asked again, ${lapses} ran out first`,
+		);
+	}
 	gate(
 		"the machine's Planners were never withdrawn, and no remote Planner missed its window",
 		measures.connector.withdrawn === 0 && handOvers.every(item => item.plannerMisses === 0),

@@ -22,7 +22,10 @@ import { PLANNER_NAME } from "@chopin/protocol/address";
 
 import { resolveChild } from "../chat/children";
 import * as Chat from "../chat/service";
+import { signedOutSince } from "../auth/session";
 
+import type { HostedAuth } from "../auth/routes";
+import type { KeptCaller } from "../chat/service";
 import type { InvokePlanner, InvokePlannerError } from "../mcp";
 import type {
 	Lease,
@@ -32,6 +35,8 @@ import type {
 } from "../storage/model";
 import type { ChannelStore, McpInvocationStore } from "../storage/port";
 import type { PlannerInvocation } from "./hosted";
+import { MAX_WAITING_SYSTEM_INSTRUCTIONS } from "./system-instructions";
+import type { PendingSystemInstructions } from "./system-instructions";
 
 export type InvocationRoute = {
 	channels: Pick<ChannelStore, "get">;
@@ -46,9 +51,21 @@ export type InvocationRoute = {
 	/** The account whose client holds the document's Planner, if one does. */
 	plannerAccount: (rootId: string) => string | undefined;
 	systemTurns: SystemTurns;
+	systemInstructions?: Pick<PendingSystemInstructions, "seen" | "waiting" | "keep">;
 };
 
 export const MAX_SYSTEM_TURNS_PER_HOUR = 10;
+
+/** What a caller refused `system-turn-forbidden` is told: on a child, its parent decides. */
+export const SYSTEM_TURN_FORBIDDEN = "Only the creator of this document, or of its parent for a "
+	+ "child document, or the account whose client holds that document's Planner, can send an "
+	+ 'automatic follow-up. Send it without as: "system" to post it as your own message.';
+
+/** What a caller refused `system-turn-limited` is told: why, and when to send it again. */
+export const SYSTEM_TURNS_LIMITED = "A document and its child documents share their automatic "
+	+ `follow-ups: ${MAX_SYSTEM_TURNS_PER_HOUR} were sent in the last hour, or `
+	+ `${MAX_WAITING_SYSTEM_INSTRUCTIONS} already wait for their sleeping Planner. Send it again `
+	+ "after the hour, or after a work request lets the waiting ones run.";
 const HOUR_MS = 60 * 60_000;
 
 /** When each root's recent system turns were accepted, for its hourly limit. */
@@ -81,6 +98,77 @@ export class SystemTurns {
 	}
 }
 
+export function mayInvokeSystem(
+	creator: string,
+	holder: string | undefined,
+	requester: string,
+): boolean {
+	return requester === creator || requester === holder;
+}
+
+/**
+ * Whether the caller of an instruction kept while a machine started its Planner still stands as
+ * it starts (`KeptCaller`): the very Chopin login it was sent from is signed in, the OAuth grant it
+ * came through still names them, and nothing signed them out everywhere since the call began, by
+ * the sign-out generation read then. `undefined` where that can't be told now: storage doesn't
+ * answer, or storage still keeps that login signed in but this process hasn't opened it, as a login
+ * Key Vault couldn't open yet (`Sessions.restoreSealed`); it is asked about again later.
+ */
+export function keptCallerStands(
+	auth: Pick<HostedAuth, "sessions" | "oauth" | "storage" | "clock">,
+) {
+	/**
+	 * Whether that very login is signed in as storage keeps it: ended where storage has it deleted,
+	 * expired, another person's or signed out of by its browser.
+	 */
+	let stored = async (userId: string, sessionId: string) => {
+		let found = await auth.storage.sessions.get(sessionId, auth.clock());
+		return !!found && found.userId === userId && !found.signedOutAt;
+	};
+	/**
+	 * Whether that very login's browser still reaches it here, read with nothing awaited: signed in
+	 * where it is open here and its browser reaches it (`Sessions.browsing`); ended where it is open
+	 * here only for work resting on it, or signing out; and not to be told where this process hasn't
+	 * opened it, as storage still keeps it signed in.
+	 */
+	let browsing = (sessionId: string) =>
+		auth.sessions.browsing(sessionId) ? true : auth.sessions.isLive(sessionId) ? false : undefined;
+	return async (
+		userId: string,
+		sessionId: string | undefined,
+		caller: KeptCaller,
+	): Promise<boolean | undefined> => {
+		if (sessionId === undefined || !await stored(userId, sessionId)) return false;
+		if (browsing(sessionId) !== true) return browsing(sessionId);
+		if ((await auth.sessions.resolve(sessionId))?.user.id !== userId) {
+			return await stored(userId, sessionId) ? undefined : false;
+		}
+		// Its person's sign-outs everywhere since the call began, and that login as storage keeps it,
+		// once more ...
+		if (await signedOutSince(auth.storage, userId, new Date(caller.asked), caller.generation)) {
+			return false;
+		}
+		if (!await stored(userId, sessionId)) return false;
+		// ... then the grant, the last thing awaited, as a client disconnected meanwhile ends it alone ...
+		let oauth = auth.oauth;
+		if (!oauth || (await oauth.current(caller.grant, oauth.resource))?.user.id !== userId) {
+			return false;
+		}
+		// ... and, with nothing awaited after, whether that login's browser still reaches it here.
+		return browsing(sessionId);
+	};
+}
+
+/**
+ * What a caller is told for `Chat.invoke`'s refusal: a stopping server's `planner-restarting`, which
+ * nothing kept, is `planner-unavailable`, for the caller to send it again.
+ */
+export function refusalOf(
+	answer: NonNullable<Awaited<ReturnType<typeof Chat.invoke>>>,
+): InvokePlannerError {
+	return answer === "planner-restarting" ? "planner-unavailable" : answer;
+}
+
 export async function invokeRouted(
 	route: InvocationRoute,
 	input: PlannerInvocation,
@@ -100,21 +188,43 @@ export async function invokeRouted(
 			focus = { channelId: child.id, title: child.title };
 		}
 		if (
-			input.system && input.user.id !== root.createdBy
-			&& input.user.id !== route.plannerAccount(rootId)
+			input.system && !mayInvokeSystem(root.createdBy, route.plannerAccount(rootId), input.user.id)
 		) {
 			console.warn(`[mcp] @${input.user.login} may not start a system turn on ${rootId}`);
 			return "system-turn-forbidden";
 		}
 		let { context, release } = await route.open(rootId, input);
 		let posted = (entryId: string) => context.chat.entries.some(entry => entry.id === entryId);
+		let pending = async (entryId: string) =>
+			!!input.system && !!await route.systemInstructions?.seen(rootId, entryId);
+		let instruction = {
+			userId: input.user.id,
+			handle: input.user.login,
+			text: input.instruction,
+			...(focus ? { focus } : {}),
+		};
 		let delivery: Chat.InvokedEntry = { entryId: ulid() };
 		let charged = false;
 		let code: InvokePlannerError | undefined;
 		try {
-			let reconciled = await input.keyed?.reconcile(posted);
+			let reconciled = await input.keyed?.reconcile(async entryId =>
+				posted(entryId) || await pending(entryId)
+			);
 			if (reconciled === "idempotency-conflict") code = reconciled;
 			else if (reconciled) delivery = reconciled;
+			if (!code && input.keyed && await pending(delivery.entryId)) {
+				delivery.delivered?.("reached");
+				release();
+				return undefined;
+			}
+			// The same instruction kept without a key, still waiting for the Planner, is this one.
+			if (
+				!code && input.system && !input.keyed
+				&& await route.systemInstructions?.waiting(rootId, instruction)
+			) {
+				release();
+				return undefined;
+			}
 			if (!code && input.system && !posted(delivery.entryId)) {
 				charged = route.systemTurns.take(rootId);
 				if (!charged) {
@@ -123,7 +233,7 @@ export async function invokeRouted(
 				}
 			}
 			// Released once the invoked turn itself ends, even when it waits behind others.
-			code ??= await Chat.invoke(
+			let answer = code ? undefined : await Chat.invoke(
 				context,
 				input.user,
 				input.instruction,
@@ -131,8 +241,38 @@ export async function invokeRouted(
 				focus,
 				release,
 				input.system ? `Automatic follow-up requested by @${input.user.login}.` : undefined,
-				delivery,
+				{
+					...delivery,
+					...(input.orchestrated ? { orchestrated: input.orchestrated } : {}),
+					...(input.keep ? { keep: input.keep } : {}),
+				},
 			);
+			// A server on its way out starts no turn. An automatic follow-up that any other server would
+			// have started now, for a remote Planner, is kept let through, so the server that takes over
+			// delivers it as soon as that Planner can take it: an MCP caller does not ask again. Without
+			// a remote Planner nothing could deliver it later, so it is refused as before.
+			let handedOver = answer === "planner-restarting" && !!context.plannerNotAttached
+				&& !!route.systemInstructions;
+			if (answer && !handedOver) code = refusalOf(answer);
+			if (
+				(code === "planner-not-attached" || handedOver) && input.system && route.systemInstructions
+			) {
+				let kept = await route.systemInstructions.keep(
+					{
+						channelId: rootId,
+						id: delivery.entryId,
+						instruction,
+					},
+					!!input.keyed,
+					handedOver,
+				);
+				if (kept === "kept") {
+					delivery.delivered?.("reached");
+					release();
+					return undefined;
+				}
+				code = kept === "full" ? "system-turn-limited" : "document-unavailable";
+			}
 		} catch (err) {
 			release();
 			if (charged && !posted(delivery.entryId)) route.systemTurns.refund(rootId);
@@ -180,7 +320,7 @@ export type KeyedInvocation = {
 	 * this call makes, or a conflict when the key holds a different request whose entry is posted.
 	 */
 	reconcile(
-		posted: (entryId: string) => boolean,
+		posted: (entryId: string) => boolean | Promise<boolean>,
 	): Promise<Chat.InvokedEntry | "idempotency-conflict">;
 	/** Frees the key: this call was refused, and Chat holds nothing it posted. */
 	unused(): Promise<void>;
@@ -279,7 +419,7 @@ export class IdempotentInvocations {
 		let outcome = await deliver({
 			reconcile: async posted => {
 				if (record.fingerprint !== fingerprint) {
-					if (posted(record.entryId)) return "idempotency-conflict";
+					if (await posted(record.entryId)) return "idempotency-conflict";
 					await this.store.release(lease, record);
 					record = await claim();
 					if (record.invokedAt || record.fingerprint !== fingerprint) {
@@ -299,7 +439,11 @@ export class IdempotentInvocations {
 		if (outcome.kind !== "invoked") return outcome;
 		let reached = await delivered ?? "reached";
 		if (reached === "unread") return { kind: "refused", code: "planner-unavailable" };
-		return this.#record(key, lease, record, reached);
+		let recorded = await this.#record(key, lease, record, reached);
+		// The call that kept it waiting for its machine says so; a repeat answers the document alone.
+		return outcome.waiting && recorded.kind === "invoked"
+			? { ...recorded, waiting: true }
+			: recorded;
 	}
 
 	/**

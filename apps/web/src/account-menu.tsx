@@ -1,6 +1,7 @@
 import {
 	ContrastIcon,
 	KeyboardIcon,
+	LinkIcon,
 	LockIcon,
 	MonitorIcon,
 	MoonIcon,
@@ -26,8 +27,12 @@ export type AccountMenuState = {
 	className: string;
 	closing: boolean;
 	onDismiss: () => void;
+	/** Set where people connect apps with OAuth: Connected apps, a page of the app. */
+	onConnectedApps?: () => void;
 	onShortcuts: () => void;
 	onSignOut: () => void;
+	/** Set where people sign in with GitHub: asks first, then ends every sign-in of the person. */
+	onSignOutEverywhere?: () => void;
 };
 
 export function menuItemTarget(key: string, current: number, count: number): number {
@@ -120,6 +125,12 @@ export function AccountMenu({ id, menu }: { id?: string; menu: AccountMenuState 
 				<LockIcon aria-hidden="true" size={16} />
 				Manage repository access
 			</MenuItem>
+			{menu.onConnectedApps && (
+				<MenuItem density="compact" href="/connected-apps" onClick={menu.onConnectedApps}>
+					<LinkIcon aria-hidden="true" size={16} />
+					Connected apps
+				</MenuItem>
+			)}
 			<MenuItem
 				density="compact"
 				onClick={menu.onShortcuts}
@@ -132,6 +143,12 @@ export function AccountMenu({ id, menu }: { id?: string; menu: AccountMenuState 
 				<SignInIcon aria-hidden="true" className="-scale-x-100" size={16} />
 				Sign out
 			</MenuItem>
+			{menu.onSignOutEverywhere && (
+				<MenuItem density="compact" onClick={menu.onSignOutEverywhere}>
+					<SignInIcon aria-hidden="true" className="-scale-x-100" size={16} />
+					Sign out everywhere…
+				</MenuItem>
+			)}
 		</div>
 	);
 }

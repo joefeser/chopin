@@ -1,4 +1,5 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, test } from "bun:test";
+import { refusalWords } from "@chopin/protocol/reasons";
 
 import {
 	deliveryOf,
@@ -6,10 +7,13 @@ import {
 	FAILED_LABEL,
 	failureOf,
 	keepOutbox,
+	LONG_WAIT_S,
 	MARK_LABEL,
 	nextToSend,
+	ordinal,
 	outboxReducer,
 	passing,
+	queuedLabel,
 	refusalText,
 	refusedByChopin,
 	restoreOutbox,
@@ -121,6 +125,18 @@ describe("the outbox", () => {
 		expect(outbox.map(entry => entry.payload.requestId)).toEqual([uuid(3), uuid(4)]);
 	});
 
+	test("a message the server acknowledged, said before every message Chat holds, is shown in its page", () => {
+		let outbox = build(item(1), item(5), item(9));
+		for (let n of [1, 5]) {
+			outbox = outboxReducer(outbox, { kind: "attempt", id: uuid(n) });
+			outbox = outboxReducer(outbox, { kind: "acknowledge", id: uuid(n) });
+		}
+		// Chat holds only what was said from 1_700_000_004 on: 1 is in an older page, not sending.
+		outbox = outboxReducer(outbox, { kind: "older", before: 1_700_000_004 });
+		expect(outbox.map(entry => entry.payload.requestId)).toEqual([uuid(5), uuid(9)]);
+		expect(outboxReducer(outbox, { kind: "older", before: 1_700_000_004 })).toBe(outbox);
+	});
+
 	test("deleting a message the server refused drops it from the browser, which is all that holds it", () => {
 		let outbox = build(item(1), item(2));
 		outbox = outboxReducer(outbox, { kind: "drop", id: uuid(1) });
@@ -149,10 +165,10 @@ describe("refusals of a send", () => {
 	 *   authorization that expired; no write access.
 	 * - final, `planner-not-attached`: no machine can take it now (none is attached, or its machine
 	 *   is away), and nothing is kept for when one can.
-	 * - final, `planner-busy`: a turn is running and cannot be given a message (its harness takes
-	 *   none mid-run, or it is a background job's).
-	 * - final, `planner-starting`: another person's turn is about to start on a harness that takes no
-	 *   input mid-run, and cannot be given a message.
+	 * - final, `queue-full`: as many messages as a Chat keeps already wait in line for chopin, and
+	 *   this one was not added.
+	 * - final, `planner-busy`, `planner-starting`: what an earlier server answered a message while a
+	 *   turn ran, or waited to start, on a harness taking none mid-run.
 	 * - final, `no-ai-account`: the sender has no AI account chopin can use, or their Copilot access
 	 *   couldn't be checked and they have no key; their AI accounts changing while they were read is
 	 *   `temporarily-unavailable`.
@@ -163,6 +179,7 @@ describe("refusals of a send", () => {
 		"planner-not-attached": "final",
 		"planner-busy": "final",
 		"planner-starting": "final",
+		"queue-full": "final",
 		"no-ai-account": "final",
 		"temporarily-unavailable": "passing",
 	};
@@ -171,6 +188,7 @@ describe("refusals of a send", () => {
 		expect(refusedByChopin("planner-not-attached")).toBe(true);
 		expect(refusedByChopin("planner-busy")).toBe(true);
 		expect(refusedByChopin("planner-starting")).toBe(true);
+		expect(refusedByChopin("queue-full")).toBe(true);
 		expect(refusedByChopin("no-ai-account")).toBe(true);
 		expect(refusedByChopin("temporarily-unavailable")).toBe(false);
 		expect(refusedByChopin(undefined)).toBe(false);
@@ -275,25 +293,35 @@ describe("the words", () => {
 		);
 		expect(refusalText(undefined, "x".repeat(300))).toHaveLength(120);
 		expect(refusalText("planner-not-attached", "anything")).toBe(
-			"No machine is connected to reply.",
+			"No machine is free to reply yet.",
 		);
-		// A machine that is only away says so, and what to do: the message was not kept.
+		// A refusal with its reason is the server's words, which say why, that it wasn't sent, and
+		// what to do: shown as they are, whatever they say. Without a reason it is told plainly.
+		for (
+			let [code, values] of [
+				["no-machine", []],
+				["offline", []],
+				["reconnecting", []],
+				["waiting", [2]],
+				["still-starting", []],
+				["start-stalled", []],
+				["pool-start-paused", []],
+				["runner-moving", []],
+				["turn-unrecorded", []],
+			] as const
+		) {
+			let message = refusalWords(code, ...(values as []));
+			expect({ code, shown: refusalText("planner-not-attached", message, code) }).toEqual({
+				code,
+				shown: message,
+			});
+		}
 		expect(
 			refusalText(
 				"planner-not-attached",
-				"@mona's machine is offline, so this message wasn't sent. Send it again when it's back.",
+				"No machine for this session yet, so this message wasn't sent. Ask whoever runs this Chopin server to add runners.",
 			),
-		).toBe(
-			"@mona's machine is offline, so this message wasn't sent. Send it again when it's back.",
-		);
-		expect(
-			refusalText(
-				"planner-not-attached",
-				"Still connecting to @mona's machine, so this message wasn't sent. Send it again in a moment.",
-			),
-		).toBe(
-			"Still connecting to @mona's machine, so this message wasn't sent. Send it again in a moment.",
-		);
+		).toBe("No machine is free to reply yet.");
 		expect(
 			refusalText(
 				"planner-busy",
@@ -382,5 +410,93 @@ describe("the outbox across a reload", () => {
 		expect(restoreOutbox("room", "ana")).toEqual([]);
 		store.set("chopin:outbox:room:ana", "not json");
 		expect(restoreOutbox("room", "ana")).toEqual([]);
+	});
+});
+
+function time(seconds: number): string {
+	return `t${seconds}`;
+}
+
+function day(seconds: number): string {
+	return `d${seconds}`;
+}
+
+describe("where a message stands in line", () => {
+	it("says Queued and its place in line while it waits, and an edited tag once its words changed", () => {
+		expect(queuedLabel({ rev: 1, position: 2 }, 100, time, day)).toEqual({
+			state: "Queued",
+			detail: "2nd in line",
+			edited: false,
+			spoken: "Queued, second in line",
+		});
+		expect(queuedLabel({ rev: 2, position: 1, edited: 150 }, 100, time, day)).toEqual({
+			state: "Queued",
+			detail: "1st in line",
+			edited: true,
+			spoken: "Queued, first in line, edited",
+		});
+	});
+
+	it("says Sent, starting the machine, while it waits for its session's machine, never a place in line, and when it started once it has", () => {
+		expect(queuedLabel({ rev: 1, position: 1, machine: true }, 100, time, day)).toEqual({
+			state: "Sent",
+			detail: "starting the machine",
+			edited: false,
+			spoken: "Sent, waiting while this session's machine starts",
+		});
+		expect(queuedLabel({ rev: 2, position: 1, machine: true, edited: 150 }, 100, time, day))
+			.toMatchObject({ state: "Sent", detail: "starting the machine", edited: true });
+		expect(queuedLabel({ rev: 3, machine: true, started: 200 }, 100, time, day)).toMatchObject({
+			state: "Started t200",
+		});
+	});
+
+	it("names a place in line as an English ordinal", () => {
+		expect([1, 2, 3, 4, 11, 12, 13, 21, 22, 23, 101, 111].map(ordinal)).toEqual([
+			"1st",
+			"2nd",
+			"3rd",
+			"4th",
+			"11th",
+			"12th",
+			"13th",
+			"21st",
+			"22nd",
+			"23rd",
+			"101st",
+			"111th",
+		]);
+		expect(queuedLabel({ rev: 1, position: 12 }, 100, time, day)?.spoken).toBe(
+			"Queued, 12th in line",
+		);
+	});
+
+	it("says Queued and that access is being checked for a held message", () => {
+		expect(queuedLabel({ rev: 1, position: 1, held: true }, 100, time, day)).toEqual({
+			state: "Queued",
+			detail: "checking access",
+			edited: false,
+			spoken: "Queued, waiting while its sender's access is checked",
+		});
+	});
+
+	it("says when its turn started, and, after waiting longer than a day, when it was sent", () => {
+		expect(queuedLabel({ rev: 3, started: 1_000 }, 100, time, day)).toEqual({
+			state: "Started t1000",
+			edited: false,
+			spoken: "Waited in line, started at t1000",
+		});
+		let sent = 1_000;
+		let started = sent + LONG_WAIT_S + 1;
+		expect(queuedLabel({ rev: 3, started }, sent, time, day)).toEqual({
+			state: `Started t${started}`,
+			detail: `waited since d${sent}`,
+			edited: false,
+			spoken: `Waited in line since d${sent}, started at t${started}`,
+		});
+	});
+
+	it("says nothing of a message that was let go", () => {
+		expect(queuedLabel({ rev: 4 }, 100, time, day)).toBeUndefined();
 	});
 });

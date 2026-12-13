@@ -1,11 +1,17 @@
+import { STOPPED_IN_CHOPIN } from "./build-reasons";
 import { documentPath } from "@chopin/protocol/document-url";
+import { POOL_CHOICE } from "@chopin/protocol/connector";
+import { POOL_OWNER } from "../experiments/connections";
+import { retryLater, storageUnavailable } from "../http/unavailable";
+import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { z } from "zod";
 import { liveSnapshot, reportBuild, requestBuild, runner } from "./builds";
 import { implementationLifecycle } from "./lifecycle";
-import { planningReadiness, reportImplementationLifecycle } from "./plan-graphs";
-import { createBuildStarter, MachineRefused } from "./start-build";
+import { applyPlanState, planningReadiness, reportImplementationLifecycle } from "./plan-graphs";
+import { PLAN_STATE_BUILDING, PLAN_STATE_REASON_MAX, planStateView } from "./plan-state";
+import { createBuildStarter, MachineRefused, POOL_LABEL } from "./start-build";
 import type { DraftBuildStarter } from "./start-build";
-import { exclusive } from "../plan/service";
+import { drain, exclusive } from "../plan/service";
 import { GitHubError } from "../github/client";
 import type { GitHubReferenceSource } from "../github/client";
 import type { PullRequestState } from "./builds";
@@ -14,14 +20,18 @@ import { ownOrigin } from "../auth/config";
 import { implementationConnector } from "./connector";
 import type { Connection, Connections } from "../experiments/connections";
 import type { Source } from "@chopin/experiment";
+import { signOutGeneration } from "../auth/session";
 import type { HostedAuth } from "../auth/routes";
 import type { Plan } from "../plan/service";
+import type { PlanState, PlanStateMarked } from "./plan-state";
 import type { RouteHandler, Router } from "../http/router";
 import type {
 	BuildMachine,
 	BuildRequest,
+	HeldBuild,
 	ImplementationSnapshot,
 	PlanSource,
+	WaitingForPlanner,
 } from "@chopin/protocol/implementation";
 
 type Options = {
@@ -29,38 +39,72 @@ type Options = {
 	connections: Connections;
 	/** Whether an investigation is executing on a connection, in any document. */
 	busy?: (connectionId: string) => Promise<boolean>;
-	/** Opening the snapshot may schedule Planner help; it never contributes a hidden veto. */
-	assess?: (id: string, planRevision: number) => void;
-	/** LIVE_BUILD: builds may queue behind a prototype or another document's build. */
-	liveBuild?: boolean;
 	/** CHOPIN_BUILD_RESUME_MS: how long after a restart a build's machine may come back to it. */
 	resumeMs?: number;
 	/**
-	 * Throws `machine-offline` naming the machine the person chose, `machine-unavailable` when it is
-	 * a teammate's that no longer takes their work, else `no-workspace`.
-	 */
-	refuseOffline?: (owner: string, documentId: string) => Promise<never>;
-	/**
-	 * The live connections that may take the work `owner` asks for on a document: their own, and
-	 * the teammate's shared machine they chose while its owner can push to the repository. Without
-	 * it, only their own.
+	 * Where the work `owner` asks for on a document waits: the line, while some machine could ever
+	 * take it. Without it, their own live connections.
 	 */
 	takers?: (owner: string, repositoryId: string, documentId: string) => Promise<Connection[]>;
-	/** Whether a connection may take `person`'s work on a document now, as `takers` decides. */
-	mayTake?: (connection: Connection, person: string, documentId: string) => Promise<boolean>;
+	/** Whether a connection may take work on a document now, as `takers` decides. */
+	mayTake?: (connection: Connection, documentId: string) => Promise<boolean>;
 	/** The GitHub name and noreply email of a person a launch token was issued for, when known. */
 	identity?: (userId: string) => { name: string; email: string } | undefined;
-	/** Reads the stored machine choices, or throws `machine-choice-unavailable`. */
-	machineChoices?: () => Promise<void>;
 	/**
 	 * The checkout a connection's build of a document starts from: the plan source's commit when
 	 * there is one, checked on GitHub (else `plan-source-unavailable`). Without it, only a checkout
 	 * the connection said it has, at the plan source's commit when there is one.
 	 */
-	sourceFor?: (connection: Connection, documentId: string, plan?: PlanSource) => Promise<Source>;
+	sourceFor?: (
+		connection: Connection,
+		documentId: string,
+		plan?: PlanSource,
+		requester?: string,
+	) => Promise<Source>;
+	/**
+	 * One GitHub read of `owner/name` for a launch, with the App's reader: no machine holds a GitHub
+	 * authorization of its own. Without it, nothing is read.
+	 */
+	launchRead?: <T>(
+		owner: string,
+		name: string,
+		operation: (token: string) => Promise<T>,
+	) => Promise<T | undefined>;
 	/** Starts a Planner task-drafting turn when programmatic `build_plan` needs a current graph. */
 	draftBuild?: DraftBuildStarter;
+	/** Says in the document's Chat why a one-click Build its draft led to didn't start. */
+	refusedNotice?: (channelId: string, text: string) => Promise<void>;
+	/** Whether the document's Planner was asked to check `revision` after its ready plan changed. */
+	planStateChecking?: (channelId: string, revision: number) => boolean;
+	/** A member marked the plan draft or ready: Chat says so. */
+	planStateMarked?: (channelId: string, state: PlanState, about: PlanStateMarked) => void;
+	/**
+	 * Build plan presses kept until their document's Planner runs: the snapshot shows the
+	 * document's, and cancelling the one-click request cancels it.
+	 */
+	holds?: {
+		view(channelId: string): Promise<HeldBuild | undefined>;
+		cancel(channelId: string, login: string): Promise<"cancelled" | "built" | "none">;
+	};
+	/** The pool's line, which a build asked for on the pool waits in. */
+	pool?: {
+		asked(build: BuildRequest, documentId: string): Promise<number | undefined>;
+		waiting(build: BuildRequest, documentId: string): Promise<void>;
+		running(build: BuildRequest, documentId: string): Promise<void>;
+		handBack(build: BuildRequest, documentId: string): Promise<ClassifiedReason | undefined>;
+		admitNow?(): Promise<void>;
+		endCopy(build: BuildRequest, documentId: string): Promise<boolean>;
+		requeue(buildId: string): void;
+		position(id: string): number | undefined;
+		waitingForPlanner?(id: string): WaitingForPlanner | undefined;
+	};
 };
+let planStateSchema = z.object({
+	state: z.enum(["draft", "ready"]),
+	revision: z.number().int().nonnegative(),
+	reason: z.string().trim().min(1).max(PLAN_STATE_REASON_MAX).optional(),
+	idempotencyKey: z.string().min(1).max(128).optional(),
+}).strict();
 let buildSchema = z.object({
 	retryOf: z.string().uuid().optional(),
 	planRevision: z.number().int().nonnegative(),
@@ -101,29 +145,27 @@ async function body<T>(request: Request, schema: z.ZodType<T>): Promise<T> {
 }
 
 /**
- * The state on GitHub of each of `urls` in the build's repository, read with the access of the
- * machine that runs the build. A pull request whose state can't be read is left out: unknown.
+ * The state on GitHub of each of `urls` in the build's repository, read with the App's reader
+ * (`launchRead`). A pull request whose state can't be read is left out: unknown.
  */
 async function pullRequestStates(
 	auth: HostedAuth,
 	build: BuildRequest,
 	urls: readonly string[],
+	launchRead?: Options["launchRead"],
 ): Promise<ReadonlyMap<string, PullRequestState>> {
 	let states = new Map<string, PullRequestState>();
 	let github = auth.github as Partial<GitHubReferenceSource>;
-	let machine = build.machineId ? await auth.storage.machines.get(build.machineId) : undefined;
-	if (!github.pullRequest || !machine) return states;
+	if (!github.pullRequest || !launchRead) return states;
 	let [owner, name] = build.checkout.repository.split("/");
 	let prefix = `https://github.com/${build.checkout.repository}/pull/`.toLowerCase();
 	await Promise.all(urls.map(async url => {
 		let number = Number(url.toLowerCase().startsWith(prefix) ? url.slice(prefix.length) : NaN);
 		if (!owner || !name || !Number.isSafeInteger(number) || number <= 0) return;
 		try {
-			let found = await auth.machines.use(
-				machine!,
-				token => github.pullRequest!(token, owner!, name!, number),
-			);
-			if ("state" in found) states.set(url, found.state);
+			let read = (token: string) => github.pullRequest!(token, owner!, name!, number);
+			let found = await launchRead(owner!, name!, read);
+			if (found && "state" in found) states.set(url, found.state);
 		} catch {
 			// Unknown: the agent checks the pull request itself before it pushes.
 		}
@@ -132,8 +174,8 @@ async function pullRequestStates(
 }
 
 /**
- * A browser build runs on the machine the clicker chose for the document: their own connection for
- * its repository, or a teammate's shared machine whose owner can push there.
+ * A browser build waits in the line every machine takes from, and runs on the machine that takes
+ * it: one of the clicker's own, a pool machine, or someone else's whose owner can push there.
  */
 export function registerImplementationRoutes(router: Router, auth: HostedAuth, options: Options) {
 	let connector = implementationConnector(
@@ -148,7 +190,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			).href;
 		},
 		async id => !!await auth.storage.channels.get(id),
-		options.liveBuild ? options.busy : undefined,
+		options.busy,
 		{
 			...options.resumeMs === undefined ? {} : { resumeMs: options.resumeMs },
 			...options.mayTake ? { mayTake: options.mayTake } : {},
@@ -164,20 +206,34 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 					).href
 				);
 			},
-			pullRequestStates: (build, urls) => pullRequestStates(auth, build, urls),
+			pullRequestStates: (build, urls) => pullRequestStates(auth, build, urls, options.launchRead),
+			workflowEdits: repository =>
+				!!auth.config.workflowRepositories?.has(repository.toLowerCase()),
+			...options.pool ? { pool: options.pool } : {},
+			archived: async id => !!(await auth.storage.channels.get(id))?.archivedAt,
+			modelChoice: async id => {
+				let stored = await auth.storage.plannerModelChoices.get(id);
+				if (!stored || stored.model === undefined && stored.thinkingLevel === undefined) return;
+				return {
+					...(stored.model !== undefined ? { model: stored.model } : {}),
+					...(stored.thinkingLevel !== undefined ? { thinkingLevel: stored.thinkingLevel } : {}),
+				};
+			},
 		},
 	);
+	/** Now on the database's clock, which signing a person out everywhere is stamped on. */
+	let storedNow = async () => auth.storage.now ? await auth.storage.now() : auth.clock();
 	let starter = createBuildStarter({
 		withPlan: options.withPlan,
+		now: storedNow,
+		signOutGeneration: userId => signOutGeneration(auth.storage, userId),
 		connections: options.connections,
 		connector,
-		busy: options.busy,
-		liveBuild: options.liveBuild,
-		refuseOffline: options.refuseOffline,
 		takers: options.takers,
-		machineChoices: options.machineChoices,
 		sourceFor: options.sourceFor,
 		draftBuild: options.draftBuild,
+		refusedNotice: options.refusedNotice,
+		...options.pool ? { pool: options.pool } : {},
 	});
 	let safe = (handler: RouteHandler): RouteHandler => async (request, url, params) => {
 		try {
@@ -188,13 +244,24 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			}
 			if (error instanceof GitHubError) return json({ error: error.message }, error.status);
 			if (error instanceof AdmissionDenied) return json({ error: error.message }, 403);
+			if (storageUnavailable(error)) {
+				return retryLater(json({ error: "storage is unavailable" }, 503));
+			}
 			console.error("chopin: implementation request failed", error);
 			return json({ error: "implementation request failed" }, 500);
 		}
 	};
-	async function browser(request: Request, id: string) {
+	/**
+	 * The browser's signed-in person, the document and their access to its repository. With `timed`,
+	 * also `asked`: now on the database's clock, read once the cookie is known and before the sign-in
+	 * is handed over for the last time, for GitHub, so signing its person out everywhere from then on
+	 * refuses what is asked.
+	 */
+	async function browser(request: Request, id: string, timed = false) {
 		let session = await auth.sessions.authenticate(request);
 		if (!session) throw new GitHubError("authentication required", 401);
+		let asked = timed ? await storedNow() : undefined;
+		let generation = timed ? await signOutGeneration(auth.storage, session.user.id) : undefined;
 		let channel = await auth.storage.channels.get(id);
 		if (!channel || channel.parentChannelId) throw new GitHubError("document not found", 404);
 		let { value: repository } = await auth.sessions.use(
@@ -204,7 +271,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 		if (!repository?.permissions.pull || repository.id !== channel.repositoryId) {
 			throw new GitHubError("document not found", 404);
 		}
-		return { session, channel, repository };
+		return { session, channel, repository, asked, generation };
 	}
 	router.on(
 		"GET",
@@ -212,32 +279,36 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 		safe(async (request, _url, { id }) => {
 			let { session, channel } = await browser(request, id);
 			connector.track(id);
-			// Cheap on purpose: whether one is free is decided when Build is pressed.
-			let localAgent = options.connections.list(channel.repositoryId, session.user.id).length > 0
-				|| options.connections.chosenShared(channel.repositoryId, session.user.id, id).length > 0
-				|| options.connections.favoriteShared(channel.repositoryId, session.user.id, id).length
-					> 0;
 			// Read before the plan lock; the experiment store has its own.
-			let queued = options.liveBuild
-				? await options.withPlan(id, async plan => plan.builds.at(-1))
+			let queued = await options.withPlan(id, async plan => plan.builds.at(-1));
+			let pooled = queued?.state === "queued" && queued.connectionId === POOL_CHOICE
+				? options.pool?.position(queued.id)
 				: undefined;
-			let ahead = queued?.state === "queued"
-					&& options.connections.queued(queued.connectionId).includes(id)
-				? options.connections.assigned(queued.connectionId)
+			let planner = pooled !== undefined
+				? options.pool?.waitingForPlanner?.(queued!.id)
 				: undefined;
-			// The other document shares this repository, so its title is readable here.
-			let aheadTitle = ahead && (await auth.storage.channels.get(ahead))?.title;
-			let waiting = !ahead && queued?.state === "queued"
-				&& !!await options.busy?.(queued.connectionId);
+			let place = pooled !== undefined
+				? { held: false, ahead: pooled - 1, holding: [] as string[] }
+				: queued?.state === "queued"
+				? options.connections.place(queued.connectionId, id)
+				: undefined;
+			let behind = place?.ahead !== undefined ? place : undefined;
+			// Its title only when the other document is in this repository, which the viewer can read:
+			// a machine also runs other repositories' builds.
+			let only = behind?.holding.length === 1 ? behind.holding[0] : undefined;
+			let holder = only ? await auth.storage.channels.get(only) : undefined;
+			let aheadTitle = holder?.repositoryId === channel.repositoryId ? holder.title : undefined;
+			let waiting = !!place?.held && !!await options.busy?.(queued!.connectionId);
+			let held = await options.holds?.view(id);
 			let current = await options.withPlan(id, plan =>
 				exclusive(plan, async () => {
 					let ready = await planningReadiness(plan, plan.revision);
-					if (!channel.archivedAt) options.assess?.(id, plan.revision);
-					let live = liveSnapshot(
-						plan,
-						options.connections.list(channel.repositoryId),
-						session.user.id,
+					let planState = planStateView(
+						plan.planState,
+						plan.revision,
+						!!options.planStateChecking?.(id, plan.revision),
 					);
+					let live = liveSnapshot(plan, session.user.id);
 					let snapshot: ImplementationSnapshot = {
 						revision: plan.persistence.revision,
 						planRevision: plan.revision,
@@ -248,11 +319,22 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 						}),
 						blockers: ready.blockers,
 						buildInvestigations: ready.investigations,
-						localAgent,
 						buildReady: ready.ok,
 						...(waiting ? { waitingForPrototype: true as const } : {}),
-						...(ahead ? { waitingForDocument: aheadTitle ? { title: aheadTitle } : {} } : {}),
+						...(behind
+							? {
+								waitingForDocument: {
+									...(aheadTitle ? { title: aheadTitle } : {}),
+									ahead: behind.ahead!,
+									// In the line it is on no machine yet, so nothing runs ahead of it there.
+									...(pooled === undefined ? { running: behind.holding.length } : {}),
+								},
+							}
+							: {}),
+						...(planner ? { waitingForPlanner: planner } : {}),
 						...(plan.buildRequested ? { buildRequested: { ...plan.buildRequested } } : {}),
+						...(held ? { buildHeld: held } : {}),
+						...(planState ? { planState } : {}),
 						lifecycle: plan.graph
 							? implementationLifecycle({
 								graph: plan.graph,
@@ -276,14 +358,18 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			let builder = current.snapshot.live
 				&& (await auth.storage.users.get(current.snapshot.live.user))?.login;
 			let buildMachines: Record<string, BuildMachine> = {};
+			// One waiting in the line runs on whichever machine takes it, on none yet.
+			let pooledBuild = current.snapshot.build;
+			if (pooledBuild?.connectionId === POOL_CHOICE && pooledBuild.state === "queued") {
+				buildMachines[pooledBuild.id] = { label: POOL_LABEL, service: true, pool: true };
+			}
 			for (let build of current.named) {
 				let machine = await auth.storage.machines.get(build.machineId!);
 				if (!machine) continue;
+				let pool = build.machineOwner === POOL_OWNER;
 				buildMachines[build.id] = {
 					label: machine.label,
-					...(build.machineOwner !== undefined
-						? { owner: (await auth.storage.users.get(build.machineOwner))?.login }
-						: {}),
+					...(pool ? { pool: true as const } : {}),
 					service: build.machineService === true,
 					// Only the starter learns whether their own machine is online.
 					...(build.user === session.user.id
@@ -306,7 +392,9 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			if (!ownOrigin(auth.config, request.headers.get("origin"))) {
 				throw new GitHubError("origin is not allowed", 403);
 			}
-			let { session, channel, repository } = await browser(request, id);
+			// Asked for as of now on the database's clock, before the browser's sign-in is handed over
+			// for the last time: signing its person out everywhere from then on refuses the build.
+			let { session, channel, repository, asked, generation } = await browser(request, id, true);
 			if (!repository.permissions.push && !repository.permissions.admin || channel.archivedAt) {
 				throw new GitHubError("repository write access is required", 403);
 			}
@@ -317,6 +405,8 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 				userId: session.user.id,
 				approvedBy: session.user.login,
 				...input,
+				asked,
+				...(generation === undefined ? {} : { signOutGeneration: generation }),
 			});
 			if (!result.ok) {
 				if (result.machineRefused) {
@@ -327,10 +417,10 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			return json(result.build);
 		}),
 	);
-	// Build the edits since the last build onto its pull requests, on the presser's own agent.
+	// A member marks the plan a draft or ready to build, as on a pull request; ready is the override.
 	router.on(
 		"POST",
-		"/api/channels/:id/implementation/rebuild",
+		"/api/channels/:id/plan-state",
 		safe(async (request, _url, { id }) => {
 			if (!ownOrigin(auth.config, request.headers.get("origin"))) {
 				throw new GitHubError("origin is not allowed", 403);
@@ -339,10 +429,62 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			if (!repository.permissions.push && !repository.permissions.admin || channel.archivedAt) {
 				throw new GitHubError("repository write access is required", 403);
 			}
+			let input = await body(request, planStateSchema);
+			let login = session.user.login;
+			let outcome = await options.withPlan(id, async plan => {
+				await drain(plan);
+				return exclusive(plan, async () => {
+					let previous = plan.planState;
+					let result = await applyPlanState(plan, {
+						state: input.state,
+						revision: input.revision,
+						reason: input.reason
+							?? (input.state === "ready"
+								? `Marked ready by @${login}`
+								: `Converted to draft by @${login}`),
+						by: { kind: "member", id: session.user.id, login },
+						key: input.idempotencyKey ?? `browser:${crypto.randomUUID()}`,
+					});
+					return result.kind === "recorded"
+						? { ...result, previous, view: planStateView(result.state, plan.revision, false)! }
+						: result;
+				});
+			});
+			if (outcome.kind === "stale-revision" || outcome.kind === "revision-conflict") {
+				return json({ error: outcome.kind, revision: outcome.revision }, 409);
+			}
+			if (outcome.kind === "building") {
+				return json({ error: outcome.kind, message: PLAN_STATE_BUILDING }, 409);
+			}
+			if (outcome.kind !== "recorded") throw new GitHubError("plan state was not recorded", 409);
+			if (outcome.changed) {
+				options.planStateMarked?.(id, outcome.state, {
+					...(outcome.previous ? { previous: outcome.previous } : {}),
+					typed: input.reason !== undefined,
+				});
+			}
+			return json({ planState: outcome.view });
+		}),
+	);
+	// Build the edits since the last build onto its pull requests, on the presser's own agent.
+	router.on(
+		"POST",
+		"/api/channels/:id/implementation/rebuild",
+		safe(async (request, _url, { id }) => {
+			if (!ownOrigin(auth.config, request.headers.get("origin"))) {
+				throw new GitHubError("origin is not allowed", 403);
+			}
+			// As a build's: asked for before the browser's sign-in is handed over for the last time.
+			let { session, channel, repository, asked, generation } = await browser(request, id, true);
+			if (!repository.permissions.push && !repository.permissions.admin || channel.archivedAt) {
+				throw new GitHubError("repository write access is required", 403);
+			}
 			let result = await starter.queueExplicitRebuild({
 				documentId: id,
 				repositoryId: channel.repositoryId,
 				userId: session.user.id,
+				asked,
+				...(generation === undefined ? {} : { signOutGeneration: generation }),
 			});
 			if (!result.ok) {
 				if (result.machineRefused) {
@@ -379,10 +521,10 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 					// A human interruption must not publish unfinished work as a delivered live build.
 					await reportBuild(plan, runner(build), build.connectionId, build.id, {
 						state: "failed",
-						error: "Stopped in Chopin.",
+						error: STOPPED_IN_CHOPIN,
 						stoppedBy: session.user.login,
 					});
-					options.connections.release(build.connectionId, id);
+					options.connections.release(id, build.machineId);
 				} catch (error) {
 					if (
 						error instanceof Error && [
@@ -403,9 +545,15 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			if (!ownOrigin(auth.config, request.headers.get("origin"))) {
 				throw new GitHubError("origin is not allowed", 403);
 			}
-			let { channel, repository } = await browser(request, id);
+			let { session, channel, repository } = await browser(request, id);
 			if (!repository.permissions.push && !repository.permissions.admin || channel.archivedAt) {
 				throw new GitHubError("repository write access is required", 403);
+			}
+			// A press kept until the Planner runs is cancelled too, and Chat says who cancelled it; one
+			// whose build already started isn't, and says so.
+			let held = await options.holds?.cancel(id, session.user.login);
+			if (held === "built") {
+				return json({ error: "The build already started. Stop it in Build instead." }, 409);
 			}
 			await options.withPlan(id, async plan => requestBuild(plan, undefined));
 			return json({ accepted: true });
@@ -452,5 +600,5 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			});
 		}),
 	);
-	return { ...connector, startPlanBuild: starter.startPlanBuild };
+	return { ...connector, startPlanBuild: starter.startPlanBuild, waiting: starter.waiting };
 }

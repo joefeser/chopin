@@ -1,18 +1,20 @@
 /**
- * The coding agents the Machines page and the setup guide offer for `chopin connect`, which also
- * names one's install and sign-in commands when its program is missing. Each is checked against
- * its own documentation; the guide's tables come from this list, and a test keeps them the same.
- * Commands are lists of words, so each shell can quote them its own way.
+ * The coding agents the setup guide offers for `chopin connect`, which also names one's install
+ * and sign-in commands when its program is missing. Each is checked against its own documentation;
+ * the guide's tables come from this list, and a test keeps them the same. Commands are lists of
+ * words, so each shell can quote them its own way.
  */
+
+export type InstallStep = string[] | { sh: string; powershell: string };
 
 export interface CodingAgent {
 	id: string;
 	name: string;
 	/**
-	 * Commands that install it globally, so the service finds a stable binary. Every agent here
-	 * installs from npm with the same words on Linux, macOS and Windows.
+	 * Commands that install it globally, so the service finds a stable binary. Plain word lists
+	 * quote per shell; shell-specific lines cover native installers such as curl/sh and irm/iex.
 	 */
-	install: string[][];
+	install: InstallStep[];
 	/** Signs in once on this machine; `afterward` says what to do in a session the command opens. */
 	signIn: { command: string[]; afterward?: string };
 	/**
@@ -21,11 +23,19 @@ export interface CodingAgent {
 	 */
 	node: string;
 	/**
-	 * The npm packages, each at the version this release pins, that its image installs: every agent
-	 * runs in a microVM of its own, from an image built once with these (see the connector's
-	 * `images.ts`), never from an install on the machine itself.
+	 * What its microVM image installs, at the versions this release pins: shown in the agent tables
+	 * and installed with `npm install -g` unless `imageInstall` names custom build commands.
 	 */
 	image: string[];
+	/** Shell commands that install the agent into its microVM image when `npm install -g` alone is not enough. */
+	imageInstall?: string[];
+	/**
+	 * Windows PowerShell commands that install the agent into a Windows machine's tools directory when
+	 * `npm install -g` alone is not enough there.
+	 */
+	imageInstallWindows?: string[];
+	/** Extra executables beyond `acp[0]` that must be present in the built image. */
+	imagePrograms?: string[];
 	/** The ACP command `chopin connect --agent <id>` starts. */
 	acp: string[];
 	/** Words between `acp` and extra arguments given after `--`, when the adapter wants a separator. */
@@ -39,35 +49,6 @@ export interface CodingAgent {
 	unattended: true | { setting: string };
 	docs: string;
 	testedWithChopin: boolean;
-}
-
-/** One value for every system, or one for each of them. */
-export type PerSystem<T> = T | { linux: T; macos: T; windows: T };
-
-/**
- * A setup a deployment offers on the Machines page before the built-in agents, from the server's
- * CHOPIN_SETUP_AGENTS: its install steps (shell lines, shown as they are) and the command that
- * sets up a machine, a template whose `{key}`, `{name}` and `{origin}` are filled in, quoted for
- * the shell. `keyless`, without `{key}`, sets up the computer in front of you; without it the
- * entry is offered only for a server. `default` preselects it for someone who has picked nothing.
- */
-export type SetupAgent = {
-	id: string;
-	name: string;
-	install: PerSystem<string[]>;
-	command: PerSystem<string>;
-	keyless?: PerSystem<string>;
-	default?: boolean;
-};
-
-/** The value of `value` for `system`. */
-export function forSystem<T>(
-	value: PerSystem<T>,
-	system: "linux" | "macos" | "windows",
-): T {
-	return value && typeof value === "object" && !Array.isArray(value) && "linux" in value
-		? value[system]
-		: value as T;
 }
 
 export const AGENTS: readonly CodingAgent[] = [
@@ -87,11 +68,27 @@ export const AGENTS: readonly CodingAgent[] = [
 	},
 	{
 		id: "atomic",
-		node: "24.20",
+		node: "20",
 		name: "Atomic",
-		install: [["npm", "install", "-g", "@bastani/atomic", "@bastani/atomic-acp"]],
+		install: [
+			{
+				sh: "curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh",
+				powershell:
+					"irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 | iex",
+			},
+			["npm", "install", "-g", "@bastani/atomic-acp"],
+		],
 		signIn: { command: ["atomic"], afterward: "sign in with /login, then quit" },
-		image: ["@bastani/atomic@0.10.15", "@bastani/atomic-acp@0.0.18"],
+		image: ["atomic@0.12.9", "@bastani/atomic-acp@0.0.38"],
+		imageInstall: [
+			'curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | ATOMIC_INSTALL_DIR="$npm_config_prefix/atomic" ATOMIC_BIN_DIR="$npm_config_prefix/bin" sh -s -- --ref 0.12.9',
+			'ln -sfn ../atomic/current/atomic "$npm_config_prefix/bin/atomic"',
+			"npm install -g @bastani/atomic-acp@0.0.38",
+		],
+		imageInstallWindows: [
+			"npm install -g '@bastani/atomic@0.12.9' '@bastani/atomic-acp@0.0.38'",
+		],
+		imagePrograms: ["atomic"],
 		acp: ["atomic-acp"],
 		// atomic-acp passes the arguments after its own -- to every Atomic it starts.
 		passthrough: ["--"],

@@ -1,46 +1,97 @@
 import { GitHubClient, GitHubError } from "../github/client";
 import { StorageError } from "../storage/errors";
+import { CredentialKeyUnavailable } from "./sealing";
 import { demoRoster } from "../demo/roster";
 import { Admission, AdmissionDenied } from "./admission";
 import { ownOrigin } from "./config";
-import { OAuthAttempts, Sessions } from "./session";
+import { AuthorizationEnded, OAuthAttempts, Sessions, SignInUnsettled } from "./session";
 import { Machines } from "./machines";
 import { DeviceAuthorization } from "./device";
 import { LocalAuth } from "./local";
 import { LocalCredentials } from "./local-store";
-import { MACHINES_PATH } from "../http/machines-path";
+import { AllowedTeams } from "./teams";
+import { problem } from "../oauth/page";
+import { registerOAuthRoutes } from "../oauth/server";
+import { registerGitHubWebhook } from "./github-webhook";
 
-import type { SetupAgent } from "@chopin/protocol/agents";
+import type { KeyVaultHold } from "./key-vault-hold";
 import type { AuthConfig } from "./config";
-import type { GitHub, GitHubConditional, GitHubTokenGrant } from "../github/client";
+import type { SessionEnd } from "./session";
+import type { GitHubApp } from "../github/app";
+import type { GitHub, GitHubConditional } from "../github/client";
 import type { Router } from "../http/router";
-import type { Lease } from "../storage/model";
+import type { DocumentFetching } from "../oauth/client-document";
+import type { OAuthServer } from "../oauth/server";
+import type { Lease, LoginRest } from "../storage/model";
 import type { StorageAdapter } from "../storage/port";
 
 type Clock = () => Date;
 
 const RETURN_PATH_MAX_LENGTH = 2_048;
 const RESERVED_RETURN_PATHS = ["/api", "/auth", "/ws", "/mcp"];
-/** The OAuth attempt's pairing when it authorizes pairing keys rather than one pairing's machine. */
-const KEY_ATTEMPT = "key";
 
 type Dependencies = {
 	config: AuthConfig;
 	storage: StorageAdapter;
 	github?: GitHub;
 	clock?: Clock;
+	/**
+	 * This process's monotonic clock, in milliseconds, which with `clock` bounds how long a sign-in's
+	 * admission is relied on (`Admission`); `performance.now()` unless a test gives another.
+	 */
+	monotonic?: () => number;
 	agent?: boolean;
-	liveBuild?: boolean;
-	/** CHOPIN_SETUP_AGENTS, told only to a signed-in person. */
-	setupAgents?: SetupAgent[];
 	device?: DeviceAuthorization;
 	credentials?: LocalCredentials;
 	delay?: (ms: number, signal: AbortSignal) => Promise<void>;
-	onSessionRevoked?: (sessionId: string) => Promise<void>;
+	onSessionRevoked?: (sessionId: string, ended?: SessionEnd) => Promise<void>;
+	/**
+	 * A browser signed out of a login while documents' Planner turns (`works`) rested on it: kept for
+	 * them alone; what else rests on the login ends now (`Sessions`' `onSignedOut`).
+	 */
+	onSignedOut?: (sessionId: string, works: readonly string[]) => Promise<void>;
+	/** Whether the turn a rest on a login was written for still runs (`Sessions`' `workRunning`). */
+	workRunning?: (rest: LoginRest) => boolean;
+	/** A person was signed out everywhere (`Sessions`' `onSignedOutEverywhere`). */
+	onSignedOutEverywhere?: (userId: string) => Promise<void>;
+	/** Storage no longer keeps a login this process ended (`Sessions`' `onDeleted`). */
+	onDeleted?: (sessionId: string, ended?: SessionEnd) => void;
+	/** Whether an AI launch is the one a rest's session holds now (`Sessions`' `launchCurrent`). */
+	launchCurrent?: (rest: LoginRest, launchId: string) => boolean;
 	onCredentialsWillRotate?: (sessionId: string, revision: number) => Promise<void>;
-	/** The writer lease this process holds, which revoking a machine is written under. */
+	/** The renewals the process holds while Key Vault doesn't answer (`KeyVaultHold`). */
+	hold?: KeyVaultHold;
+	/**
+	 * The writer lease this process holds, which revoking a machine and binding an allowed team are
+	 * written under.
+	 */
 	lease?: () => Lease;
+	/**
+	 * Whether this process holds the writer lease now: one that doesn't records no refusal, deletes
+	 * no login and revokes nothing at GitHub as a login ends (`Sessions`' `writer`).
+	 */
+	writer?: () => boolean;
+	/** The GitHub App acting as itself, which reads the teams GITHUB_ALLOWED_TEAMS names. */
+	app?: GitHubApp;
 	onMachineRevoked?: (machineId: string) => Promise<void>;
+	/** A person signed in in this process: work that waited for their sign-in can go on. */
+	onSignedIn?: (userId: string) => void;
+	/** A push changed what a repository's bases are made from: see `registerGitHubWebhook`. */
+	onBaseChanged?: (
+		repository: { id: string; owner: string; name: string },
+		head: string,
+	) => Promise<
+		number | undefined
+	>;
+	/**
+	 * GitHub's webhook said a person revoked the App, a refusal found standing at `before`: what was
+	 * minted on their word by then ends, signed in here or not.
+	 */
+	onGitHubRevoked?: (userId: string, before: Date) => void;
+	/** How the authorization server fetches the metadata documents apps name themselves by. */
+	clientDocuments?: DocumentFetching;
+	/** How long OAuth waits on PostgreSQL before it answers 503 (`registerOAuthRoutes`). */
+	oauthStorageDeadlineMs?: number;
 };
 
 export type HostedAuth = {
@@ -48,20 +99,13 @@ export type HostedAuth = {
 	storage: StorageAdapter;
 	github: GitHub;
 	admission: Admission;
+	/** The team each GITHUB_ALLOWED_TEAMS entry admits the members of. */
+	teams?: AllowedTeams;
 	sessions: Sessions;
 	machines: Machines;
-	/**
-	 * Finishes a connector pairing once GitHub authorized a token pair for that machine, returning
-	 * where the browser goes next; holds an authorization for the pairing keys a person mints in
-	 * the browser sign-in that gave it; and drops it once that sign-in ends. Set by the connector
-	 * routes.
-	 */
-	pairings: {
-		complete?: (pairing: string, userId: string, grant: GitHubTokenGrant) => Promise<string>;
-		authorized?: (userId: string, sessionId: string, grant: GitHubTokenGrant) => void;
-		ended?: (sessionId: string) => void;
-	};
 	clock: Clock;
+	/** Chopin's own OAuth authorization server, for `/mcp`; hosted deployments only. */
+	oauth?: OAuthServer;
 };
 
 function headers(): Headers {
@@ -114,13 +158,25 @@ function failure(err: unknown): Response {
 	if (err instanceof GitHubError) {
 		return json({ error: err.message }, err.status);
 	}
-	if (err instanceof StorageError) {
-		return json(
-			{
-				error: err.failure === "unavailable" ? "storage is unavailable" : "session storage failed",
-			},
-			err.failure === "unavailable" ? 503 : 500,
+	// Key Vault can't open a stored sign-in now: it is kept, and works again once Key Vault answers.
+	if (err instanceof CredentialKeyUnavailable) {
+		let response = json(
+			{ error: "Chopin can't open stored sign-ins now. Try again in a moment." },
+			503,
 		);
+		response.headers.set("retry-after", "5");
+		return response;
+	}
+	if (err instanceof StorageError) {
+		let unavailable = err.failure === "unavailable";
+		let response = json(
+			{ error: unavailable ? "storage is unavailable" : "session storage failed" },
+			unavailable ? 503 : 500,
+		);
+		// For now: as when a process past its writer lease can't make a sign-in or a sign-out last,
+		// which the next writer can. Its cookie stays as it was.
+		if (unavailable) response.headers.set("retry-after", "1");
+		return response;
 	}
 	return json({ error: "request failed" }, 500);
 }
@@ -180,7 +236,19 @@ export function registerAuthRoutes(
 	let config = dependencies.config;
 	let storage = dependencies.storage;
 	let github = dependencies.github ?? new GitHubClient();
-	let admission = new Admission(config, github, () => clock().getTime());
+	let teams = new AllowedTeams(config.allowedTeams ?? [], {
+		app: dependencies.app,
+		store: storage.allowedTeams,
+		...(dependencies.lease ? { lease: dependencies.lease } : {}),
+		clock: () => clock().getTime(),
+	});
+	let admission = new Admission(
+		config,
+		github,
+		() => clock().getTime(),
+		teams,
+		dependencies.monotonic,
+	);
 	let secure = new URL(config.origin).protocol === "https:";
 	let local: LocalAuth | undefined;
 	let sessions = new Sessions(storage, secure, clock, {
@@ -189,6 +257,7 @@ export function registerAuthRoutes(
 			origin: config.origin,
 			previousOrigins: config.previousOrigins,
 			clientId: config.clientId,
+			...(config.credentialVault ? { vault: config.credentialVault } : {}),
 		},
 		refresh: refreshToken =>
 			github.refresh({
@@ -197,12 +266,48 @@ export function registerAuthRoutes(
 				refreshToken,
 			}),
 		beforeRefresh: dependencies.onCredentialsWillRotate,
-		// Signing out, expiring, or losing admission all end a sign-in here.
-		onRevoked: async id => {
-			context.pairings.ended?.(id);
+		...(dependencies.hold ? { hold: dependencies.hold } : {}),
+		...(dependencies.writer ? { writer: dependencies.writer } : {}),
+		...(dependencies.lease ? { lease: dependencies.lease } : {}),
+		// An ended login's token is revoked at GitHub, with the App's own credentials, so it can't be
+		// used again wherever a copy of it went.
+		...(github.revokeToken && config.clientSecret && !config.local
+			? {
+				revokeToken: (accessToken: string) =>
+					github.revokeToken!({
+						clientId: config.clientId,
+						clientSecret: config.clientSecret!,
+						accessToken,
+					}),
+			}
+			: {}),
+		// With them too, GitHub is asked whether a person's authorization stands where a login's
+		// refresh token is refused, before every login of theirs ends for it.
+		...(github.checkToken && config.clientSecret && !config.local
+			? {
+				checkToken: (accessToken: string) =>
+					github.checkToken!({
+						clientId: config.clientId,
+						clientSecret: config.clientSecret!,
+						accessToken,
+					}),
+			}
+			: {}),
+		// Signing out, expiring, losing admission or GitHub refusing the authorization all end a
+		// sign-in here.
+		onRevoked: async (id, ended) => {
 			await local?.revoked(id);
-			await dependencies.onSessionRevoked?.(id);
+			await dependencies.onSessionRevoked?.(id, ended);
 		},
+		onSignedOut: async (id, works) => {
+			await dependencies.onSignedOut?.(id, works);
+		},
+		...(dependencies.workRunning ? { workRunning: dependencies.workRunning } : {}),
+		...(dependencies.onSignedOutEverywhere
+			? { onSignedOutEverywhere: dependencies.onSignedOutEverywhere }
+			: {}),
+		...(dependencies.launchCurrent ? { launchCurrent: dependencies.launchCurrent } : {}),
+		...(dependencies.onDeleted ? { onDeleted: dependencies.onDeleted } : {}),
 		persist: config.local
 			? (id, grant, revision) => local!.persist(id, grant, revision)
 			: undefined,
@@ -231,28 +336,9 @@ export function registerAuthRoutes(
 			delay: dependencies.delay,
 		});
 	}
-	let refresh = (refreshToken: string) =>
-		github.refresh({
-			clientId: config.clientId,
-			...(config.clientSecret && !config.local ? { clientSecret: config.clientSecret } : {}),
-			refreshToken,
-		});
-	// AUTH_MODE=local has no client secret to mint a machine its own token pair.
+	// AUTH_MODE=local hands machines nothing for their launches.
 	let machines = new Machines(storage, clock, {
 		key: config.local ? undefined : config.encryptionKey,
-		origin: config.origin,
-		previousOrigins: config.previousOrigins,
-		clientId: config.clientId,
-		refresh,
-		authorize: async (userId, token) => {
-			try {
-				return (await admission.user(token)).id === userId;
-			} catch (err) {
-				if (err instanceof AdmissionDenied) return false;
-				throw err;
-			}
-		},
-		invalidate: token => admission.invalidate(token),
 		...(dependencies.lease ? { lease: dependencies.lease } : {}),
 		...(dependencies.onMachineRevoked ? { revoked: dependencies.onMachineRevoked } : {}),
 	});
@@ -263,9 +349,9 @@ export function registerAuthRoutes(
 		storage,
 		github,
 		admission,
+		teams,
 		sessions,
 		machines,
-		pairings: {},
 		clock,
 	};
 	if (local) {
@@ -326,6 +412,27 @@ export function registerAuthRoutes(
 	}
 
 	if (!local) {
+		context.oauth = registerOAuthRoutes(router, {
+			config,
+			storage,
+			sessions,
+			admission,
+			clock,
+			...(dependencies.clientDocuments ? { clientDocuments: dependencies.clientDocuments } : {}),
+			...(dependencies.oauthStorageDeadlineMs
+				? { storageDeadlineMs: dependencies.oauthStorageDeadlineMs }
+				: {}),
+			signIn: async (path, expectedUser) => {
+				let issued = await attempts.issue(path, expectedUser);
+				let location = github.authorize({
+					clientId: config.clientId,
+					redirectUri,
+					state: issued.state,
+					challenge: issued.challenge,
+				});
+				return redirected(location, 302, [issued.cookie]);
+			},
+		});
 		router.on("GET", "/auth/github", async (_request, url) => {
 			let issued = await attempts.issue(returnPath(url, config.origin));
 			let location = github.authorize({
@@ -336,23 +443,16 @@ export function registerAuthRoutes(
 			});
 			return redirected(location, 302, [issued.cookie]);
 		});
-		// GitHub refresh tokens are single-use, so a paired machine gets its own authorization
-		// rather than a copy of the browser login's. An App the person already authorized returns
-		// at once without asking again. `?key` authorizes the next machine a pairing key pairs.
-		router.on("GET", "/auth/github/connector", async (_request, url) => {
-			let pairing = url.searchParams.has("key") ? KEY_ATTEMPT : parameter(url, "pairing");
-			if (!pairing || pairing !== KEY_ATTEMPT && !/^[0-9a-f-]{36}$/.test(pairing)) {
-				return json({ error: "pairing is missing or invalid" }, 400);
-			}
-			let issued = await attempts.issue(undefined, pairing);
-			let location = github.authorize({
-				clientId: config.clientId,
-				redirectUri,
-				state: issued.state,
-				challenge: issued.challenge,
+		if (config.webhookSecret) {
+			registerGitHubWebhook(router, {
+				secret: config.webhookSecret,
+				storage,
+				sessions,
+				...(dependencies.writer ? { writer: dependencies.writer } : {}),
+				...(dependencies.onGitHubRevoked ? { onRevoked: dependencies.onGitHubRevoked } : {}),
+				...(dependencies.onBaseChanged ? { onBaseChanged: dependencies.onBaseChanged } : {}),
 			});
-			return redirected(location, 302, [issued.cookie]);
-		});
+		}
 	}
 
 	router.on("GET", "/auth/github/install", () =>
@@ -383,41 +483,69 @@ export function registerAuthRoutes(
 				if (!code || !state || !stored || stored.state !== state) {
 					return json({ error: "OAuth state is missing or invalid" }, 400, clear);
 				}
-				let grant = await github.exchange({
-					clientId: config.clientId,
-					clientSecret: config.clientSecret!,
-					redirectUri,
-					code,
-					verifier: stored.verifier,
-				});
-				let profile = await admission.user(grant.accessToken);
-				let now = clock();
-				await storage.users.put({ ...profile, now });
-				if (stored.pairing === KEY_ATTEMPT) {
-					// Held for the account signed in here only, which is the one that mints the key.
-					let session = await sessions.authenticate(request);
-					if (!session) return json({ error: "Sign in to Chopin first." }, 403, clear);
-					if (session.user.id !== profile.id) {
-						return json(
-							{
-								error: `GitHub authorized @${profile.login}, but you are signed in to Chopin as `
-									+ `@${session.user.login}.`,
-							},
+				// A refusal Chopin records from here on may be of the authorization this code gives: as of
+				// now on the clock refusals are ordered by.
+				let exchanging = await sessions.stamp();
+				// Ready to keep what GitHub gives before it is asked: a seal, and a custody record that
+				// stands until the login is stored, or what GitHub gave is revoked.
+				let signIn = await sessions.signingIn();
+				let grant: Awaited<ReturnType<typeof github.exchange>>;
+				try {
+					grant = await github.exchange({
+						clientId: config.clientId,
+						clientSecret: config.clientSecret!,
+						redirectUri,
+						code,
+						verifier: stored.verifier,
+					});
+				} catch (err) {
+					await sessions.signInLost(signIn, { error: err });
+					throw err;
+				}
+				let session: Awaited<ReturnType<Sessions["issue"]>>;
+				let signedIn: string;
+				try {
+					let profile = await admission.user(grant.accessToken);
+					signedIn = profile.id;
+					if (stored.expectedUser && stored.expectedUser !== profile.id) {
+						await sessions.signInLost(signIn, { grant });
+						// Approving an app needs the signed-in person's own GitHub account, not whichever
+						// one this browser's GitHub session holds.
+						let response = problem(
+							`You signed in to GitHub as ${profile.login}`,
+							"Approving the app needs the GitHub account you're signed in to Chopin with. To connect it as "
+								+ `${profile.login} instead, sign out of Chopin, then start again from the app.`,
 							403,
-							clear,
 						);
+						response.headers.append("set-cookie", clear);
+						return response;
 					}
-					let authorized = context.pairings.authorized;
-					if (!authorized) return json({ error: "pairing is unavailable" }, 404, clear);
-					authorized(profile.id, session.session.id, grant);
-					return redirected(`${MACHINES_PATH}?server`, 303, [clear]);
+					let now = clock();
+					await storage.users.put({ ...profile, now });
+					try {
+						session = await sessions.issue(profile.id, grant, exchanging, signIn);
+					} catch (err) {
+						if (!(err instanceof AuthorizationEnded)) throw err;
+						await sessions.signInLost(signIn, { grant });
+						let response = problem(
+							"Sign in again",
+							"GitHub ended the authorization this sign-in used while it was under way, as when "
+								+ "the GitHub App for Chopin is revoked. Sign in again to authorize it anew.",
+							409,
+						);
+						response.headers.append("set-cookie", clear);
+						return response;
+					}
+				} catch (err) {
+					// Not stored: what GitHub gave is revoked, as nothing holds it. Where storage didn't say
+					// whether it kept the login, it isn't.
+					await sessions.signInLost(
+						signIn,
+						err instanceof SignInUnsettled ? { unsettled: true } : { grant },
+					);
+					throw err;
 				}
-				if (stored.pairing) {
-					let complete = context.pairings.complete;
-					if (!complete) return json({ error: "pairing is unavailable" }, 404, clear);
-					return redirected(await complete(stored.pairing, profile.id, grant), 303, [clear]);
-				}
-				let session = await sessions.issue(profile.id, grant);
+				dependencies.onSignedIn?.(signedIn);
 				return redirected(stored.returnPath ?? "/", 303, [clear, session.cookie]);
 			} catch (err) {
 				let response = failure(err);
@@ -447,10 +575,8 @@ export function registerAuthRoutes(
 			let reply = authenticated
 				? json({
 					agent: dependencies.agent ?? true,
-					...(dependencies.liveBuild ? { liveBuild: true } : {}),
 					...(local ? { auth: "local" } : {}),
 					...(config.demoPersonas ? { demo: { actors: demoRoster(config).list() } } : {}),
-					...(dependencies.setupAgents?.length ? { setupAgents: dependencies.setupAgents } : {}),
 					installUrl: "/auth/github/install",
 					user: {
 						id: authenticated.user.id,
@@ -462,8 +588,10 @@ export function registerAuthRoutes(
 				: json({
 					user: null,
 					agent: dependencies.agent ?? true,
-					...(dependencies.liveBuild ? { liveBuild: true } : {}),
 					...(local ? { auth: "local" } : {}),
+					// A sign-in kept from before Chopin ordered GitHub's refusals on one clock, which a
+					// refusal of theirs since may cover: its browser is asked to sign in again.
+					...(sessions.signInAgain(request) ? { signInAgain: "refused-since" } : {}),
 				});
 			if (restoredCookie) reply.headers.append("set-cookie", restoredCookie);
 			if (clearBinding) reply.headers.append("set-cookie", local!.clearBinding);
@@ -546,12 +674,36 @@ export function registerAuthRoutes(
 			return json({ error: "origin is not allowed" }, 403);
 		}
 		try {
+			// Everywhere: every login of the signed-in person ends, and everything resting on them.
+			let url = new URL(request.url);
+			if (url.searchParams.get("everywhere") === "1") {
+				let signedIn = await sessions.authenticate(request);
+				if (!signedIn) return json({ error: "sign in to sign out everywhere" }, 401);
+				// `as` names the person who confirmed it: a browser whose cookie is another account's by
+				// now (another tab signed in as them) signs nobody out. It never chooses whose sign-ins
+				// end, which is the cookie's account alone.
+				let as = url.searchParams.get("as");
+				if (as !== null && as !== signedIn.user.id) {
+					return json(
+						{ error: "this browser is signed in to another account now, so nobody was signed out" },
+						409,
+					);
+				}
+				await sessions.signOutEverywhere(signedIn.user.id);
+				console.info(`[sessions] @${signedIn.user.login} signed out everywhere`);
+			}
+			// The apps this login approved are disconnected first, so a sign-out that has to be asked
+			// again never leaves them behind.
+			let signingOut = context.oauth && await sessions.named(request);
+			if (signingOut) await context.oauth!.signingOut(signingOut);
 			await sessions.revoke(request);
 			await local?.logout(request).catch(() => {});
 			let response = empty(204, sessions.clearCookie());
 			if (local) response.headers.append("set-cookie", local.clearBinding);
 			return response;
 		} catch (err) {
+			// Not signed out yet, as by a process past its writer lease: the cookie stays, and the
+			// browser asks again (Retry-After), which reaches the next writer.
 			return failure(err);
 		}
 	});

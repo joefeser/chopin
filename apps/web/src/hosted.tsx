@@ -6,6 +6,8 @@ import * as Api from "./api";
 import { childCloseAction, childFocusTransition, childHistoryState } from "./child-history";
 import { rememberOriginRect } from "./child-origin";
 import { WorkspaceNotice } from "./workspace-notice";
+import { withEarlyRoom } from "./early-start";
+import { parseDecisionPath } from "./decisions/inbox-path";
 import { NavigationShell } from "./navigation-shell";
 import { PhoneDocumentSkeleton } from "./phone-skeleton";
 import { SidebarTrigger } from "./project-sidebar-chrome";
@@ -24,9 +26,12 @@ let DocumentRouteSwap = lazy(() => {
 	void import("./room-workspace").catch(() => {});
 	return import("./document-route-view");
 });
-// /machines, the person's machines and the pairing confirmation, loads only when visited.
-let MachinesPage = lazy(() => import("./experiments/pairing"));
+// /runners, the server's runners, loads only when visited.
+let RunnersPage = lazy(() => import("./experiments/runners-page"));
 let AiAccountsPage = lazy(() => import("./ai-accounts/page"));
+let ConnectedAppsPage = lazy(() => import("./connected-apps/page"));
+// The Decisions inbox, which loads the Decision card with it.
+let DecisionInboxPage = lazy(() => import("./decisions/inbox-page"));
 // Only a failed load shows it, so it stays out of the first JavaScript a reader downloads.
 let Failure = lazy(() => import("./hosted-failure"));
 
@@ -69,8 +74,10 @@ export type HostedRoute =
 	| DocumentRouteIdentitySource
 	| { page: "repositories" }
 	| { page: "repository"; owner: string; repository: string }
-	| { page: "machines" }
+	| { page: "runners"; moved?: true }
 	| { page: "ai-accounts" }
+	| { page: "connected-apps" }
+	| { page: "decisions"; channelId?: string; cardId?: string; past?: true }
 	| { page: "missing" };
 
 export type ChannelSource = Extract<DocumentRouteIdentitySource, { page: "channel" }>;
@@ -85,10 +92,14 @@ function decoded(value: string): string | undefined {
 
 export function hostedRoute(pathname: string): HostedRoute {
 	if (pathname === "/" || pathname === "") return { page: "repositories" };
-	// The server redirects /connect, the page's former address; a history entry made before still
-	// opens the page.
-	if (/^\/(?:machines|connect)\/?$/.test(pathname)) return { page: "machines" };
+	if (/^\/runners\/?$/.test(pathname)) return { page: "runners" };
+	// The page's former addresses, /machines and before it /connect, open it too, and the address
+	// bar then says /runners (`HostedApp`), so an old link or history entry still finds it.
+	if (/^\/(?:machines|connect)\/?$/.test(pathname)) return { page: "runners", moved: true };
 	if (/^\/ai-accounts\/?$/.test(pathname)) return { page: "ai-accounts" };
+	if (/^\/connected-apps\/?$/.test(pathname)) return { page: "connected-apps" };
+	let decision = parseDecisionPath(pathname);
+	if (decision) return { page: "decisions", ...decision };
 	let child = parseChildDocumentPath(pathname);
 	if (child) return { page: "child", ...child };
 	let document = parseDocumentPath(pathname);
@@ -143,7 +154,14 @@ function Loading({ document, label = "Loading" }: { document?: boolean; label?: 
 }
 
 export function HostedApp(
-	{ agent, user }: { agent: boolean; user: Api.User },
+	{ agent, connectedApps = false, signOutEverywhere = false, user }: {
+		agent: boolean;
+		/** This Chopin lets apps connect to it with OAuth, so a person has Connected apps. */
+		connectedApps?: boolean;
+		/** People sign in with GitHub, so they can end every sign-in of theirs at once. */
+		signOutEverywhere?: boolean;
+		user: Api.User;
+	},
 ) {
 	let [route, setRoute] = useState(() => hostedRoute(location.pathname));
 	let [navigationRevision, setNavigationRevision] = useState(0);
@@ -225,6 +243,11 @@ export function HostedApp(
 		);
 		setRoute(hostedRoute(pathname));
 	}, [childRouteChanged]);
+	// The Runners page opened at a former address says its own.
+	let moved = route.page === "runners" && !!route.moved;
+	useEffect(() => {
+		if (moved) canonicalPath("/runners");
+	}, [canonicalPath, moved]);
 	let beginChildClosing = useCallback((parentId: string, parentPath: string) => {
 		cancelChildFocusFrame();
 		let current = childFocus.current;
@@ -281,6 +304,8 @@ export function HostedApp(
 		[],
 	);
 
+	useEffect(() => withEarlyRoom(early => early.keepEarlyRoom(route)), [route]);
+
 	useEffect(() => {
 		let changed = () => {
 			setNavigationRevision(value => value + 1);
@@ -296,7 +321,11 @@ export function HostedApp(
 	}, [cancelChildFocusFrame, childRouteChanged, moveChildFocus]);
 
 	let workspace: ReactNode;
-	switch (route.page) {
+	// Under local sign-in no app connects with OAuth, so there is no such page.
+	let shown: HostedRoute = route.page === "connected-apps" && !connectedApps
+		? { page: "missing" }
+		: route;
+	switch (shown.page) {
 		case "missing":
 			workspace = (
 				<WorkspaceNotice
@@ -309,10 +338,10 @@ export function HostedApp(
 		case "repositories":
 		case "repository":
 			break;
-		case "machines":
+		case "runners":
 			workspace = (
 				<Suspense fallback={<Loading />}>
-					<MachinesPage />
+					<RunnersPage />
 				</Suspense>
 			);
 			break;
@@ -320,6 +349,20 @@ export function HostedApp(
 			workspace = (
 				<Suspense fallback={<Loading />}>
 					<AiAccountsPage />
+				</Suspense>
+			);
+			break;
+		case "connected-apps":
+			workspace = (
+				<Suspense fallback={<Loading />}>
+					<ConnectedAppsPage />
+				</Suspense>
+			);
+			break;
+		case "decisions":
+			workspace = (
+				<Suspense fallback={<Loading label="Loading decisions…" />}>
+					<DecisionInboxPage route={shown} self={user.login} />
 				</Suspense>
 			);
 			break;
@@ -336,7 +379,7 @@ export function HostedApp(
 						onChildOpen={navigate}
 						onChildClosing={childClosing}
 						onParentRestored={restoreParentFocus}
-						route={route}
+						route={shown}
 						user={user}
 					/>
 				</Suspense>
@@ -345,9 +388,11 @@ export function HostedApp(
 	}
 	return (
 		<NavigationShell
+			connectedApps={connectedApps}
 			navigate={navigate}
 			navigationRevision={navigationRevision}
 			route={route}
+			signOutEverywhere={signOutEverywhere}
 			user={user}
 		>
 			{workspace}

@@ -67,9 +67,9 @@ test("an inactive scripted write aborts the current stream and prevents a headin
 		HEADING,
 	]);
 	try {
-		expect(await h.run()).toEqual({
+		expect<unknown>(await h.run()).toEqual({
 			status: "failed",
-			reason: "Planner tool boundary failure: edit_plan",
+			reason: "Planner tool boundary failure.",
 		});
 		expect(h.driver.tools).toEqual([[...HEADING_TOOL_NAMES]]);
 		expect(h.driver.calls[0]?.toolName).toBe("edit_plan");

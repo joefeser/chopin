@@ -14,10 +14,16 @@ import {
 } from "../../testing/agent-link";
 import { createHumanInput, rejoinInput } from "../atomic/human-input";
 import { createRemoteAdapter } from "./adapter";
-import { PlannerAttachments } from "./attachments";
+import { answerBy, askOnce, PlannerAsks, PlannerAttachments, untilAnswer } from "./attachments";
+import { holdsMachineMay } from "../../testing/machine-may";
 
 import type { DocumentRoom } from "../../agent/tools";
-import type { Lease, PlannerHeldSession, PlannerLinkHold } from "../../storage/model";
+import type {
+	Lease,
+	PlannerHeldSession,
+	PlannerLinkHold,
+	StoredPlannerLinkHold,
+} from "../../storage/model";
 import type { PlannerAttachment, PlannerAttachmentOptions } from "./attachments";
 import type { RemotePlanner } from "./registry";
 import type { AgentAi } from "./endpoint";
@@ -85,7 +91,12 @@ async function deploy(
 	let raw = await rawLink(first.url, MEMBER_TOKEN, offer);
 	raw.send({ type: "attach", version: 1, document: channel.id });
 	await raw.next("attached");
-	let planner: RemotePlanner = { channelId: channel.id, isolated: false };
+	// The machine's owner asked: the session runs on their AI accounts.
+	let planner: RemotePlanner = {
+		channelId: channel.id,
+		isolated: false,
+		payer: () => ({ userId: "U_member", handle: "member" }),
+	};
 	planner.holdInput = () => () => {};
 	planner.humanInput = report => createHumanInput(f.room, report);
 	let sessionId = crypto.randomUUID();
@@ -120,7 +131,7 @@ async function deploy(
 			beforeTakeover?: number;
 			frozen?: (rows: PlannerLinkHold[]) => Promise<void>;
 		} = {},
-		takeover: { failWrites?: boolean; options?: PlannerAttachmentOptions } = {},
+		takeover: { failWrites?: boolean; options?: Partial<PlannerAttachmentOptions> } = {},
 	) {
 		first.attachments.shutdown();
 		let rows = first.attachments.freeze(windowMs);
@@ -137,6 +148,7 @@ async function deploy(
 		let sessions = new Sessions(storage, false, auth.clock, { persistence: LINK_PERSISTENCE });
 		let secondAuth = { ...auth, sessions } as typeof auth;
 		let attachments = new PlannerAttachments(secondAuth, 60_000, {
+			machineMay: holdsMachineMay(secondAuth.storage),
 			store: {
 				put: hold =>
 					takeover.failWrites
@@ -243,7 +255,9 @@ async function returns(
  * it rebuilds what storage still holds, and serves nothing until a test starts it.
  */
 async function afterCrash(d: Awaited<ReturnType<typeof deploy>>) {
-	let attachments = new PlannerAttachments({ ...d.auth }, 60_000, {});
+	let attachments = new PlannerAttachments({ ...d.auth }, 60_000, {
+		machineMay: holdsMachineMay(d.auth.storage),
+	});
 	cleanups.push(() => attachments.close());
 	await attachments.restore(await d.storage.plannerHolds.list());
 	return attachments;
@@ -285,6 +299,43 @@ describe("a remote Planner whose link a cut closed", () => {
 		expect(await next.attachments.confirmed(d.channel.id)).toBe(false);
 		// Nothing about the Planner changes for anyone until the window is over.
 		expect(next.changes).toEqual([]);
+	});
+
+	it("is waited for by each request that joined one ask of it, to that request's own bound", async () => {
+		let d = await deploy();
+		let next = await d.cut();
+		let asks = new PlannerAsks();
+		let started = 0;
+		let request = (ms: number) =>
+			untilAnswer(
+				next.attachments,
+				d.channel.id,
+				signal =>
+					asks.ask(
+						d.channel.id,
+						() =>
+							askOnce(next.attachments, d.channel.id, async () => {}, async () => {
+								started++;
+								return false;
+							}),
+						signal,
+					),
+				answerBy(performance.now(), ms),
+			);
+		let first = request(100);
+		let second = request(10_000);
+		let answered = false;
+		void second.then(() => answered = true);
+		expect(await first).toBe(false);
+		// The first request's bound is over, and its window is still open: the second waits on.
+		await Bun.sleep(100);
+		expect(answered).toBe(false);
+		// Back once its client says what it takes back of its earlier link's work.
+		let client = await returns(d, next);
+		client.send({ type: "resume", sessions: [{ session: d.sessionId, requests: [] }] });
+		await client.next("resumed");
+		expect(await second).toBe(true);
+		expect(started).toBe(0);
 	});
 
 	it("tells the client the window it has", async () => {
@@ -778,6 +829,60 @@ describe("a remote Planner whose link a cut closed", () => {
 		await client.closed;
 	});
 
+	it("lets a request wait inside its window for its client to resume, and attached once it has", async () => {
+		let d = await deploy();
+		let next = await d.cut();
+		let waited = next.attachments.resumed(d.channel.id);
+		let settled = false;
+		void waited.then(() => settled = true);
+		await Bun.sleep(50);
+		expect(settled).toBe(false);
+		await next.browserReturns();
+		let client = await rawLink(next.second.url, MEMBER_TOKEN, OFFER);
+		client.send({ type: "attach", version: 1, document: d.channel.id });
+		await client.next("attached");
+		client.send({ type: "resume", sessions: [{ session: d.sessionId, requests: ["ask-1"] }] });
+		await client.next("resumed");
+		expect(await waited).toBe(true);
+		// Its resume is announced once.
+		expect(next.changes).toEqual([{ state: "attached", login: "member" }]);
+		client.send({ type: "detach" });
+		await client.closed;
+	});
+
+	it("answers a waiting request at once, not attached, when its hold ends inside the window: the owner signs out, a writer resets the Planner, or the document is archived", async () => {
+		for (let ending of ["sign-out", "reset", "archive"] as const) {
+			let d = await deploy();
+			let next = await d.cut();
+			let row = await d.storage.plannerHolds.get(d.channel.id);
+			let waited = next.attachments.resumed(d.channel.id);
+			if (ending === "sign-out") await next.attachments.sessionRevoked(row!.ownerSessionId!);
+			else if (ending === "reset") next.attachments.ownerReset(d.channel.id);
+			else await next.attachments.documentEnded(d.channel.id);
+			let answer = await Promise.race([waited, Bun.sleep(1_000).then(() => "still waiting")]);
+			expect(answer, ending).toBe(false);
+			// Its end is announced once.
+			expect(next.changes, ending).toEqual([{ state: "none" }]);
+		}
+	});
+
+	it("answers a waiting request, not attached, when its process closes inside the window", async () => {
+		let d = await deploy();
+		let next = await d.cut();
+		let waited = next.attachments.resumed(d.channel.id);
+		next.attachments.close();
+		expect(await Promise.race([waited, Bun.sleep(1_000).then(() => "still waiting")])).toBe(false);
+	});
+
+	it("lets a request wait no longer than its window, and not attached when the window runs out with no resume", async () => {
+		let d = await deploy();
+		let next = await d.cut(150);
+		let started = Date.now();
+		expect(await next.attachments.resumed(d.channel.id)).toBe(false);
+		expect(Date.now() - started).toBeLessThan(2_000);
+		expect(next.attachments.reconnecting(d.channel.id)).toBe(false);
+	});
+
 	it("keeps no state at the cut for a hold in its grace period, which the deploy did not cause", async () => {
 		let d = await deploy();
 		d.raw.send({ type: "detach" });
@@ -785,6 +890,195 @@ describe("a remote Planner whose link a cut closed", () => {
 		await until(() => d.first.attachments.status(d.channel.id).state === "held");
 		let rows = d.first.attachments.freeze(WINDOW_MS);
 		expect(rows).toEqual([]);
+	});
+});
+
+describe("the holds a cut left, as the next process restores them", () => {
+	it("are restored together: every hold's document is asked for before any answer is needed", async () => {
+		let { auth } = await linkAuth();
+		let rows: StoredPlannerLinkHold[] = [];
+		for (let index = 0; index < 10; index++) {
+			let channel = await auth.storage.channels.create({
+				id: crypto.randomUUID(),
+				repositoryId: "R_score",
+				repositoryOwner: "octo-org",
+				repositoryName: "score",
+				title: `Document ${index}`,
+				createdBy: "U_member",
+				now: new Date(),
+			});
+			rows.push({
+				channelId: channel.id,
+				userId: "U_member",
+				login: "member",
+				generation: 0,
+				sessions: [],
+				suspendedAt: new Date(),
+				handoverUntil: new Date(Date.now() + 60_000),
+				fencing: 1,
+			});
+		}
+		// No hold's document is answered until every hold's has been asked for, or 100 ms have passed:
+		// one after another, each would be asked for only once the one before was answered.
+		let asked = 0;
+		let everyAsked = Promise.withResolvers<void>();
+		let askedBeforeFirstAnswer: number | undefined;
+		let get = auth.storage.channels.get.bind(auth.storage.channels);
+		auth.storage.channels.get = async (...args: Parameters<typeof get>) => {
+			if (++asked === rows.length) everyAsked.resolve();
+			await Promise.race([everyAsked.promise, Bun.sleep(100)]);
+			askedBeforeFirstAnswer ??= asked;
+			return await get(...args);
+		};
+		let attachments = new PlannerAttachments(auth as never, 60_000, {
+			machineMay: holdsMachineMay(auth.storage),
+		});
+		cleanups.push(() => attachments.close());
+		await attachments.restore(rows);
+		expect(askedBeforeFirstAnswer).toBe(rows.length);
+		for (let row of rows) expect(attachments.reconnecting(row.channelId)).toBe(true);
+	});
+
+	it("take back no hold's window when one can't be judged, not even one judged after the failure", async () => {
+		let { auth } = await linkAuth();
+		let rows: StoredPlannerLinkHold[] = [];
+		for (let index = 0; index < 2; index++) {
+			let channel = await auth.storage.channels.create({
+				id: crypto.randomUUID(),
+				repositoryId: "R_score",
+				repositoryOwner: "octo-org",
+				repositoryName: "score",
+				title: `Document ${index}`,
+				createdBy: "U_member",
+				now: new Date(),
+			});
+			rows.push({
+				channelId: channel.id,
+				userId: "U_member",
+				login: "member",
+				generation: 0,
+				sessions: [],
+				suspendedAt: new Date(),
+				handoverUntil: new Date(Date.now() + 60_000),
+				fencing: 1,
+			});
+		}
+		let [broken, gated] = rows as [StoredPlannerLinkHold, StoredPlannerLinkHold];
+		// The first hold's document can't be read; the second's is read only once the first has failed.
+		let failed = Promise.withResolvers<void>();
+		let get = auth.storage.channels.get.bind(auth.storage.channels);
+		auth.storage.channels.get = async (...args: Parameters<typeof get>) => {
+			if (args[0] === broken.channelId) {
+				failed.resolve();
+				throw new Error("the database is not there");
+			}
+			await failed.promise;
+			await Bun.sleep(20);
+			return await get(...args);
+		};
+		let written: string[] = [];
+		let attachments = new PlannerAttachments(auth as never, 60_000, {
+			machineMay: holdsMachineMay(auth.storage),
+			store: {
+				put: async hold => void written.push(hold.channelId),
+				delete: async () => {},
+			},
+		});
+		cleanups.push(() => attachments.close());
+		await expect(attachments.restore(rows)).rejects.toThrow("the database is not there");
+		// Once the second hold's document has been read, its window, which only this process could
+		// take, is still left for the next.
+		await Bun.sleep(60);
+		expect(written).toEqual([]);
+		expect(attachments.reconnecting(gated.channelId)).toBe(false);
+	});
+
+	it("consumes multiple rebuilt holds' windows in one putMany call, falling back per-row if the batch rejects", async () => {
+		let { auth } = await linkAuth();
+		let now = new Date();
+		let lease = (await auth.storage.leases.acquire("chopin:writer", "test", 60_000))!;
+		let sessionId = crypto.randomUUID();
+		await auth.storage.sessions.create({
+			id: sessionId,
+			userId: "U_member",
+			createdAt: now,
+			expiresAt: new Date(now.getTime() + 3_600_000),
+			credentials: {
+				secretHash: new Uint8Array(32).fill(1),
+				ciphertext: new Uint8Array(64).fill(2),
+				revision: 1,
+			},
+		});
+		let rows: StoredPlannerLinkHold[] = [];
+		for (let i = 0; i < 2; i++) {
+			let id = crypto.randomUUID();
+			await auth.storage.channels.create({
+				id,
+				repositoryId: "R_score",
+				repositoryOwner: "octo-org",
+				repositoryName: "score",
+				title: `Doc ${i}`,
+				createdBy: "U_member",
+				now,
+			});
+			let claimed = await auth.storage.channels.claimAgentOwner(id, sessionId, now);
+			rows.push({
+				channelId: id,
+				userId: "U_member",
+				login: "member",
+				ownerSessionId: sessionId,
+				generation: claimed.generation,
+				sessions: [{ id: `s-${i}`, waiting: ["r-1"], owed: [], stops: [] }],
+				suspendedAt: now,
+				handoverUntil: new Date(now.getTime() + 60_000),
+				fencing: lease.fencing,
+			});
+		}
+
+		// Clean batch consumes both windows in a single putMany call without individual puts.
+		let putManyCalls = 0;
+		let putCalls = 0;
+		let batched = new PlannerAttachments(auth as never, 60_000, {
+			machineMay: holdsMachineMay(auth.storage),
+			store: {
+				put: async hold => {
+					putCalls++;
+					await auth.storage.plannerHolds.put(lease, hold);
+				},
+				putMany: async holds => {
+					putManyCalls++;
+					await auth.storage.plannerHolds.putMany(lease, holds);
+				},
+				delete: async id => void await auth.storage.plannerHolds.delete(lease, id),
+			},
+		});
+		cleanups.push(() => batched.close());
+		await batched.restore(rows);
+		expect(putManyCalls).toBe(1);
+		expect(putCalls).toBe(0);
+		for (let row of rows) {
+			expect((await auth.storage.plannerHolds.get(row.channelId))?.handoverUntil).toBeUndefined();
+		}
+
+		// When putMany rejects, restore falls back per-row so healthy rows still consume their window.
+		let fallbackPuts: string[] = [];
+		let isolated = new PlannerAttachments(auth as never, 60_000, {
+			machineMay: holdsMachineMay(auth.storage),
+			store: {
+				put: async hold => {
+					if (hold.channelId === rows[1]!.channelId) throw new Error("row failed");
+					fallbackPuts.push(hold.channelId);
+					await auth.storage.plannerHolds.put(lease, hold);
+				},
+				putMany: async () => {
+					throw new Error("batch rejected");
+				},
+				delete: async id => void await auth.storage.plannerHolds.delete(lease, id),
+			},
+		});
+		cleanups.push(() => isolated.close());
+		await isolated.restore(rows);
+		expect(fallbackPuts).toEqual([rows[0]!.channelId]);
 	});
 });
 
@@ -813,6 +1107,41 @@ describe("a hold an earlier release wrote with a session it kept only for a work
 		await until(() => next.changes.length > 0);
 		expect(next.attachments.status(d.channel.id)).toMatchObject({ state: "held", login: "member" });
 		expect(next.changes.map(change => change.state)).not.toContain("disconnected");
+	});
+
+	it("announces the end of its window once, as the grace period it starts", async () => {
+		let d = await deploy();
+		let next = await d.cut(150, {
+			frozen: async rows => {
+				rows[0]!.sessions = [RUN_ONLY];
+			},
+		});
+		await until(() => next.changes.length > 0);
+		await Bun.sleep(100);
+		expect(next.changes.map(change => change.state)).toEqual(["held"]);
+	});
+
+	it("is never shown attached once its window has run out, while its end is settled: it is away, and a request is told so", async () => {
+		let d = await deploy();
+		let next = await d.cut(WINDOW_MS, {
+			frozen: async rows => {
+				rows[0]!.sessions = [RUN_ONLY];
+			},
+		});
+		expect(next.attachments.status(d.channel.id)).toMatchObject({ state: "attached" });
+		// The clock says the window ran out; its timer, which settles it, hasn't fired yet.
+		next.at(WINDOW_MS + 1_000);
+		expect(next.attachments.reconnecting(d.channel.id)).toBe(false);
+		expect(next.attachments.status(d.channel.id)).toEqual({
+			state: "disconnected",
+			login: "member",
+		});
+		expect(next.attachments.unavailable(d.channel.id)).toEqual({
+			reason: "offline",
+			message:
+				"This session's machine is offline, so this message wasn't sent. Send it again once it's back.",
+		});
+		expect(await next.attachments.resumed(d.channel.id)).toBe(false);
 	});
 
 	it("keeps beside it only the session whose question its client waits on", async () => {
@@ -920,9 +1249,11 @@ describe("a remote Planner session's AI launch across a cut", () => {
 	/** Launches as Chopin would hand them out, each numbered, and the ids of those ended. */
 	function launches() {
 		let ended: string[] = [];
+		let asked: string[] = [];
 		let count = 0;
 		let ai: AgentAi = {
-			async launch() {
+			async launch(input) {
+				asked.push(input.userId);
 				count++;
 				return {
 					launchId: `launch-${count}`,
@@ -942,16 +1273,19 @@ describe("a remote Planner session's AI launch across a cut", () => {
 			end: launchId => void ended.push(launchId),
 			onChanged: () => () => {},
 		};
-		return { ai, ended };
+		return { ai, ended, asked };
 	}
 
 	it("keeps the launch at the cut, and the client's return replaces it, ending the one it held once the session ends", async () => {
-		let { ai, ended } = launches();
+		let { ai, ended, asked } = launches();
 		let d = await deploy(ASK_CONFIRM, 1, { ai, offer: AI_OFFER });
 		expect(d.start.ai).toMatchObject({ launch: "chopin_launch_1" });
 		let next = await d.cut();
 		let [row] = await d.storage.plannerHolds.list();
-		expect(row!.sessions).toEqual([expect.objectContaining({ aiLaunchId: "launch-1" })]);
+		// The hold names whose AI accounts the launch is for, so the next process renews it for them.
+		expect(row!.sessions).toEqual([
+			expect.objectContaining({ aiLaunchId: "launch-1", aiUserId: "U_member" }),
+		]);
 		expect(ended).toEqual([]);
 
 		await next.browserReturns();
@@ -964,12 +1298,40 @@ describe("a remote Planner session's AI launch across a cut", () => {
 			session: d.sessionId,
 			ai: { launch: "chopin_launch_2" },
 		});
+		expect(asked).toEqual(["U_member", "U_member"]);
 		// The replaced launch stays live a while, for what the client sent on it before it read the new one.
 		await Bun.sleep(50);
 		expect(ended).toEqual([]);
 		client.send({ type: "detach" });
 		await until(() => ended.length === 2);
 		expect([...ended].sort()).toEqual(["launch-1", "launch-2"]);
+	});
+
+	it("ends at the client's return a launch an earlier release's hold kept without naming whose it is, and prepares none for anyone", async () => {
+		let { ai, ended, asked } = launches();
+		let d = await deploy(ASK_CONFIRM, 1, { ai, offer: AI_OFFER });
+		let next = await d.cut(WINDOW_MS, {
+			// An earlier release wrote the hold: it names the launch and nobody's accounts.
+			frozen: async rows => {
+				for (let held of rows[0]!.sessions) delete held.aiUserId;
+			},
+		});
+		let [row] = await d.storage.plannerHolds.list();
+		expect(row!.sessions[0]!.aiUserId).toBeUndefined();
+		await next.browserReturns();
+		let client = await rawLink(next.second.url, MEMBER_TOKEN, AI_OFFER);
+		client.send({ type: "attach", version: 1, document: d.channel.id });
+		await client.next("attached");
+		client.send({ type: "resume", sessions: [{ session: d.sessionId, requests: ["ask-1"] }] });
+		await client.next("resumed");
+		expect(await client.next("ai")).toMatchObject({
+			session: d.sessionId,
+			ai: { providers: [], withheld: [] },
+		});
+		await until(() => ended.length === 1);
+		expect(ended).toEqual(["launch-1"]);
+		expect(asked).toEqual(["U_member"]);
+		client.send({ type: "detach" });
 	});
 
 	it("ends the launch the cut kept when nothing takes the session back", async () => {

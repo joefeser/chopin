@@ -177,6 +177,8 @@ test("the keyboard reaches the theme row in the menu's order and chooses along i
 	await page.keyboard.press("Enter");
 	await expect(page.getByRole("menuitem", { name: "Manage repository access" })).toBeFocused();
 	await page.keyboard.press("ArrowDown");
+	await expect(page.getByRole("menuitem", { name: "Connected apps" })).toBeFocused();
+	await page.keyboard.press("ArrowDown");
 	await expect(page.getByRole("menuitem", { name: "Keyboard shortcuts" })).toBeFocused();
 	// The row is one stop, entered at its chosen segment.
 	await page.keyboard.press("ArrowDown");
@@ -200,7 +202,7 @@ test("the keyboard reaches the theme row in the menu's order and chooses along i
 	// Down leaves the row for the next item; Up comes back to its chosen segment.
 	await page.keyboard.press("ArrowRight");
 	await page.keyboard.press("ArrowDown");
-	await expect(page.getByRole("menuitem", { name: "Sign out" })).toBeFocused();
+	await expect(page.getByRole("menuitem", { name: "Sign out", exact: true })).toBeFocused();
 	await page.keyboard.press("ArrowUp");
 	await expect(segment(page, "Light")).toBeFocused();
 	await page.keyboard.press("ArrowUp");

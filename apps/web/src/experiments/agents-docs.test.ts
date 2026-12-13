@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { AGENTS } from "@chopin/protocol/agents";
-import { agentArguments, SETUP_GUIDE, SETUP_GUIDE_TROUBLESHOOTING } from "./setup-commands";
 
 import type { CodingAgent } from "@chopin/protocol/agents";
 
@@ -19,16 +18,18 @@ function table(head: string[], rows: string[][]): string {
 }
 
 let code = (words: string[]) => `\`${words.join(" ")}\``;
+/** What follows `chopin connect` for an agent: `--agent` and its id. */
+let agentArguments = (agent: CodingAgent) => ["--agent", agent.id];
 let name = (agent: CodingAgent) => `[${agent.name}](${agent.docs})`;
 let tested = (agent: CodingAgent) => agent.testedWithChopin ? "Yes" : "No";
 
-/** What each agent's microVMs install, at the versions this release pins. */
+/** What each agent's sandboxes install, at the versions this release pins. */
 let image = (agent: CodingAgent) => agent.image.map(spec => code([spec])).join(", ");
 
-/** The table docs/chopin-cli.md shows, from the agent list the Machines page uses. */
+/** The table docs/chopin-cli.md shows, from the agent list. */
 function guideTable(): string {
 	return table(
-		["Agent", "In its microVMs", "Connect with", "Runs", "Tested with Chopin"],
+		["Agent", "In its sandboxes", "Connect with", "Runs", "Tested with Chopin"],
 		AGENTS.map(agent => [
 			name(agent),
 			image(agent),
@@ -36,14 +37,6 @@ function guideTable(): string {
 			code([...agent.env, ...agent.acp]),
 			tested(agent),
 		]),
-	);
-}
-
-/** The README's shorter table. */
-function readmeTable(): string {
-	return table(
-		["Agent", "In its microVMs", "Connect with", "Tested with Chopin"],
-		AGENTS.map(agent => [name(agent), image(agent), code(agentArguments(agent)), tested(agent)]),
 	);
 }
 
@@ -56,25 +49,7 @@ async function documented(path: string): Promise<string> {
 	return lines.slice(start, end).join("\n");
 }
 
-// To change a table, change the agent list, then paste the expected table this prints.
+// To change the table, change the agent list, then paste the expected table this prints.
 test("the setup guide's agent table matches the agent list", async () => {
 	expect(await documented("docs/chopin-cli.md")).toBe(guideTable());
-});
-
-test("the README's agent table matches the agent list", async () => {
-	expect(await documented("README.md")).toBe(readmeTable());
-});
-
-/** The anchors GitHub gives a Markdown file's headings: lower case, punctuation gone, dashes. */
-async function anchors(path: string): Promise<string[]> {
-	let text = await readFile(join(ROOT, path), "utf8");
-	return [...text.matchAll(/^#{1,6} (.+)$/gm)].map(([, heading]) =>
-		heading!.trim().toLowerCase().replace(/[^\w\- ]/g, "").replaceAll(" ", "-")
-	);
-}
-
-test("the setup guide section the Machines page links to is a heading in the guide", async () => {
-	let [page, anchor] = SETUP_GUIDE_TROUBLESHOOTING.split("#");
-	expect(page).toBe(SETUP_GUIDE);
-	expect(await anchors("docs/chopin-cli.md")).toContain(anchor!);
 });

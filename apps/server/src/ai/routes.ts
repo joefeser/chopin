@@ -5,8 +5,9 @@ import {
 } from "@chopin/protocol/ai-credentials";
 
 import { ownOrigin } from "../auth/config";
-import { StorageError } from "../storage/errors";
+import { CredentialKeyUnavailable } from "../auth/sealing";
 import { AiCredentialError } from "./credentials";
+import { retryLater, storageUnavailable } from "../http/unavailable";
 
 import type {
 	AiCredentialList,
@@ -41,9 +42,13 @@ function failed(err: unknown): Response {
 	if (err instanceof AiCredentialError) {
 		return json({ error: err.message, ...(err.restart ? { restart: true } : {}) }, err.status);
 	}
-	if (err instanceof StorageError && err.failure === "unavailable") {
-		return json({ error: "storage is unavailable" }, 503);
+	// Key Vault can't open a stored credential now: it is kept, and works again once Key Vault answers.
+	if (err instanceof CredentialKeyUnavailable) {
+		return json({
+			error: "Chopin can't open this account's stored credentials now. Try again in a moment.",
+		}, 503);
 	}
+	if (storageUnavailable(err)) return retryLater(json({ error: "storage is unavailable" }, 503));
 	return json({ error: "request failed" }, 500);
 }
 
@@ -73,24 +78,32 @@ async function connection(request: Request): Promise<ConnectAiCredential | undef
 }
 
 /**
- * The current GitHub token of the person a launch runs for, which Chopin renews: a paired
- * machine's own GitHub authorization when the launch runs on their own machine, else their live
- * browser sign-in.
+ * The current GitHub token of the person a launch runs for, which Chopin renews: their live browser
+ * sign-in, wherever the launch runs, or, for the Planner session's turn still finishing after they
+ * signed out of the browser, the sign-in that very turn rests on (`Sessions.forWork`): only the
+ * launch that turn started with, or the one its session renewed it to (`owner` `session:<id>`), and
+ * only while that turn runs. No machine holds a GitHub authorization of its own.
  */
 export function githubSignIn(auth: HostedAuth) {
 	return async (
-		launch: Pick<AiPlaceholder, "userId" | "machineId">,
+		launch: Pick<AiPlaceholder, "userId" | "channelId" | "owner"> & { launchId?: string },
 	): Promise<string | undefined> => {
-		if (launch.machineId && auth.machines.durable) {
-			let machine = await auth.storage.machines.get(launch.machineId);
-			if (machine && !machine.revokedAt && machine.userId === launch.userId) {
-				let access = await auth.machines.access(machine).catch(() => undefined);
-				if (access) return access.token;
-			}
-		}
-		return (await auth.sessions.forUser(launch.userId))?.access.token;
+		let session = launch.owner?.startsWith(SESSION_OWNER)
+			? launch.owner.slice(SESSION_OWNER.length)
+			: undefined;
+		let login = launch.channelId === undefined || session === undefined
+			? await auth.sessions.forUser(launch.userId)
+			: await auth.sessions.forWork(launch.userId, {
+				document: launch.channelId,
+				session,
+				...(launch.launchId === undefined ? {} : { launch: launch.launchId }),
+			});
+		return login?.access.token;
 	};
 }
+
+/** How a Planner session's AI launch names what it is for (`AiPlaceholder.owner`). */
+const SESSION_OWNER = "session:";
 
 /**
  * The AI credentials a signed-in person connects, and Chopin's credential proxy. The list says

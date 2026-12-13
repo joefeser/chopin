@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 
 import { storedQuestion } from "../apps/server/src/testing/plan";
 import { seedChannelImage } from "./database";
+import { isRemoteImageUrl } from "./decision-markdown-remote";
 import { expect, ready, test } from "./room";
 
 import type { SeedState } from "../apps/server/src/testing/plan";
@@ -209,7 +210,7 @@ test("a Markdown decision reads the same inline in the document and in Decisions
 	let remote: string[] = [];
 	let page = await join("ana", DESKTOP);
 	page.on("request", request => {
-		if (request.url().startsWith("https://images.example.com")) remote.push(request.url());
+		if (isRemoteImageUrl(request.url(), REMOTE)) remote.push(request.url());
 	});
 
 	let inline = card(page, "plan", HEADING);
@@ -277,6 +278,8 @@ test("a Markdown decision reads the same inline in the document and in Decisions
 	await expect(answered.locator(".question-body ul")).toBeHidden();
 	await more.click();
 	await expect(answered.locator(".question-body ul > li")).toHaveCount(2);
+	// A card's diagram is drawn once the pane scrolls it into reach.
+	await answered.locator("[data-question-diagram]").scrollIntoViewIfNeeded();
 	await expect(answered.locator('[data-question-diagram="drawn"] svg')).toBeVisible();
 	await test.info().attach("decision-markdown-answered", {
 		body: await answered.screenshot({ animations: "disabled" }),
@@ -370,7 +373,7 @@ function framing(region: Locator) {
 	});
 }
 
-test("a wide diagram on a card opens fitted to the card, while the document's still scrolls", async ({ join, seed }) => {
+test("a wide diagram opens fitted, on a card as in the document, and shows its actual size on request", async ({ join, seed }) => {
 	test.setTimeout(90_000);
 	let fixture = wide();
 	await seed(fixture.source, fixture.state);
@@ -393,16 +396,14 @@ test("a wide diagram on a card opens fitted to the card, while the document's st
 	await expect(inline.getByRole("button", { name: "Fit diagram to width" })).toBeVisible();
 	await expect.poll(() => framing(drawing)).toEqual({ scrolls: true, inside: false });
 
-	// The same drawing in the document, above the card, still opens at its drawn size.
-	let document = page.locator('[data-document-view="plan"] .plan-diagram').first();
+	// The same drawing in the document, above the card, opens fitted too, whatever the card shows.
+	let view = page.locator('[data-document-view="plan"]');
+	let document = view.locator(".plan-diagram").first();
 	await expect(document.locator("svg")).toBeVisible({ timeout: 15_000 });
 	expect(await document.evaluate(element => element.closest(".question-diagram"))).toBeNull();
-	expect(await framing(document)).toEqual({ scrolls: true, inside: false });
-	await expect(
-		page.locator('[data-document-view="plan"]').getByRole("button", {
-			name: "Fit diagram to width",
-		}),
-	).toHaveCount(2);
+	expect(await framing(document)).toEqual({ scrolls: false, inside: true });
+	await expect(view.getByRole("button", { name: "Actual size" })).toHaveCount(1);
+	await expect(view.getByRole("button", { name: "Fit diagram to width" })).toHaveCount(1);
 });
 
 test("phone: a wide diagram on a card opens fitted and still expands full screen", async ({ join, seed }) => {

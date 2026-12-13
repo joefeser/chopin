@@ -1,12 +1,22 @@
 /**
- * A message sent to the Planner while a turn runs is never held: it is posted at once and given to
- * that turn, which reads it at its next step; or it is refused, saying why.
+ * A message sent to the Planner while a turn runs is never refused for it: it is posted at once and
+ * given to that turn, which reads it at its next step, where the harness takes input mid-run;
+ * otherwise it waits in line, saved with its place, and starts a turn of its own.
  */
-import { expect, spyOn, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { ulid } from "@chopin/dialect";
 
 import * as Chat from "./service";
-import { harness, installJobCleanup, JOB, member, socket, until } from "./job.test-fixtures";
+import { SteerUnsent } from "../harness/turn-errors";
+import {
+	harness,
+	installJobCleanup,
+	JOB,
+	member,
+	reopened,
+	socket,
+	until,
+} from "./job.test-fixtures";
 
 import type { Chat as Wire } from "@chopin/protocol";
 import type { Socket } from "../wire";
@@ -23,9 +33,12 @@ function speaking(handle: string, frames: Frame[] = []): Socket {
 	} as unknown as Socket;
 }
 
-const CANNOT = "chopin can't take messages while it works on this machine. Stop it to ask now.";
-const CANNOT_YET =
-	"chopin is about to answer another message and can't take more while it works on this machine. Send yours again once it has answered.";
+/** The entry a message is saved as, by its request id. */
+function entryOf(h: ReturnType<typeof harness>, request: { requestId: string }): Wire.Entry {
+	let found = h.chat.entries.find(entry => entry.id === request.requestId);
+	if (!found) throw new Error("the message was not saved");
+	return found;
+}
 
 test("a message sent while a turn runs is posted at once and given to that turn, not held", async () => {
 	let h = harness();
@@ -169,11 +182,9 @@ test("a message sent before the turn's first model call is given to it once that
 	await until(() => !h.chat.busy);
 });
 
-test("a harness that takes no input mid-run refuses the message, naming how to ask now, and saves nothing", async () => {
+test("a harness that takes no input mid-run keeps the message in line, saved and acknowledged at once, and starts its own turn when the running one ends", async () => {
 	let h = harness();
 	h.context.steers = undefined;
-	h.context.config.harness = "copilot-sdk";
-	let warned = spyOn(console, "warn").mockImplementation(() => {});
 	let saved = 0;
 	let persist = h.context.persist;
 	await Chat.send(h.context, socket(), member("@chopin draft it"));
@@ -183,34 +194,52 @@ test("a harness that takes no input mid-run refuses the message, naming how to a
 		await persist(chat);
 	};
 	let frames: Frame[] = [];
-	await Chat.send(h.context, speaking("bo", frames), member("@chopin also this"));
-	expect(frames).toEqual([
-		expect.objectContaining({ kind: "session:error", message: CANNOT, code: "planner-busy" }),
-	]);
-	expect(saved).toBe(0);
-	// The log, not the person, names the harness that takes none.
-	expect(warned).toHaveBeenCalledWith(
-		"[chat] refused a message while a turn runs: the copilot-sdk harness takes no input while a turn runs",
+	let ask = member("@chopin also this");
+	await Chat.send(h.context, speaking("bo", frames), ask);
+	expect(frames).toEqual([expect.objectContaining({ kind: "chat:send", id: ask.requestId })]);
+	expect(saved).toBe(1);
+	expect(entryOf(h, ask).queued).toEqual({ rev: 1, position: 1 });
+	let shown = h.frames.filter(frame =>
+		frame.kind === "chat:message" && (frame.entry as Wire.Entry).id === ask.requestId
 	);
-	warned.mockRestore();
-	expect(h.chat.entries.map(entry => entry.text)).toEqual(["draft it"]);
-	expect(h.chat.waiting).toEqual([]);
+	expect((shown.at(-1)!.entry as Wire.Entry).queued).toEqual({ rev: 1, position: 1 });
+	// What its turn needs is the server's alone.
+	expect(shown.at(-1)!.entry).not.toHaveProperty("waits");
 	expect(h.steered).toEqual([]);
-	// Even once the process is stopping and waiting for the running turn to end, a message sent to
-	// that turn is refused with the same words rather than left silent in the browser's outbox.
-	let duringDrain: Frame[] = [];
-	let drainWarned = spyOn(console, "warn").mockImplementation(() => {});
+	expect(h.prompts).toHaveLength(1);
+
+	h.emit("session.idle");
+	await until(() => h.prompts.length === 2);
+	expect(h.prompts[1]).toBe("@bo: also this");
+	// Its turn is bo's own request, and the entry says when it started.
+	expect(h.chat.turn?.handle).toBe("bo");
+	expect(h.chat.activeRequest).toMatchObject({ entryId: ask.requestId, userId: "U_bo" });
+	expect(entryOf(h, ask).queued).toEqual({ rev: 2, started: expect.any(Number) });
+	expect(entryOf(h, ask)).not.toHaveProperty("waits");
+	expect(h.chat.queue).toEqual([]);
+	h.emit("session.idle");
+	await until(() => !h.chat.busy);
+	expect(h.prompts).toHaveLength(2);
+	expect(
+		h.chat.entries.some(entry => entry.author.kind === "system" && /did not read/.test(entry.text)),
+	).toBe(false);
+});
+
+test("a process that is stopping keeps no new message for a turn that cannot take it, and answers nothing, so its browser sends it to the next process", async () => {
+	let h = harness();
+	h.context.steers = undefined;
+	await Chat.send(h.context, socket(), member("@chopin draft it"));
+	await until(() => h.prompts.length === 1);
+	let frames: Frame[] = [];
 	Chat.holdStarts();
 	try {
-		await Chat.send(h.context, speaking("bo", duringDrain), member("@chopin while draining"));
+		await Chat.send(h.context, speaking("bo", frames), member("@chopin while draining"));
 	} finally {
 		Chat.holdStarts(false);
-		drainWarned.mockRestore();
 	}
-	expect(duringDrain).toEqual([
-		expect.objectContaining({ kind: "session:error", message: CANNOT, code: "planner-busy" }),
-	]);
-	expect(saved).toBe(0);
+	expect(frames).toEqual([]);
+	expect(h.chat.entries.map(entry => entry.text)).toEqual(["draft it"]);
+	expect(h.chat.queue).toEqual([]);
 	h.emit("session.idle");
 	await until(() => !h.chat.busy);
 	expect(h.prompts).toHaveLength(1);
@@ -236,7 +265,10 @@ test("a machine that is away refuses the message, even mid-turn, with the connec
 	let h = harness();
 	await Chat.send(h.context, socket(), member("@chopin draft it"));
 	await until(() => h.prompts.length === 1);
-	h.context.plannerNotAttached = async () => "@mona's machine is offline, so it can't reply now.";
+	h.context.plannerNotAttached = async () => ({
+		reason: "no-machine",
+		message: "@mona's machine is offline, so it can't reply now.",
+	});
 	let frames: Frame[] = [];
 	await Chat.send(h.context, speaking("bo", frames), member("@chopin also this"));
 	expect(frames).toEqual([
@@ -272,7 +304,7 @@ async function stoppedTurn(h: ReturnType<typeof harness>) {
 	return { release: () => closing.resolve() };
 }
 
-test("a message sent while a stopped turn winds down is kept at once and starts the next turn, and one sent after it is given to that turn, not held behind it", async () => {
+test("messages sent while a stopped turn winds down wait in line and each starts its own turn, in the order sent", async () => {
 	let h = harness();
 	let stopped = await stoppedTurn(h);
 
@@ -285,61 +317,61 @@ test("a message sent while a stopped turn winds down is kept at once and starts 
 		expect.objectContaining({ kind: "chat:send", id: first.requestId }),
 		expect.objectContaining({ kind: "chat:send", id: second.requestId }),
 	]);
-	expect(h.chat.entries.map(entry => entry.text)).toEqual(
-		expect.arrayContaining(["keep it short", "and name an owner"]),
-	);
+	expect(entryOf(h, first).queued?.position).toBe(1);
+	expect(entryOf(h, second).queued?.position).toBe(2);
 	expect(h.prompts).toHaveLength(1);
 
 	stopped.release();
 	await until(() => h.prompts.length === 2);
 	expect(h.prompts[1]).toBe("@bo: keep it short");
-	await until(() => h.steered.length === 1);
-	expect(h.steered).toEqual(["@cy: and name an owner"]);
 	expect(h.chat.turn?.handle).toBe("bo");
+	// The one behind moved up, and is told so.
+	expect(entryOf(h, second).queued?.position).toBe(1);
+	h.emit("session.idle");
+	await until(() => h.prompts.length === 3);
+	expect(h.prompts[2]).toBe("@cy: and name an owner");
+	expect(h.chat.turn?.handle).toBe("cy");
 	h.emit("session.idle");
 	await until(() => !h.chat.busy);
-	expect(h.prompts).toHaveLength(2);
+	expect(h.steered).toEqual([]);
 	expect(
 		h.chat.entries.some(entry => entry.author.kind === "system" && /did not read/.test(entry.text)),
-	)
-		.toBe(false);
+	).toBe(false);
 });
 
-test("a harness that takes no input mid-run starts the next turn for a message sent while a stopped turn winds down, and refuses the one after it for good, without asking for a Stop that would do nothing", async () => {
+test("a harness that takes no input mid-run starts a turn for each message sent while a stopped turn winds down, never refusing the second", async () => {
 	let h = harness();
 	h.context.steers = undefined;
-	h.context.config.harness = "copilot-sdk";
-	let warned = spyOn(console, "warn").mockImplementation(() => {});
 	let stopped = await stoppedTurn(h);
 
 	let frames: Frame[] = [];
 	let first = member("@chopin keep it short");
+	let second = member("@chopin and name an owner");
 	await Chat.send(h.context, speaking("bo", frames), first);
-	await Chat.send(h.context, speaking("cy", frames), member("@chopin and name an owner"));
+	await Chat.send(h.context, speaking("cy", frames), second);
 	expect(frames).toEqual([
 		expect.objectContaining({ kind: "chat:send", id: first.requestId }),
-		expect.objectContaining({
-			kind: "session:error",
-			message: CANNOT_YET,
-			code: "planner-starting",
-		}),
+		expect.objectContaining({ kind: "chat:send", id: second.requestId }),
 	]);
-	warned.mockRestore();
-	expect(h.chat.entries.map(entry => entry.text)).not.toContain("and name an owner");
 
 	stopped.release();
 	await until(() => h.prompts.length === 2);
 	expect(h.prompts[1]).toBe("@bo: keep it short");
 	h.emit("session.idle");
+	await until(() => h.prompts.length === 3);
+	expect(h.prompts[2]).toBe("@cy: and name an owner");
+	h.emit("session.idle");
 	await until(() => !h.chat.busy);
 	expect(h.steered).toEqual([]);
 });
 
-test("a message kept while a stopped turn winds down, and one given after it, are said to be unread when the process stops before their turn starts, and a send after that is not kept", async () => {
+test("messages waiting in line when the process stops are kept with the transcript, unread by nobody, and the next process starts them in order", async () => {
 	let h = harness();
 	let stopped = await stoppedTurn(h);
-	await Chat.send(h.context, speaking("bo"), member("@chopin keep it short"));
-	await Chat.send(h.context, speaking("cy"), member("@chopin and name an owner"));
+	let first = member("@chopin keep it short");
+	let second = member("@chopin and name an owner");
+	await Chat.send(h.context, speaking("bo"), first);
+	await Chat.send(h.context, speaking("cy"), second);
 
 	let frames: Frame[] = [];
 	Chat.holdStarts();
@@ -347,21 +379,30 @@ test("a message kept while a stopped turn winds down, and one given after it, ar
 		await Chat.send(h.context, speaking("di", frames), member("@chopin during shutdown"));
 		expect(frames).toEqual([]);
 		stopped.release();
-		await until(() => !h.chat.busy && !h.chat.preempting);
+		await until(() => !h.chat.busy);
 		await Chat.settled(h.chat);
 	} finally {
 		Chat.holdStarts(false);
 	}
 	expect(h.prompts).toHaveLength(1);
-	expect(h.steered).toEqual([]);
 	expect(h.chat.entries.map(entry => entry.text)).not.toContain("during shutdown");
-	expect(
-		h.chat.entries.filter(entry => entry.author.kind === "system").map(entry => entry.text),
-	).toEqual(expect.arrayContaining([
-		"chopin did not read @bo's message. Send it again to ask.",
-		"chopin did not read @cy's message. Send it again to ask.",
-	]));
-	expect(h.chat.following ?? []).toEqual([]);
+	expect(h.chat.entries.some(entry => /did not read/.test(entry.text))).toBe(false);
+
+	// The next process opens the transcript as it was saved, line and all, and starts it.
+	let next = await reopened(h);
+	expect(next.chat.queue.map(item => [item.handle, item.entry])).toEqual([
+		["bo", first.requestId],
+		["cy", second.requestId],
+	]);
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	expect(next.prompts[0]).toBe("@bo: keep it short");
+	next.emit("session.idle");
+	await until(() => next.prompts.length === 2);
+	expect(next.prompts[1]).toBe("@cy: and name an owner");
+	next.emit("session.idle");
+	await until(() => !next.chat.busy);
+	expect(next.chat.queue).toEqual([]);
 });
 
 test("a message sent while one of Chopin's own turns is being handed the Chat starts the person's turn first, and the other runs after it", async () => {
@@ -402,47 +443,75 @@ test("a message sent while one of Chopin's own turns is being handed the Chat st
 	await until(() => !h.chat.busy);
 });
 
-test("a message the turn cannot take is said not to have been read, and is neither lost to a queue nor sent twice", async () => {
-	let h = harness();
-	await Chat.send(h.context, socket(), member("@chopin draft it"));
-	await until(() => h.prompts.length === 1);
-	h.context.chat.agent!.steer = async () => {
-		throw new Error("The model is between steps.");
-	};
-	await Chat.send(h.context, speaking("bo"), member("@chopin keep it short"));
-	await until(() =>
-		h.chat.entries.some(entry =>
-			entry.author.kind === "system" && entry.text.includes("did not read")
-		)
-	);
-	expect(h.chat.entries.at(-1)).toMatchObject({
-		author: { kind: "system" },
-		text: "chopin did not read @bo's message. Send it again to ask.",
-	});
-	expect(h.chat.waiting).toEqual([]);
-	expect(h.prompts).toHaveLength(1);
-	h.emit("session.idle");
-	await until(() => !h.chat.busy);
-	expect(h.prompts).toHaveLength(1);
-});
-
-test("a message the turn ended too soon to read starts a turn of its own, as if it had been sent when the Planner was idle", async () => {
-	let h = harness();
-	await Chat.send(h.context, socket(), member("@chopin draft it"));
-	await until(() => h.prompts.length === 1);
-	h.context.chat.agent!.steer = async () => {
-		// The turn ends between the message being posted and the turn taking it.
+for (
+	let [why, fails] of [
+		[
+			"the turn says it cannot take it",
+			() => Promise.reject(new Error("The model is between steps.")),
+		],
+		[
+			"its machine does not answer in time",
+			() => Promise.reject(new Error("The machine did not answer a message sent to its turn.")),
+		],
+	] as const
+) {
+	test(`a message given to the running turn when ${why} is said maybe unread, and is never given or started again`, async () => {
+		let h = harness();
+		await Chat.send(h.context, socket(), member("@chopin draft it"));
+		await until(() => h.prompts.length === 1);
+		h.context.chat.agent!.steer = fails;
+		let ask = member("@chopin keep it short");
+		await Chat.send(h.context, speaking("bo"), ask);
+		await until(() => entryOf(h, ask).unconfirmed === true);
+		let shown = h.frames.findLast(frame =>
+			frame.kind === "chat:message" && (frame.entry as Wire.Entry).id === ask.requestId
+		)!.entry as Wire.Entry;
+		expect(shown.unconfirmed).toBe(true);
+		expect(h.chat.queue).toEqual([]);
 		h.emit("session.idle");
 		await until(() => !h.chat.busy);
-		throw new Error("Harness session has no running turn to steer.");
-	};
-	await Chat.send(h.context, speaking("bo"), member("@chopin keep it short"));
+		await Bun.sleep(10);
+		expect(h.prompts).toHaveLength(1);
+		expect(h.chat.entries.some(entry => /did not read/.test(entry.text))).toBe(false);
+	});
+}
+
+test("a message the machine says never reached its turn, which had ended, runs as a turn of its own and is not said maybe unread", async () => {
+	let h = harness();
+	await Chat.send(h.context, socket(), member("@chopin draft it"));
+	await until(() => h.prompts.length === 1);
+	// The turn ended on the machine just before the message reached it: the machine refused it unread.
+	h.context.chat.agent!.steer = () => Promise.reject(new SteerUnsent("The turn has ended."));
+	let ask = member("@chopin keep it short");
+	await Chat.send(h.context, speaking("bo"), ask);
+	h.emit("session.idle");
 	await until(() => h.prompts.length === 2);
-	expect(h.prompts[1]).toBe("@bo: keep it short");
-	expect(h.chat.entries.map(entry => entry.text)).toEqual(["draft it", "keep it short"]);
-	expect(h.chat.entries.some(entry => entry.author.kind === "system")).toBe(false);
+	expect(h.prompts[1]).toContain("keep it short");
+	expect(entryOf(h, ask).unconfirmed).toBeUndefined();
 	h.emit("session.idle");
 	await until(() => !h.chat.busy);
+	await Bun.sleep(10);
+	expect(h.prompts).toHaveLength(2);
+});
+
+test("a message the machine refused unread is not run for a sender who can no longer edit the document, and Chat says it was not read", async () => {
+	let h = harness();
+	await Chat.send(h.context, socket(), member("@chopin draft it"));
+	await until(() => h.prompts.length === 1);
+	h.context.chat.agent!.steer = async () => {
+		// The machine's answer is slow: the turn ends meanwhile, and the sender loses write access.
+		h.emit("session.idle");
+		await until(() => !h.chat.busy);
+		h.context.writes = async () => false;
+		throw new SteerUnsent("The turn has ended.");
+	};
+	let ask = member("@chopin keep it short");
+	await Chat.send(h.context, speaking("bo"), ask);
+	await until(() => h.chat.entries.some(entry => /did not read @bo's message/.test(entry.text)));
+	await until(() => !h.chat.busy);
+	await Bun.sleep(10);
+	expect(h.prompts).toHaveLength(1);
+	expect(entryOf(h, ask).unconfirmed).toBeUndefined();
 });
 
 test("an idle Chat starts a turn for the message, as it always did, and nothing is steered", async () => {
@@ -455,12 +524,12 @@ test("an idle Chat starts a turn for the message, as it always did, and nothing 
 	await until(() => !h.chat.busy);
 });
 
-test("an invoke_planner call while the process is stopping and idle is answered planner-unavailable, for its caller to ask the next process", async () => {
+test("an invoke_planner call while the process is stopping and idle waits in line for the next process, and an automatic follow-up behind it is refused as busy, as on any process", async () => {
 	let h = harness();
 	Chat.holdStarts();
 	try {
 		expect(await Chat.invoke(h.context, { id: "U_ana", login: "ana" }, "Review the plan")).toBe(
-			"planner-unavailable",
+			undefined,
 		);
 		expect(
 			await Chat.invoke(
@@ -472,11 +541,34 @@ test("an invoke_planner call while the process is stopping and idle is answered 
 				undefined,
 				"Automatic follow-up requested by @ana.",
 			),
-		).toBe("planner-unavailable");
+		).toBe("planner-busy");
+	} finally {
+		Chat.holdStarts(false);
+	}
+	expect(h.chat.entries.map(entry => entry.text)).toEqual(["Review the plan"]);
+	expect(h.chat.queue.map(item => item.text)).toEqual(["Review the plan"]);
+	expect(h.prompts).toEqual([]);
+});
+
+test("an automatic follow-up that any process would start now is answered planner-restarting by a stopping one, which starts and posts nothing", async () => {
+	let h = harness();
+	Chat.holdStarts();
+	try {
+		expect(
+			await Chat.invoke(
+				h.context,
+				{ id: "U_ana", login: "ana" },
+				"follow up",
+				undefined,
+				undefined,
+				undefined,
+				"Automatic follow-up requested by @ana.",
+			),
+		).toBe("planner-restarting");
 	} finally {
 		Chat.holdStarts(false);
 	}
 	expect(h.chat.entries).toEqual([]);
-	expect(h.chat.waiting).toEqual([]);
 	expect(h.prompts).toEqual([]);
+	expect(h.chat.busy).toBe(false);
 });

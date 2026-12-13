@@ -1,5 +1,6 @@
 import { BACKGROUND_JOB_PROGRESS_LABEL_LIMIT } from "../storage/model";
 
+import type { Payer } from "../ai/payer";
 import type { BackgroundJob, BackgroundJobOrigin, JsonValue } from "../storage/model";
 
 export type JobCodec<T extends JsonValue = JsonValue> = {
@@ -54,13 +55,31 @@ export type JobExecutionCredential =
 	| { readonly kind: "none" }
 	| {
 		readonly kind: "active-planner";
-		readonly token: string;
+		/**
+		 * The GitHub token the work's GitHub calls run on, public web search included (an AI research
+		 * agent of Copilot's): the document Planner owner's, or, where work runs on the accounts of
+		 * whoever caused it, the payer's own sign-in, none while they aren't signed in here.
+		 */
+		readonly token: string | undefined;
 		readonly ownerSessionId: string;
 		readonly ownerGeneration: number;
 		readonly credentialRevision: number;
 		readonly expiresAt: Date;
 		readonly signal?: AbortSignal;
 		readonly authorize: () => Promise<boolean>;
+		/**
+		 * Who asked for the work, whose AI accounts its worker's models run on under
+		 * `HARNESS=remote`; none for work nobody asked for, which runs no model there.
+		 */
+		readonly payer?: Payer;
+		/**
+		 * Where the work runs on the accounts of whoever asked: the model their worker runs, named to
+		 * the client outright (`runModel`), from their own accounts' models: `configured` where those
+		 * offer it, else their default, else their first. Where their models couldn't be listed, it
+		 * throws `JobExecutionError` (`models-unread`), or, for the machine's own person, names none
+		 * (`""`), for the client to run its own default. Absent where `configured` goes as it is.
+		 */
+		readonly model?: (configured: string) => string;
 	};
 
 export type JobExecution<Input extends JsonValue = JsonValue> = {

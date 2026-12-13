@@ -149,6 +149,77 @@ describe("applying a batch", () => {
 		expect(outcome.ok).toBe(true);
 		expect(room.project(subject.document)).toMatch(/<Callout id="[0-7][0-9A-HJKMNP-TV-Z]{25}"/);
 	});
+
+	it("writes a captioned figure as the agent wrote it, with no identity of its own", () => {
+		let outcome = edit.apply(subject, 1, [{
+			op: "insert",
+			index: 0,
+			source: "<Figure>\n\n```mermaid\ngraph LR\n  A --> B\n```\n\n"
+				+ "<Caption>A request goes from `A` to B.</Caption>\n\n</Figure>\n",
+		}]);
+
+		expect(outcome.ok).toBe(true);
+		expect(room.project(subject.document)).toContain(
+			"<Figure>\n  ```mermaid\n  graph LR\n    A --> B\n  ```\n\n"
+				+ "  <Caption>A request goes from `A` to B.</Caption>\n</Figure>\n",
+		);
+	});
+
+	it("writes a disclosure of a test inside a callout, its summary kept as written", () => {
+		let outcome = edit.apply(subject, 1, [{
+			op: "insert",
+			index: 0,
+			source:
+				'<Callout type="note" title="Invariant: only an editor publishes a page" fold="1">\n\n'
+				+ '<Details summary="Scenario: a viewer gets 403 & nothing changes">\n\n'
+				+ "```gherkin\nScenario: a viewer gets 403\n```\n\n</Details>\n\n</Callout>\n",
+		}]);
+
+		expect(outcome.ok).toBe(true);
+		expect(room.project(subject.document)).toContain(
+			'  <Details summary="Scenario: a viewer gets 403 &#38; nothing changes">\n'
+				+ "    ```gherkin\n    Scenario: a viewer gets 403\n    ```\n  </Details>\n",
+		);
+	});
+
+	it("writes a callout folded to its title as the agent wrote it", () => {
+		let outcome = edit.apply(subject, 1, [{
+			op: "insert",
+			index: 0,
+			source:
+				'<Callout type="note" title="Invariant: only an editor publishes a page" fold="0">\n\n'
+				+ "Only an editor publishes.\n\n</Callout>\n",
+		}]);
+
+		expect(outcome.ok).toBe(true);
+		expect(room.project(subject.document)).toMatch(
+			/<Callout id="[0-7][0-9A-HJKMNP-TV-Z]{25}" type="note" title="Invariant: only an editor publishes a page" fold="0">\n {2}Only an editor publishes\.\n<\/Callout>\n/,
+		);
+	});
+
+	it("refuses a disclosure inside another, and says where one may sit", () => {
+		let outcome = edit.apply(subject, 1, [{
+			op: "insert",
+			index: 0,
+			source: '<Details summary="a">\n\n<Details summary="b">\n\nx\n\n</Details>\n\n</Details>\n',
+		}]);
+
+		expect(outcome.ok).toBe(false);
+		expect(JSON.stringify(outcome)).toContain(
+			"must sit in the document, a Callout, a Column or a Tab",
+		);
+	});
+
+	it("refuses a figure without its caption, and says how to write one", () => {
+		let outcome = edit.apply(subject, 1, [{
+			op: "insert",
+			index: 0,
+			source: "<Figure>\n\n![a](https://example.com/a.png)\n\n</Figure>\n",
+		}]);
+
+		expect(outcome.ok).toBe(false);
+		expect(JSON.stringify(outcome)).toContain("<Caption>…</Caption>");
+	});
 });
 
 describe("reporting what a batch wrote", () => {
@@ -239,6 +310,8 @@ describe("refusing a batch", () => {
 		expect(outcome.message).toContain("Invalid wireframe");
 		expect(outcome.message).toContain('line 2: Unknown kind "slider".');
 		expect(outcome.message.length).toBeLessThan(600);
+		// The Planner's tools pass the refusal on as it is, so it holds nothing more.
+		expect(outcome).toEqual({ ok: false, reason: "invalid", message: outcome.message });
 		expect(room.project(subject.document)).toBe(SOURCE);
 	});
 

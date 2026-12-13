@@ -83,6 +83,17 @@
 	font-size: var(--text-xs);
 }
 
+.history-note-link {
+	color: var(--color-brand-ink);
+	font-weight: 500;
+}
+
+.history-note-link:hover {
+	color: var(--color-brand-hover);
+	text-decoration: underline;
+	text-underline-offset: 0.2em;
+}
+
 .history-entries {
 	margin: 0;
 	padding: 0;
@@ -261,4 +272,14 @@
 	color: var(--color-destructive-ink);
 	text-overflow: ellipsis;
 	white-space: nowrap;
+}
+
+/* A session two or more people edited shows the first two faces, overlapping. */
+.history-entry-faces {
+	display: inline-flex;
+	flex: none;
+}
+
+.history-entry-faces > * + * {
+	margin-inline-start: calc(var(--spacing) * -1.5);
 }

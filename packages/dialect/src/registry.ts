@@ -34,12 +34,16 @@ import {
 
 import type { exportLexicalTreeToMdast, importMdastTreeToLexical } from "@mdxeditor/editor";
 
+import { linkDetectionPlugin } from "./link-detection";
 import { CONTAINER_EXPORT_VISITORS, CONTAINER_IMPORT_VISITORS } from "./nodes/container-visitors";
 import { CONTAINER_NODES } from "./nodes/containers";
 import { COLUMN_NODES } from "./nodes/columns";
 import { CONTENT_EXPORT_VISITORS, CONTENT_IMPORT_VISITORS } from "./nodes/content-visitors";
 import { CONTENT_NODES } from "./nodes/content";
 import { DecisionNode, LexicalDecisionVisitor, MdastDecisionVisitor } from "./nodes/decision";
+import { DETAILS_NODES, LexicalDetailsVisitor, MdastDetailsVisitor } from "./nodes/details";
+import { FIGURE_NODES } from "./nodes/figure";
+import { FIGURE_EXPORT_VISITORS, FIGURE_IMPORT_VISITORS } from "./nodes/figure-visitors";
 import {
 	LexicalQuestionnaireVisitor,
 	MdastQuestionnaireVisitor,
@@ -114,7 +118,7 @@ export const jsxPlugin = realmPlugin({
 });
 
 /**
- * Tabs and Callout.
+ * Tabs, Callout, Columns and Details.
  *
  * These are element nodes with ordinary Lexical children, so their content
  * collaborates like top-level prose rather than being snapshotted into a
@@ -123,9 +127,25 @@ export const jsxPlugin = realmPlugin({
 export const containersPlugin = realmPlugin({
 	init(realm) {
 		realm.pubIn({
-			[addLexicalNode$]: [...CONTAINER_NODES, ...COLUMN_NODES],
-			[addImportVisitor$]: CONTAINER_IMPORT_VISITORS,
-			[addExportVisitor$]: CONTAINER_EXPORT_VISITORS,
+			[addLexicalNode$]: [...CONTAINER_NODES, ...COLUMN_NODES, ...DETAILS_NODES],
+			[addImportVisitor$]: [...CONTAINER_IMPORT_VISITORS, MdastDetailsVisitor],
+			[addExportVisitor$]: [...CONTAINER_EXPORT_VISITORS, LexicalDetailsVisitor],
+		});
+	},
+});
+
+/**
+ * Figures and their captions.
+ *
+ * Element nodes like the containers above, so a caption is typed and merged like any prose. Its
+ * import visitor reads a paragraph, which is why it outranks the paragraph's own.
+ */
+export const figurePlugin = realmPlugin({
+	init(realm) {
+		realm.pubIn({
+			[addLexicalNode$]: FIGURE_NODES,
+			[addImportVisitor$]: FIGURE_IMPORT_VISITORS,
+			[addExportVisitor$]: FIGURE_EXPORT_VISITORS,
 		});
 	},
 });
@@ -290,11 +310,14 @@ export function plugins({ core: withCore = true } = {}): RealmPlugin[] {
 		headingsPlugin(),
 		listsPlugin(),
 		quotePlugin(),
-		linkPlugin(),
+		// Its detection of bare addresses takes time that grows with the square of a line's length.
+		linkPlugin({ disableAutoLink: true }),
+		linkDetectionPlugin(),
 		thematicBreakPlugin(),
 		jsxPlugin(),
 		tablePlugin(),
 		containersPlugin(),
+		figurePlugin(),
 		contentPlugin(),
 		questionnairePlugin(),
 		decisionPlugin(),

@@ -8,17 +8,25 @@ import { DocumentActionsMenu } from "./document-actions-menu";
 import { addressOfHref, documentIntent, DWELL_MS } from "./document-intent";
 import { IconButton } from "./icon-button";
 import { AiAccountsEntry } from "./ai-accounts/entry";
-import { MachinesEntry } from "./machines-entry";
+import { RunnersEntry } from "./runners-entry";
 import { ProjectSidebarSkeleton } from "./project-sidebar-chrome";
 import { motionContract } from "./motion-contract";
 import { motionImmediately } from "./motion-input";
 import { documentGroups } from "./documents-sheet-model";
+import { filterCards } from "./decisions/inbox-model";
 import { canManageProject } from "./navigation-model";
 import { currentShortcutPlatform, shortcutLabel } from "./shortcuts";
 import { Count } from "@chopin/editor/count";
 import { MotionDisclosure, MotionDisclosureIcon } from "@chopin/editor/disclosure-motion";
 import { documentPath } from "@chopin/protocol/document-url";
 import { useSidebarRowPresence } from "./sidebar-row-presence";
+import {
+	DecisionFilter,
+	DecisionRows,
+	SidebarModePanel,
+	SidebarModeSwitch,
+	switchCount,
+} from "./decisions/decision-list";
 
 import { useEffect, useId, useRef, useState } from "react";
 import { ArchiveIcon, ChevronIcon, DocumentIcon, PlusIcon, SearchIcon } from "@chopin/icons";
@@ -29,6 +37,8 @@ import type { DocumentAction } from "./document-actions-menu";
 import type { ProjectDocuments } from "./document-actions";
 import type { DocumentCreationPhase } from "./use-document-creation";
 import type { FocusEvent, PointerEvent, ReactNode, Ref } from "react";
+import type { SidebarDecisions } from "./decisions/decision-list";
+import type { SidebarMode } from "./decisions/sidebar-mode";
 
 export function NavigationIcon(
 	{ alt = "", className, src }: { alt?: string; className?: string; src: string },
@@ -440,12 +450,13 @@ export function ProjectSidebar(
 		accountWrapRef,
 		aiAccountsCurrent,
 		canCreateDocument,
+		decisions,
 		newDocumentPhase,
 		pendingCreations,
 		currentDocumentId,
 		onAccount,
 		focusProjectId,
-		machinesCurrent,
+		runnersCurrent,
 		onAddProject,
 		onFocusedProject,
 		onCollapse,
@@ -456,9 +467,12 @@ export function ProjectSidebar(
 		onRevealed,
 		onSearch,
 		onCatalogueModeChange,
+		onSidebarModeChange,
 		projects,
 		catalogueMode,
 		reveal,
+		sidebarMode = "projects",
+		sidebarModeShortcuts,
 		user,
 	}: {
 		accountMenu?: false | AccountMenuState;
@@ -469,11 +483,13 @@ export function ProjectSidebar(
 		aiAccountsCurrent?: boolean;
 		canCreateDocument: boolean;
 		catalogueMode: "active" | "archived";
+		/** The open decisions Decisions mode lists. */
+		decisions?: SidebarDecisions;
 		newDocumentPhase?: DocumentCreationPhase | "loading";
 		pendingCreations: ReadonlyMap<string, DocumentCreationPhase>;
 		currentDocumentId?: string;
-		/** /machines is open, so the Machines entry is the current page. */
-		machinesCurrent?: boolean;
+		/** /runners is open, so the Runners entry is the current page. */
+		runnersCurrent?: boolean;
 		onAccount: () => void;
 		focusProjectId?: string;
 		onAddProject: () => void;
@@ -486,8 +502,13 @@ export function ProjectSidebar(
 		onRevealed?: () => void;
 		onSearch: () => void;
 		onCatalogueModeChange: (mode: "active" | "archived") => void;
+		onSidebarModeChange?: (mode: SidebarMode) => void;
 		projects: ProjectDocuments[];
 		reveal?: { id: string; nonce: number };
+		/** Projects lists documents by project; Decisions lists every open decision. */
+		sidebarMode?: SidebarMode;
+		/** The registry's sequences that show each mode, said in the switch's tooltips. */
+		sidebarModeShortcuts?: Partial<Record<SidebarMode, string>>;
 		user: Api.User;
 	},
 ) {
@@ -542,13 +563,30 @@ export function ProjectSidebar(
 	let platform = currentShortcutPlatform();
 	let actionsRef = useRef<HTMLDivElement>(null);
 	let listRef = useRef<HTMLElement>(null);
-	let shownMode = useRef(catalogueMode);
+	let decisionsMode = sidebarMode === "decisions" && !archiveMode && !!decisions;
+	let switchMode: SidebarMode = decisionsMode ? "decisions" : "projects";
+	// The switch's tabs show the actions and the list beneath them.
+	let panelId = useId();
+	// The archive is a page of Projects with its own way back (All documents), so it names itself
+	// alone, without the switch, as the phone sheet's Archived page does.
+	let switchShown = !!decisions && !!onSidebarModeChange && !archiveMode;
+	let inPanel = (children: ReactNode) =>
+		switchShown
+			? <SidebarModePanel id={panelId} mode={switchMode}>{children}</SidebarModePanel>
+			: children;
+	let listMode = archiveMode ? "archived" : decisionsMode ? "decisions" : "projects";
+	let shownMode = useRef(listMode);
 	useEffect(() => {
-		if (shownMode.current === catalogueMode) return;
-		shownMode.current = catalogueMode;
-		if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+		let previous = shownMode.current;
+		if (previous === listMode) return;
+		shownMode.current = listMode;
+		// A switch made from the keyboard settles at once, as the other keyboard changes do.
+		if (
+			matchMedia("(prefers-reduced-motion: reduce)").matches
+			|| (previous !== "archived" && listMode !== "archived" && motionImmediately())
+		) return;
 		let style = getComputedStyle(actionsRef.current ?? document.documentElement);
-		let offset = catalogueMode === "archived" ? "8px" : "-8px";
+		let offset = listMode === "archived" || listMode === "decisions" ? "8px" : "-8px";
 		for (let element of [actionsRef.current, listRef.current]) {
 			element?.animate(
 				[{ opacity: 0, transform: `translateX(${offset})` }, { opacity: 1, transform: "none" }],
@@ -558,7 +596,7 @@ export function ProjectSidebar(
 				},
 			);
 		}
-	}, [catalogueMode]);
+	}, [listMode]);
 	let searchButton = (
 		<button className="project-sidebar-primary-action" onClick={onSearch} type="button">
 			<SearchIcon size={12} />
@@ -568,7 +606,9 @@ export function ProjectSidebar(
 			</kbd>
 		</button>
 	);
-	let primaryActions = (
+	// Decisions mode has no actions of its own: its list's search is the field above it, and the
+	// documents' search is still ⌘K.
+	let primaryActions = !decisionsMode && (
 		<div
 			className="project-sidebar-primary-actions"
 			ref={actionsRef}
@@ -638,6 +678,7 @@ export function ProjectSidebar(
 				<button
 					className="project-sidebar-primary-action"
 					onClick={() => {
+						if (decisionsMode) onSidebarModeChange?.("projects");
 						onCatalogueModeChange("archived");
 						requestAnimationFrame(() => allDocumentsButton.current?.focus({ preventScroll: true }));
 					}}
@@ -648,7 +689,7 @@ export function ProjectSidebar(
 					<span>Archived</span>
 				</button>
 			)}
-			<MachinesEntry current={machinesCurrent} placement="sidebar" />
+			<RunnersEntry current={runnersCurrent} placement="sidebar" />
 			<AiAccountsEntry current={aiAccountsCurrent} placement="sidebar" />
 		</div>
 	);
@@ -677,54 +718,93 @@ export function ProjectSidebar(
 					</IconButton>
 				</header>
 
-				{primaryActions}
+				{switchShown && decisions && onSidebarModeChange && (
+					<SidebarModeSwitch
+						count={switchCount(decisions)}
+						mode={switchMode}
+						onMode={onSidebarModeChange}
+						panel={panelId}
+						shortcuts={sidebarModeShortcuts}
+					/>
+				)}
 
-				<nav
-					className="px-2 py-2"
-					aria-label={archiveMode ? "Archived documents" : "Projects"}
-					ref={listRef}
-				>
-					<div className="project-sidebar-projects-heading group/projects-heading">
-						<span>{archiveMode ? "Archived" : "Projects"}</span>
-						{!archiveMode && (
-							<IconButton
-								aria-label="Add project"
-								data-tooltip="Add project"
-								glyph="compact"
-								placement="sidebar"
-								size="compact"
-								onClick={onAddProject}
-							>
-								<PlusIcon size={12} />
-							</IconButton>
-						)}
-					</div>
-					{newDocumentPhase === "loading" && projects.length === 0 && <ProjectSidebarSkeleton />}
-					<ul className="project-sidebar-projects gap-2">
-						{[...projects].sort((first, second) => first.project.position - second.project.position)
-							.map(entry => (
-								<ProjectSidebarProject
-									archiveMode={archiveMode}
-									pendingCreations={pendingCreations}
-									currentDocumentId={currentDocumentId}
-									entry={entry}
-									expanded={!collapsedProjectIds.has(entry.project.repositoryId)}
-									focus={focusProjectId === entry.project.repositoryId}
-									key={entry.project.repositoryId}
-									onCreateDocument={onCreateDocument}
-									onDocumentAction={onDocumentAction}
-									onFocused={onFocusedProject ?? noop}
-									onLoadMore={onLoadMore}
-									revealed={revealedId === entry.project.repositoryId}
-									userId={user.id}
-									onToggle={() =>
-										setCollapsedProjectIds(current =>
-											toggleCollapsedProjectIds(current, entry.project.repositoryId)
+				{inPanel(
+					<>
+						{primaryActions}
+
+						{decisionsMode && decisions
+							? (
+								<nav aria-label="Decisions" className="px-2 py-2" ref={listRef}>
+									<DecisionFilter onQuery={decisions.onQuery} query={decisions.query} />
+									<DecisionRows
+										cards={filterCards(decisions.cards, decisions.query)}
+										currentKey={decisions.currentKey}
+										currentPastKey={decisions.currentPastKey}
+										history={decisions.history}
+										onPages={decisions.onPages}
+										onRetry={decisions.onRetry}
+										onStep={decisions.onStep}
+										pages={decisions.pages}
+										query={decisions.query}
+										status={decisions.status}
+										total={decisions.cards.length}
+										unseen={decisions.unseen}
+									/>
+								</nav>
+							)
+							: (
+								<nav
+									className="px-2 py-2"
+									aria-label={archiveMode ? "Archived documents" : "Projects"}
+									ref={listRef}
+								>
+									<div className="project-sidebar-projects-heading group/projects-heading">
+										<span>{archiveMode ? "Archived" : "Projects"}</span>
+										{!archiveMode && (
+											<IconButton
+												aria-label="Add project"
+												data-tooltip="Add project"
+												glyph="compact"
+												placement="sidebar"
+												size="compact"
+												onClick={onAddProject}
+											>
+												<PlusIcon size={12} />
+											</IconButton>
 										)}
-								/>
-							))}
-					</ul>
-				</nav>
+									</div>
+									{newDocumentPhase === "loading" && projects.length === 0
+										&& <ProjectSidebarSkeleton />}
+									<ul className="project-sidebar-projects gap-2">
+										{[...projects].sort((first, second) =>
+											first.project.position - second.project.position
+										)
+											.map(entry => (
+												<ProjectSidebarProject
+													archiveMode={archiveMode}
+													pendingCreations={pendingCreations}
+													currentDocumentId={currentDocumentId}
+													entry={entry}
+													expanded={!collapsedProjectIds.has(entry.project.repositoryId)}
+													focus={focusProjectId === entry.project.repositoryId}
+													key={entry.project.repositoryId}
+													onCreateDocument={onCreateDocument}
+													onDocumentAction={onDocumentAction}
+													onFocused={onFocusedProject ?? noop}
+													onLoadMore={onLoadMore}
+													revealed={revealedId === entry.project.repositoryId}
+													userId={user.id}
+													onToggle={() =>
+														setCollapsedProjectIds(current =>
+															toggleCollapsedProjectIds(current, entry.project.repositoryId)
+														)}
+												/>
+											))}
+									</ul>
+								</nav>
+							)}
+					</>,
+				)}
 			</div>
 			{footer}
 			<SidebarAccount

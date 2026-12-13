@@ -9,9 +9,11 @@ import {
 } from "./anchored-child-surface";
 import { readDocumentRecovery, rememberChannel } from "./channel-recovery";
 import { readChildMotionStyle } from "./child-motion-driver";
+import { confirmDocument, forgetDocumentAt } from "./document-cache";
+import { hide as hideFirstScreen } from "./first-screen";
 import { documentIntent } from "./document-intent";
 import { prepareDocumentLoad } from "./document-loader";
-import { updateDocumentMetadata } from "./document-actions";
+import { onlyTimeChanged, updateDocumentMetadata } from "./document-actions";
 import { documentRouteIdentity } from "./document-route-swap";
 import {
 	initialDocumentWorkspaceState,
@@ -196,15 +198,19 @@ export default function DocumentWorkspaceHost(
 				if (active) setRoomWorkspace(() => module.RoomWorkspace);
 			},
 			reason => {
-				if (active) setWorkspaceError(reason);
+				if (!active) return;
+				// The document cannot be drawn, so its first screen gives way to what the page says.
+				hideFirstScreen();
+				setWorkspaceError(reason);
 			},
 		);
 		return () => {
 			active = false;
 		};
 	}, [workspaceRetry]);
+	// Ahead of `state` by the times of saves, which render nothing: every change is sent from here, so
+	// a document read later merges with the newest time the room has told, not the one last shown.
 	let stateRef = useRef(state);
-	stateRef.current = state;
 	let send = useCallback((action: DocumentWorkspaceAction) => {
 		let next = transitionDocumentWorkspace(stateRef.current, action);
 		stateRef.current = next;
@@ -236,6 +242,8 @@ export default function DocumentWorkspaceHost(
 		let controller = new AbortController();
 		let requestedRoute = routeRef.current;
 		let requestedAt = performance.now();
+		// When the lookup was asked, which a refusal kept in this browser since outranks.
+		let asked = Date.now();
 		send({ type: "loading" });
 		let currentState = stateRef.current;
 		let current = currentState.status === "ready" ? currentState.loaded : undefined;
@@ -262,6 +270,8 @@ export default function DocumentWorkspaceHost(
 					documentIntent.read(
 						{ owner, repository, slug },
 						() => Api.document(owner, repository, slug, signal),
+						// A read started ahead was asked earlier, and says nothing of what happened since.
+						at => void (asked = Math.min(asked, at)),
 					),
 			},
 			requestedRoute.page === "child" && !current
@@ -284,6 +294,22 @@ export default function DocumentWorkspaceHost(
 			}
 			rememberChannel(user.id, parent.channel, parent.repository);
 			if (child) rememberChannel(user.id, child.channel, child.repository);
+			// Found for this reader, the child and its parent both, so a refusal kept against them
+			// before the lookup was asked no longer holds.
+			let canonical = (found: Api.ChannelDetail) =>
+				documentPath(found.repository.owner, found.repository.name, found.channel.slug);
+			void confirmDocument(user.id, (child ?? parent).channel.id, [
+				documentPath(address.owner, address.repository, address.slug),
+				canonical(child ?? parent),
+			], asked);
+			if (child) {
+				void confirmDocument(user.id, parent.channel.id, [
+					...(address.parentSlug
+						? [documentPath(address.owner, address.repository, address.parentSlug)]
+						: []),
+					canonical(parent),
+				], asked);
+			}
 			send({ child, parent, route: routeRef.current, type: "ready" });
 			let routeKey = child
 				? documentRouteIdentity({
@@ -328,6 +354,18 @@ export default function DocumentWorkspaceHost(
 			};
 			reveal();
 		}, reason => {
+			// Gone, or no longer this reader's to read: the copy kept of it goes too, and a child's
+			// parent's, as either of them may be the one refused. Whatever went wrong, the first screen
+			// gives way to what the page says about it.
+			if (reason instanceof Api.ApiError && (reason.status === 403 || reason.status === 404)) {
+				void forgetDocumentAt(user.id, [
+					documentPath(address.owner, address.repository, address.slug),
+					...(address.parentSlug
+						? [documentPath(address.owner, address.repository, address.parentSlug)]
+						: []),
+				]);
+			}
+			hideFirstScreen();
 			if (active) {
 				send({ error: reason, type: "failed" });
 				onReady(layerKey);
@@ -439,7 +477,17 @@ export default function DocumentWorkspaceHost(
 		if (current.status === "empty") return;
 		let target = kind === "parent" ? current.loaded.parent : current.loaded.child;
 		if (!target) return;
-		let updatedState = send({ kind, metadata, type: "metadata" });
+		let action = { kind, metadata, type: "metadata" } as const;
+		let channel = updateDocumentMetadata(target.channel, metadata);
+		if (onlyTimeChanged(target.channel, channel)) {
+			// A save, or a copy no newer than the one held: nothing is drawn again, and a newer time is
+			// kept for the next merge.
+			if (channel !== target.channel) {
+				stateRef.current = transitionDocumentWorkspace(current, action);
+			}
+			return;
+		}
+		let updatedState = send(action);
 		if (updatedState.status === "empty") return;
 		let updated = updatedState.loaded;
 		let route = routeRef.current;
@@ -585,7 +633,14 @@ export default function DocumentWorkspaceHost(
 		)
 		: route.page === "child" && presentation === "open"
 		? error
-			? <Failure error={error} onRetry={retryFailure} />
+			? (
+				// The failure is loaded only when one happens. Without a boundary of its own it would
+				// suspend the parent's, hiding the parent's editor and putting its root back, which
+				// draws every block again and loses an edit still pending at that moment.
+				<Suspense fallback={<Loading label="Opening child document…" />}>
+					<Failure error={error} onRetry={retryFailure} />
+				</Suspense>
+			)
 			: <Loading label="Opening child document…" />
 		: undefined;
 	let layer = (

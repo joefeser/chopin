@@ -13,7 +13,7 @@
  * into another selects the blocks it crosses rather than the text.
  *
  * A block is a node whose parent holds blocks side by side: the document, a callout, a column, a
- * tab or a list (an item). The title is never one. Blocks are walked in document order, so the
+ * tab, a disclosure or a list (an item). The title is never one. Blocks are walked in document order, so the
  * arrows step into a callout's blocks and out again.
  *
  * Identity: a copy is made only of a block that is its own text (`$plainBlock`). A decision, a
@@ -65,18 +65,21 @@ import {
 	$isColumnNode,
 	$isColumnsNode,
 	$isDecisionNode,
+	$isDetailsNode,
 	$isExperimentNode,
 	$isInvestigationNode,
 	$isQuestionnaireNode,
 	$isResearchNode,
 	$isTabNode,
 	$isTabsNode,
+	$restate,
 } from "@chopin/dialect";
 
 import { $isDocumentTitle } from "../document-title";
 import { $liveRangeSelection } from "../live-selection";
 import { isApplePlatform } from "../toolbar/shortcut";
 import { $plainBlock, $serializeBlock } from "./block-keys";
+import { $isBlockHost } from "./block-hosts";
 import { leftCode } from "./code-keys";
 
 import type { EditorState, ElementNode, LexicalEditor, LexicalNode, PointType } from "lexical";
@@ -91,8 +94,7 @@ function $isWrapper(node: LexicalNode): boolean {
 }
 
 function $holdsBlocks(node: LexicalNode | null): boolean {
-	return $isRootNode(node) || $isCalloutNode(node) || $isColumnNode(node) || $isTabNode(node)
-		|| $isListNode(node);
+	return $isBlockHost(node) || $isListNode(node);
 }
 
 /** Whether a node is a block that can be selected as one. */
@@ -116,7 +118,7 @@ export function $blocks(): LexicalNode[] {
 		if (!$isRootNode(node) && $isBlock(node)) found.push(node);
 		let inside = $isRootNode(node) || $isListNode(node) || $isListItemNode(node)
 			|| $isCalloutNode(node) || $isColumnsNode(node) || $isColumnNode(node) || $isTabsNode(node)
-			|| $isTabNode(node);
+			|| $isTabNode(node) || $isDetailsNode(node);
 		if (inside && $isElementNode(node)) { for (let child of node.getChildren()) walk(child); }
 	};
 	walk($getRoot());
@@ -196,9 +198,7 @@ export function $removeBlocks(blocks: readonly LexicalNode[]): boolean {
 	}
 	for (let parent of parents) {
 		if (!parent.isAttached() || parent.getChildrenSize() > 0) continue;
-		if ($isCalloutNode(parent) || $isColumnNode(parent) || $isTabNode(parent)) {
-			parent.append($createParagraphNode());
-		}
+		if ($isBlockHost(parent) && !$isRootNode(parent)) parent.append($createParagraphNode());
 	}
 	let root = $getRoot();
 	if (root.getChildren().every($isDocumentTitle)) root.append($createParagraphNode());
@@ -242,15 +242,12 @@ export function $moveBlocks(blocks: readonly LexicalNode[], direction: "up" | "d
 		index === 0 || block.getPreviousSibling()?.is(blocks[index - 1]!)
 	);
 	if (!run) return false;
-	if (direction === "up") {
-		let previous = first.getPreviousSibling();
-		if (!previous || $isDocumentTitle(previous)) return false;
-		last.insertAfter(previous);
-	} else {
-		let next = last.getNextSibling();
-		if (!next) return false;
-		first.insertBefore(next);
-	}
+	let passed = direction === "up" ? first.getPreviousSibling() : last.getNextSibling();
+	if (!passed || $isDocumentTitle(passed)) return false;
+	// Moved siblings are written to the shared document anew, with only the state this client has read.
+	for (let block of [...blocks, passed]) $restate(block);
+	if (direction === "up") last.insertAfter(passed);
+	else first.insertBefore(passed);
 	return true;
 }
 

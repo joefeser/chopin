@@ -2,6 +2,7 @@ import { instruction } from "@chopin/protocol/address";
 import { PLANNER_NAME } from "@chopin/editor/people";
 
 import { interleave, isNote } from "./chronology";
+import { drawsMarkdown } from "./markdown";
 
 import type { Chat } from "@chopin/protocol";
 import type { Local } from "./chronology";
@@ -24,6 +25,12 @@ export type Message = {
 	reactions?: Chat.Reaction[];
 	/** Set only when the sender addressed the Planner. */
 	to?: Chat.Destination;
+	/** Where it stands in the line of messages waiting for the Planner (`Chat.Entry.queued`). */
+	queued?: Chat.Queued;
+	/** Given to the turn running, whose machine did not confirm taking it (`Chat.Entry.unconfirmed`). */
+	unconfirmed?: true;
+	/** On a thread's reply also sent to Chat: the thread's root message id. */
+	fromThread?: string;
 	/** Only this browser has it so far (`delivery.ts`), and why the server refused it. */
 	echo?: true;
 	failure?: string;
@@ -43,6 +50,7 @@ export type Group =
 		decision?: Chat.Entry["decision"];
 		comment?: Chat.Entry["comment"];
 		document?: Chat.Entry["document"];
+		retryAt?: number;
 	}
 	/** chopin's note to this person alone (`Local`), where it falls in time. */
 	| { kind: "note"; id: string; ts: number };
@@ -118,12 +126,23 @@ export function displayText(value: string): string {
 	);
 }
 
+/**
+ * What this browser draws on a message's row besides the message: the roots of the threads Chat
+ * shows a summary for, someone is writing in or has open, and, for the messages it holds reactions
+ * of its own for, whether any reaction shows once those are counted (`withIntents`).
+ */
+export type RowMarks = {
+	threads?: ReadonlySet<string>;
+	reactions?: ReadonlyMap<string, boolean>;
+};
+
 export function group(
 	entries: Chat.Entry[],
 	working?: WorkingTurn,
 	completed: CompletedWork[] = [],
 	suspended?: CompletedWork,
 	local: readonly Local[] = [],
+	marks: RowMarks = {},
 ): Group[] {
 	let replacements = new Map<number, Message>();
 	let hiddenTools = new Set<number>();
@@ -162,11 +181,7 @@ export function group(
 		let anchor = (span.anchorId
 			? current.find(({ entry }) => entry.id === span.anchorId)
 			: undefined)
-			?? (span.active
-				? current.find(({ entry }) =>
-					!!entry.tools?.length || !!entry.text.trim() || !!entry.streaming
-				)
-				: undefined);
+			?? (span.active ? current.find(({ entry }) => canAnchor(entry)) : undefined);
 		if (!anchor) continue;
 		let tools = current.flatMap(({ entry }) => entry.tools ?? []);
 		if (!span.active && !span.disconnected && !tools.length) continue;
@@ -216,13 +231,15 @@ export function group(
 		}
 		if (row.author.kind === "system") {
 			let notice = row as Chat.Entry;
-			// Filter at presentation time so saved turn offsets and comment references stay intact.
+			// Filter at presentation time so saved turn offsets and comment references stay intact. A
+			// notice a thread is rooted on is never filtered.
+			let threaded = !!marks.threads?.has(notice.id);
 			if (
-				notice.decision?.kind === "activity"
+				!threaded && notice.decision?.kind === "activity"
 				&& /^Chopin (?:drafted|updated|refined|suggested|wrote up)\b/i.test(notice.text)
 			) continue;
 			if (
-				!notice.decision && !notice.comment
+				!threaded && !notice.decision && !notice.comment
 				&& /^(?:@[\w-]+|Chopin) (?:joined|left|connecting|connected|disconnected)\.?$/i
 					.test(notice.text)
 			) continue;
@@ -234,13 +251,107 @@ export function group(
 				decision: notice.decision,
 				...(notice.comment ? { comment: notice.comment } : {}),
 				...(notice.document ? { document: notice.document } : {}),
+				...(notice.retryAt !== undefined ? { retryAt: notice.retryAt } : {}),
 			});
 			continue;
 		}
 
-		append(result, { ...row, author: row.author });
+		let message: Message = { ...row, author: row.author };
+		if (shows(message, marks)) append(result, message);
 	}
 	return result;
+}
+
+/**
+ * The row each entry is drawn at: its own, or, for one `group()` leaves out, the nearest drawn row
+ * before it, or `null` when no row comes before it. Whatever points into the transcript by an
+ * entry's id (a compaction's place, a research offer's message, a jump to a source) is drawn at
+ * that row. A turn's anchor needs none of this: `canAnchor` only takes an entry that is drawn.
+ */
+export function rowsOf(
+	entries: readonly Chat.Entry[],
+	groups: readonly Group[],
+): Map<string, string | null> {
+	let drawn = new Set(
+		groups.flatMap(item =>
+			item.kind === "messages" ? item.messages.map(message => message.id) : [item.id]
+		),
+	);
+	let rows = new Map<string, string | null>();
+	let last: string | null = null;
+	for (let entry of entries) {
+		if (drawn.has(entry.id)) last = entry.id;
+		rows.set(entry.id, last);
+	}
+	return rows;
+}
+
+/**
+ * Whether a message has anything for its row to draw. A turn files each tool call made after its
+ * words on an entry of its own, which has nothing left once the turn's calls are drawn on its first
+ * row, and a block of words can arrive empty, as whitespace, or as Markdown that draws nothing
+ * (`---`, a definition). Such an entry is left out here, at presentation, so the turn offsets that
+ * count the server's entries stay true: drawn, it was a row of no height whose toolbar and time
+ * took the pointer in the gap between its neighbours. A row also draws its thread, and the
+ * reactions this browser shows.
+ */
+function shows(message: Message, marks: RowMarks): boolean {
+	return message.author.kind !== "agent" || draws(message.text) || !!message.working
+		|| !!message.workDisconnected || !!message.tools?.length || !!message.images?.length
+		|| !!message.refusedImages?.length || !!message.attachments?.length
+		|| (marks.reactions?.get(message.id) ?? !!message.reactions?.length)
+		|| !!marks.threads?.has(message.id);
+}
+
+/**
+ * Whether a turn's work can be drawn on an entry: the agent's, with tools, or with text that draws
+ * and goes on drawing as more of it streams in, so the row the work is on never comes to draw
+ * nothing. Grouping and the transcript's state choose the anchor by this alone.
+ */
+export function canAnchor(entry: Chat.Entry): boolean {
+	return entry.author.kind === "agent"
+		&& (!!entry.tools?.length || (entry.streaming ? staysDrawn(entry.text) : draws(entry.text)));
+}
+
+/** Letters or digits, which Chat draws whatever Markdown is around them. */
+const WORD = /[\p{L}\p{N}]/u;
+
+/**
+ * A reply that opens with what Chat draws whatever follows: a list item with something in it, a
+ * link with words (not a character reference, and no escape, which could make its `]` text) whose
+ * address has begun (`[words](`, emphasised or not), or code.
+ */
+const DRAWN_OPENING =
+	/^ {0,3}(?:[-+*][ \t]+[^\s*+_-]|[*_~]{0,3}\[[^[\]\n&\\]*[\p{L}\p{N}][^[\]\n&\\]*\]\(|`)/u;
+
+/**
+ * Whether a text draws something that no text appended to it can take out of view. Only a
+ * definition (`[x]: …`), a link's address and a character reference (`&amp;`) hide what is written
+ * into them, and Chat reads no HTML, so a letter or digit before any `[` or `&` stays drawn, and so
+ * does `DRAWN_OPENING`.
+ */
+function staysDrawn(text: string): boolean {
+	return WORD.test(text.split(/[[&]/, 1)[0]!) || DRAWN_OPENING.test(text);
+}
+
+/** What `draws` has read, by text: a streamed text is read again only when it has changed. */
+let read = new Map<string, boolean>();
+
+/**
+ * Whether Chat draws any of a message's text, read by the Markdown Chat draws it with
+ * (`drawsMarkdown`). Blank text, and text that stays drawn whatever follows it, are decided without
+ * reading it.
+ */
+function draws(text: string): boolean {
+	if (!text.trim()) return false;
+	if (staysDrawn(text)) return true;
+	let drawn = read.get(text);
+	if (drawn === undefined) {
+		if (read.size >= 500) read.clear();
+		drawn = drawsMarkdown(text);
+		read.set(text, drawn);
+	}
+	return drawn;
 }
 
 function append(result: Group[], message: Message): void {

@@ -22,6 +22,7 @@ import type { Record } from "./records";
 import { appendProseEffect, settleIntent } from "../conversation-plan/prose-job";
 import { appendFollowupEffect } from "./decision-followup";
 import { plannerToActOn } from "./answer-turns";
+import type { Saver } from "./answer-turns";
 import { decisionGeneration } from "./card-actions";
 import {
 	isCardDraftUntouched,
@@ -44,6 +45,8 @@ export type AnswerDecisionInput = {
 	decisionId: string;
 	revision: number;
 	resolver: string;
+	/** The answering person's id, whose change the answer's revision is (`DocumentTarget.cause`). */
+	by?: string;
 	optionIds?: string[];
 	text?: string;
 	answers?: { [questionId: string]: DecisionAnswerValue };
@@ -205,7 +208,9 @@ async function settleClaimed(
 	resolver: string,
 	claim: Store.Claim,
 	claimedAnswers: Question.Answer[],
-	onCommitted?: (intent: NonNullable<ReturnType<typeof settleIntent>>) => void,
+	onCommitted: ((intent: NonNullable<ReturnType<typeof settleIntent>>) => void) | undefined,
+	/** The answering person's id, whose change its revision is; null where nobody is named. */
+	cause: string | null,
 ): Promise<SettleAttempt> {
 	let invalid: string | undefined;
 	let failure: unknown;
@@ -313,25 +318,32 @@ async function settleClaimed(
 					closed: new Map(plan.questions.closed),
 				};
 				let complete = Store.stage(stagedQuestions, claim);
-				await Service.publishStaged(plan, server, roomId, {
-					...plan,
-					document: stagedDocument,
-					questions: stagedQuestions,
-					records,
-					conversationPlanPendingEffects: effects,
-					pendingCardActions: pending(
-						plan,
-						record,
-						{
-							kind: "decided",
-							id: cardId,
-							actor: resolver,
-							optionIds,
-						},
-						at,
-						claimedAnswers.map(Question.summarize).join("; "),
-					),
-				}, mutation);
+				await Service.publishStaged(
+					plan,
+					server,
+					roomId,
+					{
+						...plan,
+						document: stagedDocument,
+						questions: stagedQuestions,
+						records,
+						conversationPlanPendingEffects: effects,
+						pendingCardActions: pending(
+							plan,
+							record,
+							{
+								kind: "decided",
+								id: cardId,
+								actor: resolver,
+								optionIds,
+							},
+							at,
+							claimedAnswers.map(Question.summarize).join("; "),
+						),
+					},
+					mutation,
+					{ cause },
+				);
 				finish = complete;
 				if (intent) {
 					try {
@@ -407,7 +419,8 @@ function publishDecisionNotifications(
 /**
  * Answer an open or reopened decision explicitly (by card ID or any question ID) using the exact
  * same atomic staging, projection, persistence, broadcast, and Planner handoff core as browser
- * WebSocket submission.
+ * WebSocket submission. It is how agents answer (`/mcp` `answer_decision`, `orchestrate answer`),
+ * so `onPlannerAnswer` names no saver: the turn it starts acts for no one.
  */
 export async function answerDecision(
 	plan: Plan,
@@ -469,6 +482,7 @@ export async function answerDecision(
 		claim,
 		derived.answers,
 		callbacks?.onCommitted,
+		input.by ?? null,
 	);
 	if (!settled.ok) {
 		Store.rollback(plan.questions, claim);
@@ -507,8 +521,11 @@ export async function submit(
 	ws: Socket,
 	msg: Request<Wire.Submit.Ask>,
 	onCommitted?: (intent: NonNullable<ReturnType<typeof settleIntent>>) => void,
-	/** A saved answer the Planner asked for without waiting, which it should now act on. */
-	onPlannerAnswer?: (id: string, generation: number) => void,
+	/**
+	 * A saved answer the Planner asked for without waiting, which it should now act on, with the
+	 * person whose browser saved it. `answerDecision`, an agent's way to answer, names no one.
+	 */
+	onPlannerAnswer?: (id: string, generation: number, saver: Saver) => void,
 ): Promise<void> {
 	if (Service.implementationActive(plan)) return fail(ws, msg.rid, "implementation is active");
 	if (isRecordPaused(plan, msg.id)) {
@@ -540,6 +557,7 @@ export async function submit(
 		claimed.claim,
 		claimed.answers,
 		onCommitted,
+		ws.data.principalId,
 	);
 	if (!settled.ok) {
 		Store.rollback(plan.questions, claimed.claim);
@@ -573,7 +591,13 @@ export async function submit(
 		claimed.answers,
 		settled.optionIds,
 		claimed.claim.entry,
-		onPlannerAnswer,
+		onPlannerAnswer
+			&& ((id, generation) =>
+				onPlannerAnswer(id, generation, {
+					userId: ws.data.principalId,
+					handle: ws.data.handle,
+					claimantSessionId: ws.data.sessionId,
+				})),
 		() =>
 			reply(ws, msg.rid, {
 				kind: "question:submit",
@@ -582,6 +606,9 @@ export async function submit(
 				ok: true,
 				answers: claimed.answers,
 				resolver: ws.data.handle,
+				// The same handoff decision `publishDecisionNotifications` makes as it notifies.
+				plannerTurn: !!onPlannerAnswer
+					&& plannerToActOn(plan.records.get(msg.id)!, claimed.claim.entry),
 			}),
 	);
 }

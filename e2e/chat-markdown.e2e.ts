@@ -12,7 +12,7 @@ import { expectNoHorizontalOverflow } from "./responsive";
 import { expect, test } from "./room";
 
 import type { Chat } from "../packages/protocol/index";
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 
 const PHONE = {
 	hasTouch: true,
@@ -304,12 +304,12 @@ const WIDE = [
 	"| --- | --- | --- | --- | --- | --- |",
 	"| shared-queue-for-everyone-in-the-organisation | platform-engineering-and-reliability | retiring-in-march | eu-west-1 | needs-a-rollback-step-first | 1200 |",
 	"",
-	"```ts",
-	"export const longLine = 'a line that is much longer than the Chat pane is wide, so its block has to scroll sideways and cannot wrap';",
+	"```text",
+	"$ bun run e2e --grep 'a plain-text block keeps its lines, so this one is much wider than the Chat pane'",
 	"```",
 ].join("\n");
 
-test("a code block and a table wider than the message scroll, and the keyboard can reach and scroll them", async ({ join, page, seed }) => {
+test("a plain-text block and a table wider than the message scroll, and the keyboard can reach and scroll them", async ({ join, page, seed }) => {
 	await seed("# Lanes\n", { transcript: transcript(WIDE) });
 	await join("ana");
 	let message = messageOf(page);
@@ -497,39 +497,41 @@ test("a message's links stay the same elements while other people write", async 
 });
 
 /**
- * Counts, as the DevTools do, every Markdown parse a commit made: the function component react-markdown
- * draws, which is the one that has both the parser's options and the text as its children. Mounted
- * subtrees count whole; for the rest only fibers that differ from their alternate, since a subtree
- * that bailed out keeps the flags of the last time it rendered.
+ * Counts, as the DevTools do, what Markdown each commit read again: the elements it drew from a new
+ * parse, which carry a syntax node they did not carry before, outermost only, and the characters of
+ * the text each was read from. Mounted subtrees count whole; for the rest only fibers that differ
+ * from their alternate.
  */
-async function countParses(page: Page) {
+async function countReads(page: Page) {
 	await page.addInitScript(() => {
+		type Node = { position?: { start: { offset: number }; end: { offset: number } } };
 		type Fiber = {
 			alternate: Fiber | null;
 			child: Fiber | null;
 			sibling: Fiber | null;
-			flags: number;
-			memoizedProps: Record<string, unknown> | null;
+			memoizedProps: { node?: Node } | null;
 		};
-		let parses = 0;
-		Object.defineProperty(window, "__parses", { get: () => parses });
-		let count = (fiber: Fiber) => {
-			let props = fiber.memoizedProps;
-			if (
-				fiber.flags & 1 && props && typeof props === "object" && "unwrapDisallowed" in props
-				&& typeof props["children"] === "string"
-			) parses++;
+		let reads = 0;
+		let read = 0;
+		Object.defineProperty(window, "__reads", { get: () => reads });
+		Object.defineProperty(window, "__read", { get: () => read });
+		let count = (fiber: Fiber, inside: boolean, previous?: Fiber) => {
+			let node = fiber.memoizedProps?.node;
+			if (inside || !node?.position || previous?.memoizedProps?.node === node) return inside;
+			reads++;
+			read += node.position.end.offset - node.position.start.offset;
+			return true;
 		};
-		let mounted = (fiber: Fiber) => {
-			count(fiber);
-			for (let child = fiber.child; child; child = child.sibling) mounted(child);
+		let mounted = (fiber: Fiber, inside: boolean) => {
+			let now = count(fiber, inside);
+			for (let child = fiber.child; child; child = child.sibling) mounted(child, now);
 		};
-		let visit = (next: Fiber, previous: Fiber) => {
-			count(next);
+		let visit = (next: Fiber, previous: Fiber, inside: boolean) => {
+			let now = count(next, inside, previous);
 			if (next.child === previous.child) return;
 			for (let child = next.child; child; child = child.sibling) {
-				if (child.alternate) visit(child, child.alternate);
-				else mounted(child);
+				if (child.alternate) visit(child, child.alternate, now);
+				else mounted(child, now);
 			}
 		};
 		Object.defineProperty(window, "__REACT_DEVTOOLS_GLOBAL_HOOK__", {
@@ -538,8 +540,8 @@ async function countParses(page: Page) {
 				renderers: new Map(),
 				inject: () => 1,
 				onCommitFiberRoot: (_id: number, root: { current: Fiber }) => {
-					if (root.current.alternate) visit(root.current, root.current.alternate);
-					else mounted(root.current);
+					if (root.current.alternate) visit(root.current, root.current.alternate, false);
+					else mounted(root.current, false);
 				},
 				onCommitFiberUnmount() {},
 				onPostCommitFiberRoot() {},
@@ -547,12 +549,14 @@ async function countParses(page: Page) {
 			},
 		});
 	});
-	return () => page.evaluate(() => (window as unknown as { __parses: number }).__parses);
+	let reads = () => page.evaluate(() => (window as unknown as { __reads: number }).__reads);
+	let read = () => page.evaluate(() => (window as unknown as { __read: number }).__read);
+	return Object.assign(reads, { read });
 }
 
-test("each streamed update parses the message once, and the finished message is not parsed again", async ({ join, page, seed }) => {
+test("each streamed update reads the message once, and the finished message is not read again", async ({ join, page, seed }) => {
 	await seed("# Parses\n", { transcript: [] });
-	let parses = await countParses(page);
+	let reads = await countReads(page);
 	let send = await scripted(page);
 	await join("ana");
 	let entry = { id: "live", author: { kind: "agent" }, text: "", ts: 1_700_000_100 };
@@ -569,27 +573,27 @@ test("each streamed update parses the message once, and the finished message is 
 		});
 		return await live.count();
 	}).toBe(1);
-	// The page is quiet once nothing has been parsed for a moment.
+	// The page is quiet once nothing has been read for a moment.
 	let settle = async () => {
-		let last = await parses();
+		let last = await reads();
 		for (let still = 0; still < 6;) {
 			await page.waitForTimeout(80);
-			let now = await parses();
+			let now = await reads();
 			still = now === last ? still + 1 : 0;
 			last = now;
 		}
 		return last;
 	};
 	let before = await settle();
-	expect(before, "the first text was parsed").toBeGreaterThan(0);
+	expect(before, "the first text was read").toBeGreaterThan(0);
 	for (let step = 1; step <= 6; step++) {
 		send({ kind: "chat:delta", ts: 0, id: "live", text: ` word${step}` });
 		await expect(live).toContainText(`word${step}`);
 		let after = await settle();
-		expect(after - before, `parses made for update ${step}`).toBe(1);
+		expect(after - before, `paragraphs read for update ${step}`).toBe(1);
 		before = after;
 	}
-	// The message settles: one parse for the text the last delta already had, none for its status.
+	// The message settles: nothing is read again for its status.
 	send({
 		kind: "chat:message",
 		ts: 0,
@@ -600,5 +604,112 @@ test("each streamed update parses the message once, and the finished message is 
 		},
 	});
 	await expect(live).toHaveAttribute("data-status", "complete");
-	expect(await settle() - before, "parses made when the message finished").toBe(0);
+	expect(await settle() - before, "paragraphs read when the message finished").toBe(0);
+});
+
+/** A section of a long reply: a paragraph with a link, a list, a code block and a table. */
+function replySection(step: number): string {
+	return [
+		`**Step ${step}.** The cart invariant holds for *every* quantity, see [the bounds](https://example.com/${step}).`,
+		"- the item count stays under `MAX_ITEMS`\n- each quantity is positive",
+		`\`\`\`rust\nlet total_${step} = cart.items.iter().map(|item| item.quantity).sum();\n\`\`\``,
+		"| item | quantity |\n| --- | ---: |\n| apples | 3 |",
+	].join("\n\n");
+}
+
+/** A message's elements, with the ids its tooltips were given and its first words set aside. */
+async function drawn(message: Locator): Promise<string> {
+	return (await message.innerHTML()).replace("Copy 1.", "Step 1.").replace(
+		/base-ui-[^"]*/g,
+		"base-ui",
+	);
+}
+
+test("a long reply that streams parses only the block being written, and draws as one parse of it would", async ({ join, page, seed }) => {
+	await seed("# Long\n", { transcript: [] });
+	let reads = await countReads(page);
+	let send = await scripted(page);
+	await join("ana");
+	let text = Array.from({ length: 40 }, (_, index) => replySection(index + 1)).join("\n\n");
+	expect(text.length).toBeGreaterThan(12_000);
+	let entry = { id: "live", author: { kind: "agent" }, ts: 1_700_000_100 };
+	let live = chatOf(page).locator("[data-chat-markdown]").filter({ hasText: "Step 1." });
+	await expect.poll(async () => {
+		send({ kind: "chat:message", ts: 0, entry: { ...entry, text, streaming: true } });
+		return await live.count();
+	}).toBe(1);
+	let settle = async () => {
+		let last = await reads.read();
+		for (let still = 0; still < 6;) {
+			await page.waitForTimeout(80);
+			let now = await reads.read();
+			still = now === last ? still + 1 : 0;
+			last = now;
+		}
+		return last;
+	};
+	// The first piece cuts the finished blocks off what was parsed whole.
+	send({ kind: "chat:delta", ts: 0, id: "live", text: "\n\nThe last", at: text.length });
+	text += "\n\nThe last";
+	await expect(live).toContainText("The last");
+	let before = await settle();
+	for (let step = 1; step <= 8; step++) {
+		let piece = ` word${step}`;
+		send({ kind: "chat:delta", ts: 0, id: "live", text: piece, at: text.length });
+		text += piece;
+		await expect(live).toContainText(`word${step}`);
+		let after = await settle();
+		expect(after - before, `characters parsed for update ${step}`).toBeLessThan(200);
+		before = after;
+	}
+	send({ kind: "chat:message", ts: 0, entry: { ...entry, text } });
+	await expect(live).toHaveAttribute("data-status", "complete");
+	expect(await settle() - before, "characters parsed when the message finished").toBe(0);
+	// The same text in a message that never streamed is parsed whole, and draws the same.
+	send({
+		kind: "chat:message",
+		ts: 0,
+		entry: { ...entry, id: "copy", ts: 1_700_000_200, text: text.replace("Step 1.", "Copy 1.") },
+	});
+	let copy = chatOf(page).locator("[data-chat-markdown]").filter({ hasText: "Copy 1." });
+	await expect(copy).toHaveAttribute("data-status", "complete");
+	expect(await drawn(live)).toBe(await drawn(copy));
+});
+
+test("a streamed message whose finished copy says something else draws that copy as one parse would", async ({ join, page, seed }) => {
+	await seed("# Rewritten\n", { transcript: [] });
+	let send = await scripted(page);
+	await join("ana");
+	let text = "Step 1. First paragraph.\n\n- one\n- two\n\nThird";
+	let entry = { id: "live", author: { kind: "agent" }, ts: 1_700_000_100 };
+	let live = chatOf(page).locator("[data-chat-markdown]").filter({ hasText: "Step 1." });
+	await expect.poll(async () => {
+		send({ kind: "chat:message", ts: 0, entry: { ...entry, text, streaming: true } });
+		return await live.count();
+	}).toBe(1);
+	// More text, so the finished paragraph and list are cut off from the rest.
+	for (let piece of [" para", "graph"]) {
+		send({ kind: "chat:delta", ts: 0, id: "live", text: piece, at: text.length });
+		text += piece;
+		await expect(live).toContainText(text.slice(-12));
+	}
+	// The finished copy goes on in the first paragraph instead, right where it was cut.
+	let finished = "Step 1. First paragraph. It goes on.\n- one";
+	send({ kind: "chat:message", ts: 0, entry: { ...entry, text: finished } });
+	await expect(live).toHaveAttribute("data-status", "complete");
+	await expect(live.getByRole("listitem")).toHaveText(["one"]);
+	await expect(live.locator("p")).toHaveText(["Step 1. First paragraph. It goes on."]);
+	send({
+		kind: "chat:message",
+		ts: 0,
+		entry: {
+			...entry,
+			id: "copy",
+			ts: 1_700_000_200,
+			text: finished.replace("Step 1.", "Copy 1."),
+		},
+	});
+	let copy = chatOf(page).locator("[data-chat-markdown]").filter({ hasText: "Copy 1." });
+	await expect(copy).toHaveAttribute("data-status", "complete");
+	expect(await drawn(live)).toBe(await drawn(copy));
 });

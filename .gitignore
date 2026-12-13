@@ -53,3 +53,8 @@ vite.config.ts.timestamp-*
 
 # Python bytecode from dataset tooling
 __pycache__/
+
+# The session helper's Rust build.
+apps/session-helper/target/
+apps/standby-purge/target/
+apps/guest-bridge/target/

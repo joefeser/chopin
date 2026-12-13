@@ -1,13 +1,28 @@
 # Development startup checks
 
-Run `bun node_modules/@playwright/test/cli.js test --config e2e/startup/playwright.config.ts`.
-Chromium must already be installed (`bun run e2e:browsers`). The suite starts its own
-Vite server on port 5431; `STARTUP_PORT` changes that port. It intercepts HTTP API
-responses and needs no database or GitHub credentials.
+This Playwright suite verifies Chopin's development-mode startup, code splitting, and route-loading behavior for frontend contributors. These checks intercept HTTP API responses directly and require no database or GitHub credentials.
 
-The checks exercise delayed and failed developer feedback loading, preservation
-of interactive sign-in state when feedback arrives, and navigation without an
-open document loading no collaborative editor modules. They also check that document
-code loads before delayed metadata and cannot reopen a route after Back. CI runs
-this suite in the browser design job. The production integration suite excludes
-these dev-only tests.
+## Before you begin
+
+You need the following:
+
+- Playwright Chromium installed locally (`bun run e2e:browsers`), and on Linux its system libraries (`bun run e2e:deps`, which asks for `sudo` itself).
+- Port `5431` free on `127.0.0.1` (override with `STARTUP_PORT`).
+
+## Run the startup checks
+
+From the repository root, run the startup Playwright suite (it starts its own Vite server automatically):
+
+```bash
+bun node_modules/@playwright/test/cli.js test --config e2e/startup/playwright.config.ts
+```
+
+## What the suite verifies
+
+The suite checks these behaviors:
+
+- Delayed or failed developer-feedback loading preserves interactive sign-in state.
+- Navigating without an open document loads no collaborative editor modules.
+- Document code loads ahead of delayed metadata and can't reopen a route after navigating back.
+
+CI runs this suite in the browser design job; the production `bun run e2e` suite excludes these development-only tests.

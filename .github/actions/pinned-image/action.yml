@@ -1,0 +1,96 @@
+name: Pinned container image
+description: >-
+  A container image pinned by its digest, handed to a run's jobs through the Actions cache. The
+  `container images` job pulls each one once (`save: true`), the first time a run pins it, and
+  saves it; every other job restores it from there, so the dozens of jobs a run starts together
+  don't ask a registry for it at once (Google's mirror of Docker Hub answers such a burst with
+  429 Too Many Requests). Each load is checked by the image's ID (scripts/pinned-image.sh): an
+  archive that loads as another image is discarded, and one that is missing (an evicted cache
+  entry) or discarded is pulled by its digest instead. Loaded, it is tagged as the reference
+  without its digest (`postgres:17-alpine`), as compose and the scripts name it.
+inputs:
+  image:
+    description: The image, as name:tag@sha256:digest.
+    required: true
+  ids:
+    description: >-
+      The IDs `docker image inspect --format '{{.Id}}'` may give it, space-separated: its index
+      digest under Docker's containerd image store, its linux/amd64 config digest under the
+      classic one.
+    required: true
+  save:
+    description: "true in the job that pulls and saves it."
+    default: "false"
+  load:
+    description: >-
+      "false" to restore its archive without loading it, for a job that loads it in a step that
+      runs beside others (`scripts/pinned-image.sh load`): the archive is at `outputs.archive`, if
+      it was restored.
+    default: "true"
+outputs:
+  archive:
+    description: Where its archive is, as `docker save` wrote it, once restored.
+    value: ${{ steps.entry.outputs.archive }}
+runs:
+  using: composite
+  steps:
+    - name: Name the image's cache entry
+      id: entry
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+      run: |
+        case "$IMAGE" in
+          *:*@sha256:*) ;;
+          *) echo "$IMAGE isn't pinned by its digest (name:tag@sha256:digest)." >&2; exit 1 ;;
+        esac
+        name="${IMAGE%@*}"
+        digest="${IMAGE##*@sha256:}"
+        folder="$RUNNER_TEMP/images/$digest"
+        {
+          echo "key=image-${name//[\/:]/-}-$digest"
+          echo "folder=$folder"
+          echo "archive=$folder/image.tar"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Look for the image saved before
+      id: saved
+      if: inputs.save == 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ steps.entry.outputs.folder }}
+        key: ${{ steps.entry.outputs.key }}
+        lookup-only: true
+
+    - name: Pull it, once, by its digest
+      if: inputs.save == 'true' && steps.saved.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        IDS: ${{ inputs.ids }}
+        ARCHIVE: ${{ steps.entry.outputs.archive }}
+      run: '"$GITHUB_WORKSPACE/scripts/pinned-image.sh" pull "$IMAGE" "$IDS" "$ARCHIVE"'
+
+    - name: Save it for the run's jobs
+      if: inputs.save == 'true' && steps.saved.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ steps.entry.outputs.folder }}
+        key: ${{ steps.entry.outputs.key }}
+
+    # An evicted entry is no failure: the load below pulls the image by its digest instead.
+    - name: Restore the image saved for the run
+      if: inputs.save != 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ steps.entry.outputs.folder }}
+        key: ${{ steps.entry.outputs.key }}
+
+    - name: Load it into Docker, checked
+      if: inputs.save != 'true' && inputs.load == 'true'
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        IDS: ${{ inputs.ids }}
+        ARCHIVE: ${{ steps.entry.outputs.archive }}
+      run: '"$GITHUB_WORKSPACE/scripts/pinned-image.sh" load "$IMAGE" "$IDS" "$ARCHIVE"'

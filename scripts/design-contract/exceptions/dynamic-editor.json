@@ -116,7 +116,7 @@
 				1
 			]
 		],
-		"sourceHash": "231616fc46f8ab74c12eb62ee9f619ac2db50e09aa629f40be1adb577cb66b0d"
+		"sourceHash": "0e52ac67168a28feb45aff0e291f7a64687a26880e6ec5b20b829092ce1d1c86"
 	},
 	{
 		"file": "packages/editor/src/toolbar/bubble.tsx",
@@ -186,7 +186,7 @@
 				4
 			]
 		],
-		"sourceHash": "12e7f09fb6178d07df7b543160d3d003a7ea9cebac46e3cde741d966d3d8436d"
+		"sourceHash": "b4820307230d0e1968fecb5778c17159f9bd511698d08ba5ec2912c5c06b0c9b"
 	},
 	{
 		"file": "packages/editor/src/widgets/research-motion.tsx",
@@ -228,7 +228,7 @@
 				1
 			]
 		],
-		"sourceHash": "1f26c615a2aad52d944fbaacaae30fa875c2c97f89f0741add21e24dfc5820ca"
+		"sourceHash": "5465f1d999e6b43088dc3699f94298d677736446817cd061c6867887690014b0"
 	},
 	{
 		"file": "packages/editor/src/comment-layer.tsx",
@@ -256,7 +256,7 @@
 				1
 			]
 		],
-		"sourceHash": "1f26c615a2aad52d944fbaacaae30fa875c2c97f89f0741add21e24dfc5820ca"
+		"sourceHash": "5465f1d999e6b43088dc3699f94298d677736446817cd061c6867887690014b0"
 	},
 	{
 		"file": "packages/editor/src/table/rails.tsx",
@@ -375,7 +375,7 @@
 				2
 			]
 		],
-		"sourceHash": "a557103c3f6921c513f535e1008fd28e489b92057232d371b046f0e6968d0109"
+		"sourceHash": "ff2ebb5cab41f6b269e7ee153378c54a2090279f11d17705d536bc7db3e5d63d"
 	},
 	{
 		"file": "packages/editor/src/collaboration.tsx",
@@ -396,7 +396,7 @@
 				1
 			]
 		],
-		"sourceHash": "711738471d9ff7f1c93994cdd916065a6dfdd0dd036f77a1d4666ef5041cc756"
+		"sourceHash": "37d1343d5e9832c7c0f22ecc8eb46ec8d91219b91ca52e3f00c270e1854ed482"
 	},
 	{
 		"file": "packages/editor/src/widgets/questionnaire.tsx",
@@ -417,7 +417,7 @@
 				1
 			]
 		],
-		"sourceHash": "a5a2cb9233ce48ddde7f80b9ff2536f58620441cd31a3ab04891ed5bd8950dbd"
+		"sourceHash": "65bc8097869e972b81cd56989772dfa2ceaaf965d2d8cc24c17279a23cbf0365"
 	},
 	{
 		"file": "packages/editor/src/widgets/code-view.tsx",
@@ -431,7 +431,21 @@
 				1
 			]
 		],
-		"sourceHash": "80b9b15831538ab0e073d209e519dcc22309d66566f15a97ff192be65778eaa2"
+		"sourceHash": "2f708ffba696808e3fa85a73dd7a3ba83cf91065f3bc39d5b7ee9631ccc0ba00"
+	},
+	{
+		"file": "packages/editor/src/widgets/diagram-contrast.ts",
+		"reason": "Settles a Mermaid drawing's own colours (its author's classDef/style and its kind's palette, user-authored content) for the theme: writes fill, background-color, stroke or color on drawing elements only, each a page ink token or a colour computed from the author's to reach WCAG AA on what is painted behind it.",
+		"cases": [
+			[
+				"dynamic",
+				"*",
+				"value",
+				"DOM setProperty > element.style.setProperty > settleContrast",
+				1
+			]
+		],
+		"sourceHash": "15f998f4649c1e8c7c36b4c0d3d5cfc0e3a48185e7e23700e72b85f458084b9d"
 	},
 	{
 		"file": "packages/editor/src/changes.ts",
@@ -480,7 +494,7 @@
 				1
 			]
 		],
-		"sourceHash": "a5a2cb9233ce48ddde7f80b9ff2536f58620441cd31a3ab04891ed5bd8950dbd"
+		"sourceHash": "65bc8097869e972b81cd56989772dfa2ceaaf965d2d8cc24c17279a23cbf0365"
 	},
 	{
 		"file": "packages/editor/src/resolved-layer.tsx",

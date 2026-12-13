@@ -2,6 +2,7 @@
 
 import { claim, Graphs } from "./graphs";
 import { claimEligibility, historyFor, implementationLifecycle, transition } from "./lifecycle";
+import { markPlanState, planStateBlocker } from "./plan-state";
 import * as Comments from "../comments/service";
 import { drain, exclusive, persistExclusive, source } from "../plan/service";
 import { broadcast } from "../wire";
@@ -10,6 +11,7 @@ import { announceImplementation } from "./notifications";
 import type { Plan } from "../plan/service";
 import type { ClaimInput, ClaimResult, Graph, GraphAdapter, Result } from "./graphs";
 import type { LifecycleInput, LifecycleResult } from "./lifecycle";
+import type { PlanStateMark, PlanStateOutcome } from "./plan-state";
 
 const adapter: GraphAdapter<Plan> = {
 	async transact(plan, change): Promise<Result<Graph>> {
@@ -84,9 +86,6 @@ export function reportImplementationLifecycle(
 ): Promise<LifecycleResult> {
 	return exclusive(plan, async () => {
 		if (!plan.graph) return { kind: "refused", reason: "inactive" };
-		let build = plan.persistence.liveBuild && !plan.live
-			? plan.builds.find(item => item.id === plan.execution?.id)
-			: undefined;
 		let result = transition(
 			{
 				graph: plan.graph,
@@ -94,7 +93,6 @@ export function reportImplementationLifecycle(
 				lifecycle: plan.lifecycle,
 			},
 			input,
-			!!build,
 		);
 		if (result.kind !== "accepted") return result;
 		let previous = {
@@ -107,9 +105,9 @@ export function reportImplementationLifecycle(
 		plan.execution = result.state.execution;
 		plan.lifecycle = result.state.lifecycle;
 		let archived = result.state.lifecycle.history.at(-1);
-		// Without LIVE_BUILD a browser build that delivered still records its built source, so the
-		// document can count later edits and a person can build them onto the same pull requests.
-		let manual = !plan.persistence.liveBuild && !plan.live && !result.state.execution
+		// A build that delivered records its built source, so the document can count later edits and
+		// a person can build them onto the same pull requests.
+		let manual = !plan.live && !result.state.execution
 				&& archived?.run.id === previous.execution?.id
 			? plan.builds.find(item => item.id === archived?.run.id && item.kind !== "rebuild")
 			: undefined;
@@ -132,24 +130,6 @@ export function reportImplementationLifecycle(
 					],
 				};
 			}
-		}
-		if (build && !result.state.execution && archived?.run.id === build.id && archived.live) {
-			let delivered = historyFor(result.state.graph, result.state.lifecycle).at(-1)!;
-			plan.live = {
-				buildId: build.id,
-				user: build.user,
-				repositoryId: build.repositoryId,
-				checkout: structuredClone(build.checkout),
-				baseRevision: plan.revision,
-				baseSource: source(plan),
-				pullRequests: [
-					...new Set(
-						delivered.progress.tasks.flatMap(task =>
-							task.state === "completed" && task.pullRequest ? [task.pullRequest.url] : []
-						),
-					),
-				],
-			};
 		}
 		try {
 			await persistExclusive(plan, true);
@@ -188,7 +168,10 @@ export function implementationReadiness(
 	return blockers.length > 0 ? { ok: false, blockers } : { ok: true, revision: plan.revision };
 }
 
-/** Record-backed blockers shared by drafting, first builds and rebuilds. */
+/**
+ * Record-backed blockers shared by drafting, first builds and rebuilds, and the plan's state: a
+ * plan marked a draft, or marked ready on an earlier revision, holds every build.
+ */
 export async function planningReadiness(plan: Plan, revision: unknown) {
 	let investigations = (await plan.persistence.storage.experiments.list(plan.id))
 		.filter(value => value.buildBlocker)
@@ -196,5 +179,43 @@ export async function planningReadiness(plan: Plan, revision: unknown) {
 	let ready = implementationReadiness(plan, revision);
 	let blockers = ready.ok ? [] : [...ready.blockers];
 	if (investigations.length > 0) blockers.push("required investigations");
-	return { ok: blockers.length === 0, blockers, investigations };
+	let draft = planStateBlocker(plan.planState, plan.revision);
+	if (draft) blockers.push(draft);
+	return { ok: blockers.length === 0, blockers, investigations, ...(draft ? { draft } : {}) };
+}
+
+/** Whether a build of the plan, a first build or a rebuild, is queued, starting or running. */
+export function buildRunning(plan: Plan): boolean {
+	return plan.builds.some(build => ["queued", "starting", "running"].includes(build.state));
+}
+
+/**
+ * Record a mark on `plan` for a caller already holding its `exclusive`: persisted, then announced.
+ * A draft mark without a revision is for the current one. While a build of the plan runs, a draft
+ * is refused, whoever asks. Builds are queued and end under the same `exclusive`, so a build never
+ * runs on a plan converted to a draft. A key already applied still changes nothing.
+ */
+export async function applyPlanState(
+	plan: Plan,
+	mark: Omit<PlanStateMark, "revision"> & { revision?: number },
+): Promise<PlanStateOutcome> {
+	if (mark.state === "draft" && !plan.planState?.keys.includes(mark.key) && buildRunning(plan)) {
+		return { kind: "building" };
+	}
+	let outcome = markPlanState(
+		plan.planState,
+		{ ...mark, revision: mark.revision ?? plan.revision },
+		plan.revision,
+	);
+	if (outcome.kind !== "recorded" || !outcome.changed) return outcome;
+	let previous = plan.planState;
+	plan.planState = outcome.state;
+	try {
+		await persistExclusive(plan);
+	} catch (err) {
+		plan.planState = previous;
+		throw err;
+	}
+	announceImplementation(plan);
+	return outcome;
 }

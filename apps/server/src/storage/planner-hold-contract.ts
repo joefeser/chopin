@@ -390,5 +390,143 @@ export function plannerHoldContract(name: string, factory: StorageFactory) {
 				await storage.close();
 			}
 		});
+
+		test("batch-replaces multiple browser and machine holds atomically with fencing and machine checks", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { userId, lease } = await userAndChannel(storage);
+				let sessionId = await login(storage, userId);
+				let docA = await document(storage, userId);
+				let docB = await document(storage, userId);
+				let docC = await document(storage, userId);
+				let liveMachine = machine(userId, { label: "live-box" });
+				await storage.machines.create(liveMachine);
+				let revokedMachine = machine(userId, { label: "revoked-box" });
+				await storage.machines.create(revokedMachine);
+				await storage.machines.revoke(lease, revokedMachine.id, userId, later(10));
+
+				// Empty batch is a safe no-op.
+				await storage.plannerHolds.putMany(lease, []);
+				expect(await storage.plannerHolds.get(docA)).toBeUndefined();
+
+				let holdA = hold(docA, userId, sessionId, {
+					generation: 2,
+					handoverUntil: later(60),
+				});
+				let holdB: PlannerLinkHold = {
+					channelId: docB,
+					userId,
+					login: "octocat",
+					generation: 3,
+					machineId: liveMachine.id,
+					machine: "live-box",
+					sessions: [{ id: "s-1", waiting: ["r-1"], owed: [], stops: [] }],
+					suspendedAt: AT,
+					handoverUntil: later(60),
+				};
+				// Duplicate channelId in one batch keeps the last entry cleanly.
+				let holdAUpdated = { ...holdA, generation: 4 };
+				await storage.plannerHolds.putMany(lease, [holdA, holdB, holdAUpdated]);
+				expect(await storage.plannerHolds.get(docA)).toEqual({
+					...holdAUpdated,
+					fencing: lease.fencing,
+				});
+				expect(await storage.plannerHolds.get(docB)).toEqual({
+					...holdB,
+					fencing: lease.fencing,
+				});
+
+				// Stale fencing token rejects the whole batch and writes nothing.
+				let stale = { ...lease, fencing: lease.fencing + 1 };
+				expect(
+					await failure(storage.plannerHolds.putMany(stale, [hold(docC, userId, sessionId)])),
+				).toBe("conflict");
+				expect(await storage.plannerHolds.get(docC)).toBeUndefined();
+
+				// A revoked machine in the batch rejects atomically with no partial write of docC.
+				expect(
+					await failure(
+						storage.plannerHolds.putMany(lease, [
+							hold(docC, userId, sessionId),
+							{
+								channelId: docA,
+								userId,
+								login: "octocat",
+								generation: 5,
+								machineId: revokedMachine.id,
+								machine: "revoked-box",
+								sessions: [],
+								suspendedAt: AT,
+							},
+						]),
+					),
+				).toBe("conflict");
+				expect(await storage.plannerHolds.get(docC)).toBeUndefined();
+				expect((await storage.plannerHolds.get(docA))?.generation).toBe(4);
+
+				// Even when a later duplicate for the same channel names a live machine or browser login,
+				// an earlier entry naming a revoked machine still rejects the batch atomically on both
+				// Memory and PostgreSQL backends.
+				expect(
+					await failure(
+						storage.plannerHolds.putMany(lease, [
+							{
+								channelId: docC,
+								userId,
+								login: "octocat",
+								generation: 1,
+								machineId: revokedMachine.id,
+								machine: "revoked-box",
+								sessions: [],
+								suspendedAt: AT,
+							},
+							{
+								channelId: docC,
+								userId,
+								login: "octocat",
+								generation: 2,
+								machineId: liveMachine.id,
+								machine: "live-box",
+								sessions: [],
+								suspendedAt: AT,
+							},
+						]),
+					),
+				).toBe("conflict");
+				expect(await storage.plannerHolds.get(docC)).toBeUndefined();
+
+				expect(
+					await failure(
+						storage.plannerHolds.putMany(lease, [
+							{
+								channelId: docC,
+								userId,
+								login: "octocat",
+								generation: 1,
+								machineId: revokedMachine.id,
+								machine: "revoked-box",
+								sessions: [],
+								suspendedAt: AT,
+							},
+							hold(docC, userId, sessionId, { generation: 2 }),
+						]),
+					),
+				).toBe("conflict");
+				expect(await storage.plannerHolds.get(docC)).toBeUndefined();
+
+				// For duplicate entries on the same channel without revoked/missing machines, last entry
+				// wins and non-machine references are validated on the written row identically on Memory and PG.
+				await storage.plannerHolds.putMany(lease, [
+					hold(docC, id("nobody-user"), id("nobody-session"), { generation: 1 }),
+					hold(docC, userId, sessionId, { generation: 7 }),
+				]);
+				expect(await storage.plannerHolds.get(docC)).toEqual({
+					...hold(docC, userId, sessionId, { generation: 7 }),
+					fencing: lease.fencing,
+				});
+			} finally {
+				await storage.close();
+			}
+		});
 	});
 }

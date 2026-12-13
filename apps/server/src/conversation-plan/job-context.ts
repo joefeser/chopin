@@ -5,6 +5,7 @@
  */
 
 import type * as Chat from "../chat/service";
+import type { Payer } from "../ai/payer";
 import type { Job } from "./jobs";
 import type { Plan as OpenPlan } from "../plan/service";
 import { proseJobTrigger } from "../questions/card-actions";
@@ -20,6 +21,9 @@ type Plan = Work & {
 	chat: { owner?: { sessionId: string } };
 	persistence: Pick<OpenPlan["persistence"], "committedSidecar">;
 };
+
+/** The key a Chat's latest bind is remembered under, which no message caused. */
+export const AUTHENTICATED = "authenticated-context";
 
 export function createJobContexts() {
 	let byPlan = new WeakMap<Plan, Map<string, Chat.Room>>();
@@ -75,6 +79,9 @@ export function createJobContexts() {
 		);
 		if (latest) needed.add(latest[0]);
 		if (owner) needed.add(owner[0]);
+		// A heading whose own message is gone is the latest sender's to pay for (`payer`).
+		let said = entries.filter(([key]) => key !== AUTHENTICATED).at(-1);
+		if (said) needed.add(said[0]);
 		for (let id of byMessage.keys()) {
 			if (!needed.has(id)) byMessage.delete(id);
 		}
@@ -142,6 +149,20 @@ export function createJobContexts() {
 		any(plan: Plan): Chat.Room | undefined {
 			prune(plan);
 			return [...(byPlan.get(plan)?.values() ?? [])].at(-1);
+		},
+		/**
+		 * The member whose action set `job` off, whose AI accounts its turn runs on: the person of the
+		 * context its trigger was accepted or remembered under (their message, Save or Retry), or, for
+		 * a heading, which titles what was said last, of the latest one. None otherwise.
+		 */
+		payer(plan: Plan, job: Job): Payer | undefined {
+			prune(plan);
+			let byMessage = byPlan.get(plan);
+			// A heading titles what was said: the latest message's sender, never whoever's socket last
+			// bound the Chat (`authenticated-context`), who may only have typed or reacted.
+			let said = [...(byMessage ?? [])].filter(([key]) => key !== AUTHENTICATED).at(-1)?.[1];
+			let triggered = byMessage?.get(job.trigger) ?? (job.kind === "heading" ? said : undefined);
+			return triggered?.person;
 		},
 		claim(
 			plan: Plan,

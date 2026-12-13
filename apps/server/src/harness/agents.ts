@@ -5,6 +5,7 @@ import { z } from "zod";
 import { type DocumentRoom, documentTools } from "../agent/tools";
 import { type HostedRepository, repositoryTools } from "../agent/repository";
 import { jobTools, scopedJobTools } from "../agent/job-tools";
+import { READ_TOOLS } from "../agent/job-scope";
 import { createScopedTools } from "../agent/scoped-tools";
 import { threadNoteTool } from "../agent/thread-note-tool";
 import type { ConversationPlan } from "@chopin/protocol";
@@ -65,8 +66,8 @@ type PlannerCallOptions = {
 };
 
 /**
- * Tells the chat when a host tool's own execution ends; the harness reports its result
- * only at step end. A `toolSignal` stops the tool as the caller's signal does.
+ * Tells the Chat or thread whose turn this is when a host tool's own execution ends; the harness
+ * reports its result only at step end. A `toolSignal` stops the tool as the caller's signal does.
  */
 function reporting(tools: ToolSet, room: DocumentRoom, toolSignal?: AbortSignal): ToolSet {
 	return Object.fromEntries(
@@ -79,16 +80,18 @@ function reporting(tools: ToolSet, room: DocumentRoom, toolSignal?: AbortSignal)
 					let output: Awaited<ReturnType<typeof execute>>;
 					let stops = [options.abortSignal, toolSignal].filter(signal => signal !== undefined);
 					try {
+						// A call that may change something runs only once Chat has saved that it may.
+						if (!READ_TOOLS.has(name)) await room.beforeWrite?.();
 						output = await execute(
 							input,
 							toolSignal ? { ...options, abortSignal: AbortSignal.any(stops) } : options,
 						);
 					} catch (error) {
-						room.plan.chat?.toolFinished?.(options.toolCallId, error, false);
+						room.toolFinished?.(options.toolCallId, error, false);
 						throw error;
 					}
 					if (typeof output !== "object" || output === null || !(Symbol.asyncIterator in output)) {
-						room.plan.chat?.toolFinished?.(options.toolCallId, output, true);
+						room.toolFinished?.(options.toolCallId, output, true);
 					}
 					return output;
 				},
@@ -122,17 +125,19 @@ export function createPlannerAgent(
 		prepareCall: ({ options, ...rest }) => {
 			let turnTools: ToolSet = { ...rest.tools, ...options.githubTools };
 			if (noting) turnTools[THREAD_NOTE_TOOL_NAME] = threadNoteTool(options.tellChat);
+			// What this turn's tools write is its person's, however late they commit.
+			let room = options.room.turn?.() ?? options.room;
 			return {
 				...rest,
 				model: options.model,
 				instructions: options.instructions,
 				tools: reaction ? {} : reporting(
-					scopedJobTools(turnTools, options.room),
-					options.room,
+					scopedJobTools(turnTools, room),
+					room,
 					options.toolSignal,
 				),
 				toolsContext: Object.fromEntries(names.map(name => [name, {
-					room: options.room,
+					room,
 					repository: options.repository,
 					owner: options.owner,
 				}])),

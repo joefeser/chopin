@@ -10,6 +10,7 @@ import * as workerSession from "./worker-session";
 import { executionDiagnostic, JobExecutionError } from "./registry";
 
 import { WebSearchTimeoutError } from "../harness/web-search";
+import { researchFailureMessage } from "../research/request-view";
 import {
 	observedWebSourceUrls,
 	parseResearchAnswerArtifact,
@@ -580,6 +581,34 @@ describe("research workspace execution", () => {
 		}
 	});
 
+	it("searches the web for nobody else when whoever asked isn't signed in, and says so", async () => {
+		let web = spyOn(webSearch, "webSearchTool");
+		let opening = spyOn(workerSession, "openWorkerSession");
+		try {
+			let definition = researchEvidenceDefinition({ config: { agent: true, model: "test-model" } });
+			let asked = execution("research-evidence", {
+				workspaceId: WORKSPACE_ID,
+				turnId: TURN_ID,
+				query: QUERY,
+			});
+			let error = await definition.execute({
+				...asked,
+				credential: { ...asked.credential, token: undefined } as typeof asked.credential,
+			}).then(() => undefined, error => error);
+			expect(error).toBeInstanceOf(JobExecutionError);
+			expect(error.progressReason).toBe("web-search-signed-out");
+			expect(researchFailureMessage(error.progressReason)).toBe(
+				"Public web search runs on the GitHub sign-in of whoever asked, and they aren't signed in "
+					+ "right now. Sign in, then ask again.",
+			);
+			expect(web).not.toHaveBeenCalled();
+			expect(opening).not.toHaveBeenCalled();
+		} finally {
+			opening.mockRestore();
+			web.mockRestore();
+		}
+	});
+
 	it("keeps the public evidence worker input isolated and retries once", async () => {
 		let observed: unknown;
 		let progress: string[] = [];
@@ -613,6 +642,33 @@ describe("research workspace execution", () => {
 		});
 		expect(progress).toEqual(["public-web:started", "public-web:completed"]);
 		expect(artifact).toMatchObject({ ...input, model: "research-model" });
+	});
+
+	it("records the model its payer's own accounts ran, never the operator's they lack", async () => {
+		let named = (configured: string) =>
+			configured === "research-model" ? "github-copilot/gpt-6.1-sol" : configured;
+		let paid = <T extends JobExecution>(run: T): T => ({
+			...run,
+			credential: { ...run.credential, model: named } as T["credential"],
+		});
+		let evidence = researchEvidenceDefinition({
+			config: { agent: true, model: "research-model" },
+			engine: async () => ({ findings: ["Public finding"], sources: [PUBLIC_SOURCE] }),
+		});
+		let found = await evidence.execute(paid(execution("research-evidence", {
+			workspaceId: WORKSPACE_ID,
+			turnId: TURN_ID,
+			query: QUERY,
+		})));
+		expect(found.model).toBe("github-copilot/gpt-6.1-sol");
+		let answers = researchAnswerDefinition({
+			config: { agent: true, model: "research-model" },
+			engines: answerEngines(),
+		});
+		for (let input of [initialInput(), followUpInput()]) {
+			let answered = await answers.execute(paid(execution("research-answer", input)));
+			expect(answered.model).toBe("github-copilot/gpt-6.1-sol");
+		}
 	});
 
 	it("takes the evidence attempt deadline from configuration", () => {
@@ -899,6 +955,7 @@ it("research artifacts record the attached client when the operator configured n
 	let artifact = await definition.execute({
 		job: { channelId: "channel" },
 		input,
+		credential: { kind: "active-planner", token: "ghu_owner", authorize: async () => true },
 		progress: async () => {},
 	} as unknown as JobExecution<ResearchEvidenceInput>);
 

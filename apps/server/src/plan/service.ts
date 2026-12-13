@@ -9,6 +9,8 @@ import {
 } from "@chopin/dialect";
 import { locksEditing, releaseEndedRun, restoreBuilds, restoreLive } from "../tasks/builds";
 import { restorePlanSources } from "../tasks/plan-source";
+import { restorePlanState } from "../tasks/plan-state";
+import { childSidecarWithoutConversation } from "../storage/child-conversation";
 import {
 	announceImplementation,
 	implementationStatus,
@@ -40,7 +42,7 @@ import { restoreState as restoreConversationPlan } from "../conversation-plan/do
 import { assertEventCapacity } from "../conversation-plan/events";
 import { assertOptionCapacity } from "../conversation-plan/option-capacity";
 import { type Effect, restoreEffectOutbox } from "../conversation-plan/effects";
-import * as Jobs from "../conversation-plan/jobs";
+import { savedJobs } from "../conversation-plan/job-reasons";
 import { restorePendingCardActions } from "../questions/card-actions";
 import { validateNotice, validateScopedNotices } from "./notice-validation";
 
@@ -48,12 +50,15 @@ import * as presence from "./presence";
 import * as edit from "./edit";
 import * as room from "./room";
 import * as Chat from "../chat/service";
+import { handedTurn } from "../harness/remote/handed-turns";
 import { validateReactions } from "../chat/reactions";
 import { restoreReferences } from "../chat/references";
 import { savedImages, savedRefusals } from "../chat/images";
 import { entriesForStorage, mergePointers } from "../chat/stored-pointers";
 import * as Comments from "../comments/service";
 import * as Questions from "../questions/service";
+import { sidecarOpenCards } from "../questions/open-cards";
+import type { OpenCard } from "../questions/open-cards";
 import { sidecarUnansweredDecisions } from "../questions/unanswered";
 import { claim, restore as restoreGraph, restoreRun } from "../tasks/graphs";
 import { restoreCoordinationOps } from "../tasks/coordination-ops";
@@ -70,21 +75,42 @@ import type { Titling } from "../channels/document-title";
 import type { Document } from "./room";
 import type { Block } from "./edit";
 import type { Brief, CreationOrigin } from "../mcp";
-import { researchProjectionAllowed, ResearchProjectionConflict } from "../storage/model";
+import {
+	type CommitStanding,
+	researchProjectionAllowed,
+	ResearchProjectionConflict,
+	StandingEnded,
+} from "../storage/model";
+import {
+	ChannelArchived,
+	ChannelEpochChanged,
+	ChannelMissing,
+	StorageUnreachable,
+} from "../storage/errors";
+import { finalizeTitleReceipt } from "../storage/title";
 import type {
+	AgentState,
+	CatchUpResult,
 	ChannelRecord,
+	ChatQueueRow,
 	InitialChannel,
 	JsonValue,
 	Lease,
+	PreReadCursor,
 	ResearchProjectionChange,
 	StoredChannel,
+	TranscriptDelta,
+	TranscriptEntryMeta,
+	TranscriptEntryRow,
 } from "../storage/model";
 import type { StorageAdapter } from "../storage/port";
 import type { PendingCardAction } from "../questions/card-actions";
 import type { ClaimInput, ClaimResult, Graph, Run } from "../tasks/graphs";
 import type { CoordinationOpRecord } from "../tasks/coordination-ops";
 import type { LiveBuild } from "../tasks/builds";
+import type { BuildNotice } from "../tasks/build-notices";
 import type { PlanSource } from "../tasks/plan-source";
+import type { PlanState } from "../tasks/plan-state";
 import type { Lifecycle, LifecycleInput, LifecycleResult } from "../tasks/lifecycle";
 
 /** Updates are grouped for this long before being applied together. */
@@ -110,13 +136,14 @@ const INVALID_WINDOW_MS = 10 * 60 * 1_000;
 /** Close code for a client that keeps sending updates the document rejects. */
 const ABUSIVE = 4003;
 
-/** Close code for a client that keeps sending updates faster than the limit. */
-const TOO_FAST = 4429;
+/** Close code for a client that keeps sending updates, or frames, faster than the limit. */
+export const TOO_FAST = 4429;
 
 type Queued = {
 	ws: Socket;
 	rid: string;
 	id: string;
+	epoch: string;
 	update: Uint8Array;
 };
 
@@ -135,26 +162,45 @@ export type Backend = {
 	/** Product documents enforce a leading title; standalone domain rooms remain generic. */
 	documentTitles?: boolean;
 	/**
+	 * Whether the Planner's harness keeps the agent's session, so a reply cut off after it called a
+	 * write can be gone on with (`Chat.RestoreOptions.continues`).
+	 */
+	continuesCutTurns?: boolean;
+	/**
 	 * A document's room has opened: a rebuilt remote Planner hold waits again, for its client, for
 	 * the answers to the questions it left open there.
 	 */
 	rejoinPlannerQuestions?: (plan: Plan, server: Server<SocketData>) => void;
 	storage: StorageAdapter;
 	lease: () => Lease;
+	/**
+	 * Whether this process holds the writer lease now. A save the database dropped is tried again
+	 * only while it does; without it, or once it ends, the save fails and `fatal` runs.
+	 */
+	writer?: () => boolean;
 	fatal: (error: unknown) => void;
 	onDocumentPersisted?: (target: DocumentTarget) => void;
 	onChannelRenamed?: (channel: ChannelRecord) => void;
-	/** Keep a finished build's source so later edits can rebuild onto its pull requests. */
-	liveBuild?: boolean;
-	/** A build reached a terminal state after its stop was persisted. */
-	onBuildStopped?: (channelId: string) => void;
+	/** A build, `buildId`, reached a terminal state after its stop was persisted. */
+	onBuildStopped?: (channelId: string, buildId: string) => void;
 	/** A document's editing lock was released and announced. */
 	onEditingUnlocked?: (channelId: string) => void;
 	/**
-	 * A build opened a pull request or ended, after it was persisted: post the line in Chat. Called
-	 * once per notice for each open plan; the notice's ID keeps a repeat to one line.
+	 * A build opened a pull request or ended, after it was persisted: post the line in Chat, and hand
+	 * a build that stopped before it finished to the Planner. Called once per notice for each open
+	 * plan; the notice's ID keeps a repeat to one line.
 	 */
-	onBuildNotice?: (channelId: string, notice: { id: string; text: string }) => void;
+	onBuildNotice?: (channelId: string, notice: BuildNotice) => void;
+	/**
+	 * A document's in-memory plan was discarded after storage refused a write as archived, missing, or
+	 * stale-epoch: detach it from the active rooms map, reset only sockets in `refusedSockets` whose
+	 * batch was refused, and close every connected socket so the next open reloads cleanly from storage.
+	 */
+	onDiscard?: (
+		channelId: string,
+		reason: DiscardReason,
+		refusedSockets?: ReadonlySet<Socket>,
+	) => void;
 };
 
 export type DocumentTarget = {
@@ -173,6 +219,13 @@ export type DocumentTarget = {
 	author?: string;
 	/** Starts a new history session, so a restore never overwrites the session before it. */
 	newSession?: boolean;
+	/**
+	 * Who caused this revision, whose AI accounts the work it sets off runs on: its `author`, or,
+	 * for a change Chopin wrote, the person who caused the Planner turn that wrote it. Null for one
+	 * nobody caused (an edit made as nobody, or in a turn nobody caused), which sets off no work on
+	 * anyone's accounts; absent where a commit said nothing of it. In memory only.
+	 */
+	cause?: string | null;
 };
 
 /** Durable MCP context for a document created through the hosted surface. */
@@ -219,24 +272,52 @@ export type McpUpdateRecord = {
 type Persistence = Backend & {
 	channelId: string;
 	repositoryId: string;
+	channel: ChannelRecord;
 	committedUnanswered: number;
+	/** The open-card summary storage holds for the document (`sidecarOpenCards`), as JSON. */
+	committedOpenCards: string;
 	committedTitle: string;
 	pendingChannel?: ChannelRecord;
 	revision: number;
 	sequence: number;
+	/** The text of what storage holds of the sidecar (`sidecarKey`), to spot a save that changes nothing. */
 	lastSidecar: string;
+	/** The Chat storage holds, which a document edit's commit keeps (`commit`); unknown until it is read. */
+	storedChat?: ChatPart;
 	checkpointTimer: ReturnType<typeof setTimeout> | undefined;
 	committedEpoch: string;
 	committedSource: string;
-	committedDocument: Uint8Array;
+	/**
+	 * The document as committed: its last Yjs state written out whole, what each commit since changed
+	 * in it, and the state vector of the last commit's document, which a staged copy's change is taken
+	 * from (`changedSince`).
+	 */
+	committed: { base: Uint8Array; since: Uint8Array[]; vector: Uint8Array };
+	/** What the live document changed since its last commit (`follow`). */
+	changes?: Changes;
+	/** What typing may commit alone (`Anchored`), as of the last commit that left it so. */
+	anchored?: Anchored;
 	committedSidecar: JsonValue;
 	/** The revision and sequence this process last wrote a checkpoint for. */
 	checkpointed?: { revision: number; sequence: number };
+	/** Set once a per-document archived/missing/epoch-changed refusal discards this plan's live state. */
+	discarded?: DiscardReason;
+	/** Ensures live document/presence/question resources are torn down at most once. */
+	destroyed?: boolean;
+	/** The last sequence the stored checkpoint covers: the journal holds what follows it. */
+	journalFrom: number;
+	/** When the first commit the stored checkpoint doesn't cover was made (`performance.now()`). */
+	uncheckpointedSince?: number;
 	closing: boolean;
 	/** The member whose batch is committing, for derived work that follows their edit. */
 	editor?: string;
 	/** The person an MCP rewrite is committing for; credited in history but not an editor. */
 	author?: string;
+	/**
+	 * Who caused the change committing, credited nowhere (`publish`, `publishStaged`): the person
+	 * whose Planner turn or own action made it. Null, or absent, when nobody did.
+	 */
+	cause?: string | null;
 	/** The committing rewrite is a restore, which history keeps as its own session. */
 	newSession?: boolean;
 };
@@ -247,11 +328,115 @@ type Captured = {
 	revision: number;
 	epoch: string;
 	source: string;
-	sourceHash: string;
-	document: Uint8Array;
+	/**
+	 * The document's Yjs state: whole where the caller stores it whole (`capture`'s `whole`), and
+	 * otherwise what changed in it since the last commit (`changed`, none when nothing did), with its
+	 * state vector now.
+	 */
+	document?: Uint8Array;
+	changed?: Uint8Array;
+	vector: Uint8Array;
+	/** For the live document: its changes this takes, up to `through` (`Changes.from`). */
+	taken?: { changes: Changes; through: number };
 	sidecar: JsonValue;
+	/** `sidecarKey` of `sidecar`. */
 	sidecarText: string;
+	/** `sidecar`'s Chat. */
+	chat: ChatPart;
+	/** `chat` is the Chat storage holds, which the commit keeps (`CommitChannel.transcriptKept`). */
+	transcriptKept?: true;
+	/**
+	 * For typing's commit, in place of `sidecar` (then null): the threads it moved and the counters,
+	 * which storage writes beside the rest of the sidecar it keeps (`CommitChannel.anchors`).
+	 */
+	anchors?: { threads: JsonValue[]; revision: number; documentSeq: number };
+	/** What `Persistence.anchored` becomes once this is committed, where storage says it may. */
+	anchored: Anchored;
 };
+
+/**
+ * What typing may commit alone (`CommitChannel.anchors`): each thread as committed, its record (by
+ * identity: one typing leaves alone is the same record) and the text of all of it but its passage
+ * and result (`fixed`), which a record written in place since cannot change; the rest of the core as
+ * committed, less its threads, counters and Planner jobs, as text (`restOf`); and those jobs, by
+ * identity, as the jobs module only ever replaces them whole.
+ */
+type Anchored = {
+	threads: Map<string, { record: Comments.Record; fixed: string }>;
+	rest: string;
+	jobs: ConversationPlan.Job[];
+};
+
+/** The text of what a plan would store, less what typing changes and the jobs it replaces whole. */
+function restOf(plan: Plan, chat: ChatView = plan.chat): string {
+	let {
+		threads: _threads,
+		revision: _revision,
+		documentSeq: _seq,
+		conversationPlanJobs: _jobs,
+		...rest
+	} = state(plan, chat);
+	return JSON.stringify(rest);
+}
+
+function anchoredOf(plan: Plan, chat?: ChatView): Anchored {
+	return {
+		threads: new Map(
+			[...plan.threads].map(([id, record]) => [id, { record, fixed: fixed(record) }]),
+		),
+		rest: restOf(plan, chat),
+		jobs: plan.conversationPlanJobs,
+	};
+}
+
+/** The text of all of a thread but what typing moves: its passage and result. */
+function fixed(record: Comments.Record): string {
+	return JSON.stringify({ ...record, passage: undefined, result: undefined });
+}
+
+/**
+ * What a typing batch's commit stores, where the batch changed nothing storage keeps beside the
+ * sidecar but some threads' passages and results and the counters: those, alone. Otherwise nothing,
+ * and the commit stores the whole sidecar (`capture`).
+ */
+function captureAnchors(plan: Plan): Captured | undefined {
+	let durable = plan.persistence;
+	let held = durable.anchored;
+	if (
+		!held || plan.transcriptPending || durable.committedEpoch !== plan.document.epoch
+		|| !durable.changes
+		|| plan.conversationPlanJobs !== held.jobs || plan.threads.size !== held.threads.size
+	) return undefined;
+	let threads: JsonValue[] = [];
+	// Copied only where typing moved a thread: what most batches do is type where none is.
+	let placed: Anchored["threads"] | undefined;
+	for (let [id, record] of plan.threads) {
+		let before = held.threads.get(id);
+		if (before?.record === record) continue;
+		// Typing moves a thread; anything else about it, even written in place since, saves it whole.
+		if (!before || fixed(record) !== before.fixed) return undefined;
+		threads.push(JSON.parse(JSON.stringify(record)) as JsonValue);
+		placed ??= new Map(held.threads);
+		placed.set(id, { record, fixed: before.fixed });
+	}
+	if (restOf(plan) !== held.rest) return undefined;
+	let source = room.project(plan.document);
+	return {
+		...(plan.document.titleKey !== undefined
+			? { title: displayTitle(room.titleText(plan.document) ?? "") }
+			: {}),
+		revision: plan.revision,
+		epoch: plan.document.epoch,
+		source,
+		...changedSince(plan),
+		vector: Y.encodeStateVector(plan.document.doc),
+		sidecar: null,
+		sidecarText: "",
+		chat: durable.storedChat ?? chatPart([]),
+		anchors: { threads, revision: plan.revision, documentSeq: plan.document.seq },
+		anchored: placed ? { ...held, threads: placed } : held,
+	};
+}
 
 export type Plan = {
 	builds: BuildRequest[];
@@ -320,6 +505,8 @@ export type Plan = {
 	live?: LiveBuild;
 	/** Where recent revisions' files were pushed, oldest first; a build starts from one. */
 	planSources: PlanSource[];
+	/** Whether the plan is a draft or ready to build; never set, it builds as before. */
+	planState?: PlanState;
 	/**
 	 * A one-click Build plan waiting for its tasks, kept until the build starts or is cancelled so
 	 * the click outlives a decision the draft raised and a reload. In memory only (prototype).
@@ -335,6 +522,8 @@ export type Plan = {
 	 */
 	outlines: Map<number, Block[]>;
 	queue: Queued[];
+	/** Browser batch currently awaiting `commitHosted`, so `discardPlan` fails senders before closing sockets. */
+	committing?: Queued[];
 	timer: ReturnType<typeof setTimeout> | undefined;
 	/** Repeats the agent's cursor while it has one, so peers do not drop it. */
 	attention: ReturnType<typeof setInterval> | undefined;
@@ -342,6 +531,11 @@ export type Plan = {
 	flushing: Promise<void>;
 	meters: WeakMap<Socket, Meter>;
 	persistence: Persistence;
+	/**
+	 * Set while the document is open but its Chat transcript is still being read from its own rows
+	 * (`open`): its Chat is not the stored one yet, so nothing of it may be saved.
+	 */
+	transcriptPending?: true;
 };
 
 function decode(value: string): Uint8Array {
@@ -369,6 +563,7 @@ type Sidecar = {
 	lifecycle?: Lifecycle;
 	live?: LiveBuild;
 	planSources?: PlanSource[];
+	planState?: PlanState;
 	mcpUpdates?: McpUpdateRecord[];
 	coordinationOps?: CoordinationOpRecord[];
 	questions: Questions.Record[];
@@ -390,7 +585,11 @@ type Sidecar = {
 
 type ChatView = Pick<Chat.Chat, "entries" | "initiativePaused" | "lastSeq">;
 
-function state(plan: Plan, chat: ChatView = plan.chat): Sidecar {
+/** What a plan would store now, less its Chat (`ChatPart`). */
+function state(
+	plan: Plan,
+	chat: ChatView = plan.chat,
+): Omit<Sidecar, "transcript" | "transcriptSeq"> {
 	return {
 		version: 1,
 		revision: plan.revision,
@@ -405,13 +604,11 @@ function state(plan: Plan, chat: ChatView = plan.chat): Sidecar {
 			: {}),
 		...(plan.live ? { live: plan.live } : {}),
 		...(plan.planSources.length ? { planSources: plan.planSources } : {}),
+		...(plan.planState ? { planState: plan.planState } : {}),
 		...(plan.mcpUpdates.length > 0 ? { mcpUpdates: plan.mcpUpdates } : {}),
 		...(plan.coordinationOps.length > 0 ? { coordinationOps: plan.coordinationOps } : {}),
 		questions: [...plan.records.values()],
 		openQuestions: Questions.dump(plan.questions),
-		threads: [...plan.threads.values()],
-		transcript: entriesForStorage(chat.entries),
-		...transcriptSeqOf(chat, plan.chat.lastSeq),
 		conversationPlan: plan.conversationPlan,
 		...(plan.conversationPlanRetries.length
 			? { conversationPlanRetries: plan.conversationPlanRetries }
@@ -429,6 +626,9 @@ function state(plan: Plan, chat: ChatView = plan.chat): Sidecar {
 		...((chat.initiativePaused ?? plan.chat.initiativePaused) ? { initiativePaused: true } : {}),
 		...(plan.plannerTitle !== undefined ? { plannerTitle: plan.plannerTitle } : {}),
 		...(plan.titleChosen ? { titleChosen: true as const } : {}),
+		// Last, where storage keeps an empty list in place of the threads it holds in their rows: so a
+		// sidecar reads back in the order it is written, and compares as written (`keyOf`).
+		threads: [...plan.threads.values()],
 	};
 }
 
@@ -441,27 +641,183 @@ function transcriptSeqOf(chat: ChatView, live?: number): { transcriptSeq?: numbe
 	return seq > (chat.entries.at(-1)?.seq ?? 0) ? { transcriptSeq: seq } : {};
 }
 
-function jsonState(plan: Plan, chat?: ChatView): { value: JsonValue; text: string } {
-	let text = JSON.stringify(state(plan, chat));
-	return { value: JSON.parse(text) as JsonValue, text };
+/**
+ * A sidecar's Chat: its transcript, and Chat's last sequence where it is saved (`transcriptSeqOf`),
+ * with the text they are written as. Kept apart from the rest of a sidecar: only Chat's own saves
+ * change it, so a document edit's commit carries it as storage holds it, unwritten and unread.
+ */
+type ChatPart = { transcript: JsonValue; transcriptSeq?: number; text: string };
+
+/**
+ * The Chat `transcript` and `transcriptSeq` hold, copied, as `ChatPart`; or `stored`, the Chat
+ * storage holds, where they read as it does, which nothing then copies again.
+ */
+function chatPart(
+	transcript: JsonValue | undefined,
+	transcriptSeq?: JsonValue,
+	stored?: ChatPart,
+): ChatPart {
+	let text = JSON.stringify([transcript ?? [], transcriptSeq ?? null]);
+	if (text === stored?.text) return stored;
+	let [copied, seq] = JSON.parse(text) as [JsonValue, number | null];
+	return { transcript: copied, ...(seq !== null ? { transcriptSeq: seq } : {}), text };
 }
 
-function capture(plan: Plan, chat?: ChatView): Captured {
-	assertEventCapacity(plan.conversationPlan, plan.pendingCardActions.length);
-	if (plan.persistence) assertOptionCapacity(plan);
-	let sidecar = jsonState(plan, chat);
-	let source = room.project(plan.document);
+/** The Chat a sidecar holds. */
+function chatOf(sidecar: JsonValue): ChatPart {
+	let fields = sidecar && typeof sidecar === "object" && !Array.isArray(sidecar)
+		? sidecar as Record<string, JsonValue>
+		: {};
+	return chatPart(fields.transcript, fields.transcriptSeq);
+}
+
+/**
+ * The text a sidecar is compared by: the rest of it, then its Chat (`ChatPart.text`), so a Chat
+ * carried as it is stored is never written out again to compare it.
+ */
+function sidecarKey(core: string, chat: ChatPart): string {
+	return `${core}\u0000${chat.text}`;
+}
+
+/** `sidecarKey` of a whole sidecar, or of its core paired with an already-captured `ChatPart`. */
+function keyOf(sidecar: JsonValue, chat?: ChatPart): string {
+	let { transcript: _transcript, transcriptSeq: _seq, ...core } =
+		sidecar && typeof sidecar === "object"
+			&& !Array.isArray(sidecar)
+			? sidecar as Record<string, JsonValue>
+			: {};
+	return sidecarKey(JSON.stringify(core), chat ?? chatOf(sidecar));
+}
+
+/**
+ * What a plan would store now: its sidecar, with Chat as `chat` says, or with `kept`, the Chat storage
+ * holds, untouched.
+ */
+function jsonState(
+	plan: Plan,
+	chat: ChatView = plan.chat,
+	kept?: ChatPart,
+): { value: JsonValue; text: string; chat: ChatPart } {
+	let core = JSON.stringify(state(plan, chat));
+	let part = kept ?? chatPart(
+		entriesForStorage(Chat.storedChatEntries(chat.entries)) as unknown as JsonValue,
+		transcriptSeqOf(chat, plan.chat.lastSeq).transcriptSeq,
+		plan.persistence?.storedChat,
+	);
+	let value = {
+		...JSON.parse(core) as Record<string, JsonValue>,
+		transcript: part.transcript,
+		...(part.transcriptSeq !== undefined ? { transcriptSeq: part.transcriptSeq } : {}),
+	};
+	return { value, text: sidecarKey(core, part), chat: part };
+}
+
+/**
+ * The live document's changes since its last commit, one Yjs update per transaction, as Yjs reports
+ * them: each holds what its transaction added and deleted, and nothing the document held before.
+ * `from` counts the changes already taken by commits and let go.
+ */
+type Changes = { doc: Y.Doc; from: number; updates: Uint8Array[]; stop(): void };
+
+/**
+ * Keeps the live document's changes from now on (`Changes`), for its commits to take: the document's
+ * state as last committed is what it held when this started.
+ */
+function follow(plan: Plan): void {
+	plan.persistence.changes?.stop();
+	let doc = plan.document.doc;
+	let take = (update: Uint8Array) => changes.updates.push(update);
+	let changes: Changes = { doc, from: 0, updates: [], stop: () => doc.off("update", take) };
+	doc.on("update", take);
+	plan.persistence.changes = changes;
+}
+
+/** Lets go of the live document's changes a successful commit took. */
+function dropTaken(durable: Persistence, taken: Captured["taken"]): void {
+	let changes = durable.changes;
+	if (!taken || taken.changes !== changes) return;
+	let count = taken.through - changes.from;
+	if (count <= 0) return;
+	changes.updates.splice(0, count);
+	changes.from = taken.through;
+}
+
+/**
+ * What a document changed since its last commit. The live document's changes are kept as they are
+ * made (`follow`); a staged copy of it, which nothing follows, is compared with the committed state
+ * vector, which also writes out every deletion it holds: a staged change is an agent's, and rare.
+ */
+function changedSince(plan: Plan): Pick<Captured, "changed" | "taken"> {
+	let { changes, committed } = plan.persistence;
+	if (changes?.doc !== plan.document.doc) {
+		return { changed: Y.encodeStateAsUpdate(plan.document.doc, committed.vector) };
+	}
+	let { updates } = changes;
 	return {
-		...(plan.document.titleKey !== undefined
-			? { title: displayTitle(documentTitleText(parse(source)) ?? "") }
+		...(updates.length > 0
+			? { changed: updates.length === 1 ? updates[0]! : Y.mergeUpdates(updates) }
+			: {}),
+		taken: taking(changes),
+	};
+}
+
+/** Every change the live document has made so far, for a commit to take. */
+function taking(changes: Changes): NonNullable<Captured["taken"]> {
+	return { changes, through: changes.from + changes.updates.length };
+}
+
+/** `projected`, when given, is the canonical MDX of the document as it is now. */
+/**
+ * What a plan would store now. `opening` is what an opening takes as stored: it is checked as an
+ * open always checked it, and carries no title, which nothing it is used for reads.
+ */
+function capture(
+	plan: Plan,
+	chat?: ChatView,
+	projected?: string,
+	opening = false,
+	kept?: ChatPart,
+	whole = false,
+): Captured {
+	// Saving a Chat that has not been read yet would store it empty.
+	if (plan.transcriptPending) throw new Error(`${plan.id}'s Chat is still being read`);
+	assertEventCapacity(plan.conversationPlan, plan.pendingCardActions.length);
+	if (plan.persistence && !opening) assertOptionCapacity(plan);
+	let sidecar = jsonState(plan, chat, kept);
+	let source = projected ?? room.project(plan.document);
+	return {
+		...(plan.document.titleKey !== undefined && !opening
+			? {
+				title: displayTitle(
+					(projected === undefined
+						? room.titleText(plan.document)
+						: documentTitleText(parse(source))) ?? "",
+				),
+			}
 			: {}),
 		revision: plan.revision,
 		epoch: plan.document.epoch,
 		source,
-		sourceHash: sourceHash(source),
-		document: Y.encodeStateAsUpdate(plan.document.doc),
+		// Written out whole only where a caller stores it whole, or the document is not the one last
+		// committed. A commit keeps what changed since the last one: never the whole history again.
+		...(whole || plan.persistence?.committedEpoch !== plan.document.epoch
+				|| !plan.persistence.changes
+			? {
+				document: Y.encodeStateAsUpdate(plan.document.doc),
+				...(plan.persistence?.changes?.doc === plan.document.doc
+					? { taken: taking(plan.persistence.changes) }
+					: {}),
+			}
+			: changedSince(plan)),
+		vector: Y.encodeStateVector(plan.document.doc),
 		sidecar: sidecar.value,
 		sidecarText: sidecar.text,
+		chat: sidecar.chat,
+		// Chat as storage holds it, which a commit then keeps rather than writing it again.
+		...(kept || sidecar.chat === plan.persistence?.storedChat
+			? { transcriptKept: true as const }
+			: {}),
+		anchored: anchoredOf(plan, chat),
 	};
 }
 
@@ -574,10 +930,17 @@ function definitionShape(value: Question.Definition) {
 	]);
 }
 
+/**
+ * A stored sidecar, checked, as a document opens with it. `later` restores one whose transcript is
+ * read after the document's reply (its own rows, `chat_entries`): it has none yet, and what can only
+ * be checked against the transcript (sources, notices, the analysis's messages) is checked when it
+ * is restored again with it.
+ */
 function restoredState(
 	value: JsonValue,
 	pristine: boolean,
 	scope?: { channelId: string; repositoryId: string },
+	later = false,
 ): Sidecar {
 	if (value === null && pristine) {
 		return {
@@ -593,7 +956,9 @@ function restoredState(
 	if (!value || typeof value !== "object" || Array.isArray(value)) {
 		throw new Error("hosted channel has an invalid sidecar");
 	}
-	let item = value as Record<string, JsonValue>;
+	let item = later
+		? { ...value, transcript: [] } as Record<string, JsonValue>
+		: value as Record<string, JsonValue>;
 	let keys = Object.keys(item).sort();
 	let legacy = item.creation === undefined
 		&& (item.brief !== undefined || item.origin !== undefined);
@@ -620,6 +985,7 @@ function restoredState(
 	if (Object.hasOwn(item, "lifecycle")) expected.push("lifecycle");
 	if (Object.hasOwn(item, "live")) expected.push("live");
 	if (Object.hasOwn(item, "planSources")) expected.push("planSources");
+	if (Object.hasOwn(item, "planState")) expected.push("planState");
 	if (Object.hasOwn(item, "mcpUpdates")) expected.push("mcpUpdates");
 	if (Object.hasOwn(item, "coordinationOps")) expected.push("coordinationOps");
 	if (Object.hasOwn(item, "conversationPlan")) expected.push("conversationPlan");
@@ -684,6 +1050,7 @@ function restoredState(
 		? restoreLive(item.live, builds, lifecycle, graph, item.revision)
 		: undefined;
 	let planSources = restorePlanSources(item.planSources, item.revision);
+	let planState = restorePlanState(item.planState, item.revision);
 	let questions = objects(item.questions, "question record");
 	let records = questions.map(question => Questions.normalizeRecord(question));
 	let openQuestions = objects(item.openQuestions, "open questionnaire");
@@ -717,7 +1084,7 @@ function restoredState(
 	}
 	let transcript = objects(item.transcript, "transcript entry");
 	let savedMessages = new Map(transcript.map(entry => [entry.id, entry]));
-	for (let record of records) {
+	for (let record of later ? [] : records) {
 		for (let origin of Object.values(record.optionOrigins)) {
 			if (!origin.source) continue;
 			let message = savedMessages.get(origin.source.messageId);
@@ -773,9 +1140,11 @@ function restoredState(
 	let coordinationOps = restoreCoordinationOps(item.coordinationOps);
 	let conversationPlan = restoreConversationPlan(
 		item.conversationPlan,
-		transcript as unknown as Chat.Chat["entries"],
+		later ? undefined : transcript as unknown as Chat.Chat["entries"],
 	);
-	validateScopedNotices(transcript as unknown as Chat.Chat["entries"], conversationPlan, records);
+	if (!later) {
+		validateScopedNotices(transcript as unknown as Chat.Chat["entries"], conversationPlan, records);
+	}
 	for (let record of records) {
 		for (let [optionId, origin] of Object.entries(record.optionOrigins)) {
 			if (
@@ -813,7 +1182,7 @@ function restoredState(
 		}
 	}
 	let conversationPlanRetries = restoreConversationPlanRetries(item.conversationPlanRetries);
-	let conversationPlanJobs = Jobs.restore(item.conversationPlanJobs);
+	let conversationPlanJobs = savedJobs(item.conversationPlanJobs);
 	let outbox = restoreEffectOutbox(
 		item.conversationPlanPendingEffects,
 		item.conversationPlanEffects,
@@ -821,9 +1190,11 @@ function restoredState(
 	let pendingCardActions = restorePendingCardActions(item.pendingCardActions);
 	let messageIds = new Set(transcript.map(entry => entry.id as string));
 	if (
-		conversationPlan.queue.some(entry => !messageIds.has(entry.messageId))
-		|| conversationPlan.analysis.some(entry => !messageIds.has(entry.messageId))
-		|| conversationPlanRetries.some(entry => !messageIds.has(entry.messageId))
+		!later && (
+			conversationPlan.queue.some(entry => !messageIds.has(entry.messageId))
+			|| conversationPlan.analysis.some(entry => !messageIds.has(entry.messageId))
+			|| conversationPlanRetries.some(entry => !messageIds.has(entry.messageId))
+		)
 	) throw new Error("hosted channel has conversation analysis without a source message");
 	return {
 		version: 1,
@@ -837,6 +1208,7 @@ function restoredState(
 		...(lifecycle ? { lifecycle } : {}),
 		...(live ? { live } : {}),
 		...(planSources.length ? { planSources } : {}),
+		...(planState ? { planState } : {}),
 		...(mcpUpdates.length > 0 ? { mcpUpdates } : {}),
 		...(coordinationOps.length > 0 ? { coordinationOps } : {}),
 		questions: records,
@@ -942,6 +1314,19 @@ export function sourceHash(source: string): string {
 	return `sha256:${createHash("sha256").update(source).digest("hex")}`;
 }
 
+/**
+ * `target` with its `sourceHash` worked out when first read. A commit tells every document change
+ * to readers that take the hash of only some of them (the last of a history window, a summary when
+ * it runs), and hashing the whole document on every commit costs more as it grows.
+ */
+function hashedWhenRead(target: Omit<DocumentTarget, "sourceHash">): DocumentTarget {
+	let hash: string | undefined;
+	return Object.defineProperty(target, "sourceHash", {
+		enumerable: true,
+		get: () => hash ??= sourceHash(target.source),
+	}) as DocumentTarget;
+}
+
 /** Build the complete revision-zero state published with a newly created channel. */
 export async function initial(
 	source: string,
@@ -985,14 +1370,223 @@ export async function initial(
 	}
 }
 
-function scheduleCheckpoint(plan: Plan): void {
+/** The pause before a save the database dropped runs again: doubling from 100 ms, up to 2 s. */
+const SAVE_RETRY_FIRST_MS = 100;
+const SAVE_RETRY_LONGEST_MS = 2_000;
+
+/**
+ * Runs `save`, and runs it again each time the database can't be reached or drops the connection,
+ * for as long as this process is the writer: a database failover takes it away for seconds to
+ * minutes. Storage fences every attempt by the writer lease, so no second process writes through
+ * one. `save` is told its attempt, counting from 1.
+ */
+async function saving<T>(
+	durable: Persistence,
+	save: (attempt: number) => Promise<T>,
+): Promise<T> {
+	let pause = SAVE_RETRY_FIRST_MS;
+	let started = Date.now();
+	for (let attempt = 1;; attempt++) {
+		try {
+			let saved = await save(attempt);
+			if (attempt > 1) {
+				console.info(
+					`[plan] saved ${durable.channelId} on try ${attempt}, ${
+						Date.now() - started
+					} ms after the database first dropped it`,
+				);
+			}
+			return saved;
+		} catch (err) {
+			if (!(err instanceof StorageUnreachable) || !durable.writer?.()) throw err;
+			if (attempt === 1) {
+				console.warn(
+					`[plan] the database dropped a save of ${durable.channelId} (${err.reason}); trying again while this process is the writer`,
+				);
+			}
+			await new Promise(resolve => setTimeout(resolve, pause));
+			pause = Math.min(pause * 2, SAVE_RETRY_LONGEST_MS);
+			if (!durable.writer()) throw err;
+		}
+	}
+}
+
+/**
+ * Whether a save that ran again found its own first attempt committed, its answer lost with the
+ * connection: storage answers `repeated`, at the revision after the one this save expected. A
+ * repeat at any other revision is an operation committed before this save began.
+ */
+function landedEarlier(
+	durable: Persistence,
+	result: { repeated: boolean; revision: number },
+	retried: boolean,
+): boolean {
+	return retried && result.repeated && result.revision === durable.revision + 1;
+}
+
+/**
+ * When a document is checkpointed while it is edited. Its journal already holds every update it
+ * acknowledged, so a checkpoint only bounds what an opening replays; and each one writes the whole
+ * document again (its source, Yjs state and sidecar). So it waits for edits to pause, or for the
+ * journal to grow old or long, instead of following every batch twice a second while people type.
+ */
+export const CHECKPOINT_IDLE_MS = 2_000;
+export const CHECKPOINT_MAX_AGE_MS = 30_000;
+export const CHECKPOINT_MAX_UPDATES = 100;
+
+/**
+ * How long after a commit its document is checkpointed: `journal` updates follow the stored
+ * checkpoint, the first of them `age` ms ago.
+ */
+export function checkpointDelay(journal: number, age: number): number {
+	if (journal >= CHECKPOINT_MAX_UPDATES) return 0;
+	return Math.max(0, Math.min(CHECKPOINT_IDLE_MS, CHECKPOINT_MAX_AGE_MS - age));
+}
+
+/** `changed`: the commit added to the journal; one that didn't never puts off a checkpoint. */
+function scheduleCheckpoint(plan: Plan, changed = true): void {
 	let durable = plan.persistence;
-	if (durable.closing || durable.checkpointTimer) return;
+	if (durable.discarded || durable.closing || !changed && durable.checkpointTimer) return;
+	let now = performance.now();
+	durable.uncheckpointedSince ??= now;
+	if (durable.checkpointTimer) clearTimeout(durable.checkpointTimer);
 	durable.checkpointTimer = setTimeout(() => {
 		durable.checkpointTimer = undefined;
-		let checkpoint = () => checkpointHosted(plan);
+		let checkpoint = () =>
+			checkpointIfStale(plan).catch(err => {
+				if (err instanceof ChannelMissing || err instanceof ChannelEpochChanged) return;
+				throw err;
+			});
 		plan.flushing = plan.flushing.then(checkpoint, checkpoint);
-	}, 500);
+	}, checkpointDelay(durable.sequence - durable.journalFrom, now - durable.uncheckpointedSince));
+}
+
+/** `sidecar` as committed with typing's `anchors`: those threads, by id, and the counters. */
+function anchoredSidecar(
+	sidecar: JsonValue,
+	anchors: NonNullable<Captured["anchors"]>,
+): JsonValue {
+	let whole = sidecar as Record<string, JsonValue>;
+	let placed = new Map(anchors.threads.map(thread => [(thread as { id: string }).id, thread]));
+	return {
+		...whole,
+		threads: (whole.threads as JsonValue[]).map(thread =>
+			placed.get((thread as { id: string }).id) ?? thread
+		),
+		revision: anchors.revision,
+		documentSeq: anchors.documentSeq,
+	};
+}
+
+type DiscardReason = ChannelArchived | ChannelMissing | ChannelEpochChanged;
+
+function isDiscardReason(err: unknown): err is DiscardReason {
+	return err instanceof ChannelArchived
+		|| err instanceof ChannelMissing
+		|| err instanceof ChannelEpochChanged;
+}
+
+/**
+ * Refusals scoped to one document's state where storage wrote nothing and the writer lease and
+ * other documents remain healthy: never escalate into a writer-wide fatal step-down.
+ */
+function isPerDocumentRefusal(err: unknown): boolean {
+	return err instanceof ResearchProjectionConflict
+		|| err instanceof StandingEnded
+		|| isDiscardReason(err);
+}
+
+/** Release live Yjs, presence, and question resources at most once. */
+function destroyResources(plan: Plan): void {
+	let persistence = plan.persistence;
+	if (persistence?.destroyed) return;
+	if (persistence) persistence.destroyed = true;
+	try {
+		Questions.shutdown(plan.questions);
+	} finally {
+		try {
+			presence.destroy(plan.presence);
+		} finally {
+			plan.document.doc.destroy();
+		}
+	}
+}
+
+/**
+ * Drop a document's live in-memory state after storage refused a write as archived, missing, or
+ * stale-epoch, without saving, flushing, or checkpointing it, and mark it so later save/close paths
+ * skip it.
+ */
+function discardPlan(plan: Plan, reason: DiscardReason): void {
+	let persistence = plan.persistence;
+	if (persistence.discarded) return;
+	persistence.discarded = reason;
+	persistence.closing = true;
+	if (plan.timer) clearTimeout(plan.timer);
+	plan.timer = undefined;
+	clearInterval(plan.attention);
+	plan.attention = undefined;
+	if (persistence.checkpointTimer) clearTimeout(persistence.checkpointTimer);
+	persistence.checkpointTimer = undefined;
+	persistence.changes?.stop();
+	let committing = plan.committing;
+	plan.committing = undefined;
+	// Queued updates never reached storage: drop them without failing or resetting their senders
+	// so unaffected editors keep their unacknowledged outbox across reconnect.
+	plan.queue = [];
+	let refusedSockets = new Set<Socket>();
+	if (committing && committing.length > 0) {
+		let message = reason instanceof ChannelArchived
+			? "document is archived"
+			: "document is unavailable";
+		for (let item of committing) {
+			refusedSockets.add(item.ws);
+			fail(item.ws, item.rid, message);
+		}
+	}
+	try {
+		persistence.onDiscard?.(plan.id, reason, refusedSockets);
+	} finally {
+		destroyResources(plan);
+	}
+}
+
+/** Whether this plan's live state was discarded after a per-document refusal. */
+export function discarded(plan: Plan): boolean {
+	return plan.persistence.discarded !== undefined;
+}
+
+/**
+ * Adopt a collaboration epoch rotated atomically in storage (such as across archive or restore)
+ * onto an open plan and reset connected clients so stale optimistic outboxes are dropped.
+ */
+export function adoptEpoch(plan: Plan, epoch: string): void {
+	if (plan.persistence.discarded || plan.document.epoch === epoch) return;
+	if (plan.queue.length > 0) {
+		plan.queue = plan.queue.filter(item => item.epoch === epoch);
+	}
+	plan.document.epoch = epoch;
+	plan.persistence.committedEpoch = epoch;
+	broadcast(plan.server, plan.id, {
+		kind: "plan:reset",
+		ts: 0,
+		epoch,
+		reason: "rebuilt",
+	});
+}
+
+/**
+ * Reconcile an open plan's collaboration epoch against storage after an archive or restore
+ * transition, including a no-op retry (`changed: false`) or a post-commit reply loss.
+ */
+export async function syncEpoch(plan: Plan, now: Date, rotated?: string): Promise<void> {
+	if (plan.persistence.discarded) return;
+	let epoch = rotated;
+	if (!epoch) {
+		let stored = await plan.persistence.storage.collaboration.load(plan.id, now, true);
+		epoch = stored?.snapshot?.epoch ?? stored?.updates.at(-1)?.epoch;
+	}
+	if (epoch) adoptEpoch(plan, epoch);
 }
 
 async function commitHosted(
@@ -1003,95 +1597,151 @@ async function commitHosted(
 	allowArchived = false,
 	researchProjections: ResearchProjectionChange[] = [],
 	notifyDocumentPersisted = true,
+	/** Whose standing the commit rests on (`CommitChannel.standing`). */
+	standing?: CommitStanding,
 ): Promise<void> {
 	let durable = plan.persistence;
+	if (durable.discarded) throw durable.discarded;
 	if (
 		!update && captured.sidecarText === durable.lastSidecar
 		&& (captured.title === undefined || captured.title === durable.committedTitle)
 	) {
-		scheduleCheckpoint(plan);
+		scheduleCheckpoint(plan, false);
 		return;
 	}
 	try {
 		let previousSource = durable.committedSource;
 		let sourceChanged = captured.source !== previousSource;
 		let wasInSync = durable.committedSource === plan.live?.baseSource;
-		let result = await durable.storage.collaboration.commit({
-			channelId: durable.channelId,
-			lease: durable.lease(),
-			expectedRevision: durable.revision,
-			operationId,
-			epoch: captured.epoch,
-			...(!allowArchived && captured.title !== undefined ? { title: captured.title } : {}),
-			...(update ? { update } : {}),
+		let anchors = captured.anchors;
+		let openCards = anchors ? undefined : sidecarOpenCards(captured.sidecar);
+		// What the commit stores of the sidecar: typing's threads and counters, or the whole of it.
+		let stored = anchors ? { anchors } : {
 			sidecar: captured.sidecar,
-			...(captured.finalizeTitleReceipt ? { finalizeTitleReceipt: true } : {}),
-			events: [],
-			now: new Date(),
-			...(researchProjections.length > 0 ? { researchProjections } : {}),
-			...(allowArchived ? { allowArchived: true } : {}),
-		});
-		if (!result.repeated) {
-			durable.revision = result.revision;
-			durable.sequence = result.sequence;
-		}
-		if (result.repeated && captured.sidecarText !== durable.lastSidecar) {
-			let stateResult = await durable.storage.collaboration.commit({
+			...(captured.transcriptKept ? { transcriptKept: true as const } : {}),
+			openCards: openCards!,
+		};
+		let retried = false;
+		// Each attempt sends the same save: the same operation, at the same time.
+		let now = new Date();
+		let result = await saving(durable, attempt => {
+			retried = attempt > 1;
+			return durable.storage.collaboration.commit({
 				channelId: durable.channelId,
 				lease: durable.lease(),
 				expectedRevision: durable.revision,
-				operationId: `state:${crypto.randomUUID()}`,
+				operationId,
 				epoch: captured.epoch,
 				...(!allowArchived && captured.title !== undefined ? { title: captured.title } : {}),
-				sidecar: captured.sidecar,
+				...(update ? { update } : {}),
+				...stored,
+				...(captured.finalizeTitleReceipt ? { finalizeTitleReceipt: true } : {}),
 				events: [],
-				now: new Date(),
+				now,
+				...(researchProjections.length > 0 ? { researchProjections } : {}),
 				...(allowArchived ? { allowArchived: true } : {}),
+				...(standing ? { standing } : {}),
 			});
+		});
+		let landed = landedEarlier(durable, result, retried);
+		// A save that landed with its answer lost finalized its receipt with the title it committed, which
+		// storage names again; a repeat answers no sidecar, so the receipt is finalized here the same way.
+		let sidecar =
+			landed && captured.finalizeTitleReceipt && result.sidecar === undefined && result.channel
+				? finalizeTitleReceipt(captured.sidecar, result.channel)
+				: result.sidecar;
+		if (!result.repeated || landed) {
+			durable.revision = result.revision;
+			durable.sequence = result.sequence;
+		}
+		if (result.repeated && !landed && (anchors || captured.sidecarText !== durable.lastSidecar)) {
+			let stateOperation = `state:${crypto.randomUUID()}`;
+			let stateNow = new Date();
+			let stateResult = await saving(durable, () =>
+				durable.storage.collaboration.commit({
+					channelId: durable.channelId,
+					lease: durable.lease(),
+					expectedRevision: durable.revision,
+					operationId: stateOperation,
+					epoch: captured.epoch,
+					...(!allowArchived && captured.title !== undefined ? { title: captured.title } : {}),
+					...stored,
+					events: [],
+					now: stateNow,
+					...(allowArchived ? { allowArchived: true } : {}),
+					...(standing ? { standing } : {}),
+				}));
 			durable.revision = stateResult.revision;
 			durable.sequence = stateResult.sequence;
+			result = { ...result, threadsCurrent: stateResult.threadsCurrent };
 		}
-		if (result.sidecar !== undefined) {
-			captured.sidecar = result.sidecar;
-			captured.sidecarText = JSON.stringify(result.sidecar);
+		if (sidecar !== undefined) {
+			captured.sidecar = sidecar;
+			captured.sidecarText = keyOf(sidecar);
+			captured.chat = chatOf(sidecar);
 		}
-		durable.lastSidecar = captured.sidecarText;
-		durable.committedEpoch = captured.epoch;
-		durable.committedSource = captured.source;
-		durable.committedDocument = captured.document;
-		durable.committedSidecar = captured.sidecar;
+		if (anchors) durable.committedSidecar = anchoredSidecar(durable.committedSidecar, anchors);
+		else {
+			durable.lastSidecar = captured.sidecarText;
+			durable.storedChat = captured.chat;
+		}
+		// Only where storage says the threads it keeps beside the sidecar are true may typing write them alone.
+		durable.anchored = result.threadsCurrent ? captured.anchored : undefined;
+		// Sidecar-only commits (update === undefined) write no document update to storage, so they
+		// must never advance durable.committed or durable.committedSource from uncommitted live edits.
+		if (update) {
+			durable.committedEpoch = captured.epoch;
+			durable.committedSource = captured.source;
+			if (captured.document) {
+				durable.committed = { base: captured.document, since: [], vector: captured.vector };
+			} else {
+				if (captured.changed) durable.committed.since.push(captured.changed);
+				// As it was sent, too: what of it waits in the document for an earlier change it builds on
+				// is in no change the document reports until that change comes.
+				durable.committed.since.push(update);
+				durable.committed.vector = captured.vector;
+			}
+			dropTaken(durable, captured.taken);
+		}
+		if (!anchors) durable.committedSidecar = captured.sidecar;
+		if (result.channel) durable.channel = result.channel;
 		if (result.channel && result.channel.title !== durable.committedTitle) {
 			durable.committedTitle = result.channel.title;
 			durable.pendingChannel = result.channel;
 		}
-		announceUnanswered(plan);
+		if (openCards) announceUnanswered(plan, openCards);
 		// A living document's sync status flips only here, between rebuilds.
 		if (plan.live && wasInSync !== (captured.source === plan.live.baseSource)) {
 			announceImplementation(plan);
 		}
-		if (plan.document.epoch === captured.epoch) {
-			plan.document.checkpoint = new Uint8Array(captured.document);
-		}
 		if (update && sourceChanged && notifyDocumentPersisted && durable.onDocumentPersisted) {
 			try {
-				durable.onDocumentPersisted({
+				// A change nobody says was theirs is nobody's: never guessed from a turn running meanwhile.
+				let cause = durable.editor ?? durable.author ?? durable.cause ?? null;
+				durable.onDocumentPersisted(hashedWhenRead({
 					channelId: durable.channelId,
 					revision: captured.revision,
 					source: captured.source,
-					sourceHash: captured.sourceHash,
 					...(durable.editor ? { editor: durable.editor, previousSource } : {}),
 					...(durable.editor ?? durable.author
 						? { author: durable.editor ?? durable.author }
 						: {}),
 					...(durable.newSession ? { newSession: true } : {}),
-				});
+					cause,
+				}));
 			} catch (err) {
 				console.warn(`[plan] could not schedule derived work for ${durable.channelId}:`, err);
 			}
 		}
 		scheduleCheckpoint(plan);
 	} catch (err) {
-		if (!(err instanceof ResearchProjectionConflict)) durable.fatal(err);
+		// Refused for this document alone, nothing written: drop its live state on archived/missing/epoch-changed
+		// so refused edits never linger or reach a later checkpoint, while keeping the writer up.
+		if (isDiscardReason(err)) {
+			discardPlan(plan, err);
+		} else if (!isPerDocumentRefusal(err)) {
+			durable.fatal(err);
+		}
 		throw err;
 	}
 }
@@ -1153,8 +1803,9 @@ function announceCounts(
 	});
 }
 
-function announceUnanswered(plan: Plan): void {
+function announceUnanswered(plan: Plan, openCards: OpenCard[]): void {
 	let durable = plan.persistence;
+	announceOpenCards(plan, openCards);
 	let unanswered = sidecarUnansweredDecisions(durable.committedSidecar);
 	if (unanswered === durable.committedUnanswered) return;
 	durable.committedUnanswered = unanswered;
@@ -1163,6 +1814,30 @@ function announceUnanswered(plan: Plan): void {
 		repositoryId: durable.repositoryId,
 		unanswered,
 		revision: durable.revision,
+	});
+}
+
+/**
+ * Tell every sidebar watching the repository that the document's open cards changed, whenever
+ * the summary storage now holds differs from the last one announced: a card answered while
+ * another opens leaves the unanswered count as it was, but not the cards.
+ */
+function announceOpenCards(plan: Plan, openCards: OpenCard[]): void {
+	let durable = plan.persistence;
+	let cards = JSON.stringify(openCards);
+	if (cards === durable.committedOpenCards) return;
+	durable.committedOpenCards = cards;
+	let frame: Sidebar.Cards = {
+		kind: "sidebar:cards",
+		ts: 0,
+		repositoryId: durable.repositoryId,
+		channelId: durable.channelId,
+		revision: durable.revision,
+	};
+	void inRepositoryOrder(durable.repositoryId, async () => {
+		broadcastRepository(plan.server, durable.repositoryId, frame);
+	}).catch(err => {
+		console.warn(`[plan] could not announce open decisions for ${durable.channelId}:`, err);
 	});
 }
 
@@ -1223,79 +1898,139 @@ export function tellRepositoryUnanswered(
 	});
 }
 
+/**
+ * The committed document's Yjs state, written out once from its last state and the updates committed
+ * since, and kept so until the next commit adds to it: what a checkpoint stores and a refused batch
+ * is rebuilt from. Written out from a document of its own, so what the updates deleted is let go.
+ */
+function committedDocument(durable: Persistence): Uint8Array {
+	let { base, since } = durable.committed;
+	if (since.length === 0) return base;
+	let doc = new Y.Doc();
+	try {
+		Y.applyUpdate(doc, Y.mergeUpdates([base, ...since]));
+		durable.committed = {
+			base: Y.encodeStateAsUpdate(doc),
+			since: [],
+			vector: durable.committed.vector,
+		};
+	} finally {
+		doc.destroy();
+	}
+	return durable.committed.base;
+}
+
 /** A checkpoint of what is committed, unless this process already wrote one of exactly that. */
 async function checkpointIfStale(plan: Plan): Promise<void> {
 	let { checkpointed, revision, sequence } = plan.persistence;
-	if (checkpointed?.revision === revision && checkpointed.sequence === sequence) return;
+	if (checkpointed?.revision === revision && checkpointed.sequence === sequence) {
+		plan.persistence.uncheckpointedSince = undefined;
+		return;
+	}
 	await checkpointHosted(plan);
 }
 
 async function checkpointHosted(plan: Plan): Promise<void> {
 	let durable = plan.persistence;
+	if (durable.discarded) return;
 	let written = { revision: durable.revision, sequence: durable.sequence };
+	// Each attempt writes the same checkpoint.
+	let generation = crypto.randomUUID();
+	let createdAt = new Date();
 	try {
-		await durable.storage.collaboration.checkpoint({
-			channelId: durable.channelId,
-			lease: durable.lease(),
-			expectedRevision: durable.revision,
-			generation: crypto.randomUUID(),
-			revision: durable.revision,
-			throughSequence: durable.sequence,
-			epoch: durable.committedEpoch,
-			source: durable.committedSource,
-			sourceHash: sourceHash(durable.committedSource),
-			document: durable.committedDocument,
-			sidecar: durable.committedSidecar,
-			createdAt: new Date(),
-		});
+		await saving(durable, () =>
+			durable.storage.collaboration.checkpoint({
+				channelId: durable.channelId,
+				lease: durable.lease(),
+				expectedRevision: durable.revision,
+				generation,
+				revision: durable.revision,
+				throughSequence: durable.sequence,
+				epoch: durable.committedEpoch,
+				source: durable.committedSource,
+				sourceHash: sourceHash(durable.committedSource),
+				document: committedDocument(durable),
+				sidecar: durable.committedSidecar,
+				createdAt,
+			}));
 		durable.checkpointed = written;
-		plan.document.checkpoint = new Uint8Array(durable.committedDocument);
+		durable.journalFrom = written.sequence;
+		if (durable.sequence === written.sequence) durable.uncheckpointedSince = undefined;
+		plan.document.checkpoint = new Uint8Array(committedDocument(durable));
 	} catch (err) {
-		durable.fatal(err);
+		if (err instanceof ChannelMissing || err instanceof ChannelEpochChanged) {
+			discardPlan(plan, err);
+		} else {
+			durable.fatal(err);
+		}
 		throw err;
 	}
 }
 
 async function replaceHosted(plan: Plan, operationId: string, captured: Captured): Promise<void> {
 	let durable = plan.persistence;
+	if (durable.discarded) throw durable.discarded;
+	let document = captured.document;
+	if (!document) throw new Error("a replacement stores the whole document: capture it whole");
 	try {
-		let result = await durable.storage.collaboration.replace({
-			channelId: durable.channelId,
-			lease: durable.lease(),
-			expectedRevision: durable.revision,
-			operationId,
-			generation: crypto.randomUUID(),
-			epoch: captured.epoch,
-			...(captured.title !== undefined ? { title: captured.title } : {}),
-			source: captured.source,
-			sourceHash: sourceHash(captured.source),
-			document: captured.document,
-			sidecar: captured.sidecar,
-			now: new Date(),
+		let openCards = sidecarOpenCards(captured.sidecar);
+		let retried = false;
+		// Each attempt sends the same replacement.
+		let generation = crypto.randomUUID();
+		let now = new Date();
+		let result = await saving(durable, attempt => {
+			retried = attempt > 1;
+			return durable.storage.collaboration.replace({
+				channelId: durable.channelId,
+				lease: durable.lease(),
+				expectedRevision: durable.revision,
+				operationId,
+				generation,
+				epoch: captured.epoch,
+				...(captured.title !== undefined ? { title: captured.title } : {}),
+				source: captured.source,
+				sourceHash: sourceHash(captured.source),
+				document,
+				sidecar: captured.sidecar,
+				openCards,
+				now,
+			});
 		});
-		if (!result.repeated) {
+		if (!result.repeated || landedEarlier(durable, result, retried)) {
 			durable.revision = result.revision;
 			durable.sequence = result.sequence;
 		}
 		if (result.sidecar !== undefined) {
 			captured.sidecar = result.sidecar;
-			captured.sidecarText = JSON.stringify(result.sidecar);
+			captured.sidecarText = keyOf(result.sidecar);
+			captured.chat = chatOf(result.sidecar);
 		}
 		durable.lastSidecar = captured.sidecarText;
+		durable.storedChat = captured.chat;
 		durable.committedEpoch = captured.epoch;
 		durable.committedSource = captured.source;
-		durable.committedDocument = captured.document;
+		durable.committed = { base: document, since: [], vector: captured.vector };
+		dropTaken(durable, captured.taken);
+		durable.anchored = result.threadsCurrent ? captured.anchored : undefined;
 		durable.committedSidecar = captured.sidecar;
+		if (result.channel) durable.channel = result.channel;
 		if (result.channel && result.channel.title !== durable.committedTitle) {
 			durable.committedTitle = result.channel.title;
 			durable.pendingChannel = result.channel;
 		}
-		announceUnanswered(plan);
-		plan.document.checkpoint = new Uint8Array(captured.document);
+		announceUnanswered(plan, openCards);
+		plan.document.checkpoint = new Uint8Array(document);
+		// The replacement is stored whole, so nothing before it is left to replay.
+		durable.journalFrom = durable.sequence;
+		durable.uncheckpointedSince = undefined;
 		if (durable.checkpointTimer) clearTimeout(durable.checkpointTimer);
 		durable.checkpointTimer = undefined;
 	} catch (err) {
-		durable.fatal(err);
+		if (isDiscardReason(err)) {
+			discardPlan(plan, err);
+		} else {
+			durable.fatal(err);
+		}
 		throw err;
 	}
 }
@@ -1306,8 +2041,10 @@ async function replaceHosted(plan: Plan, operationId: string, captured: Captured
  * saved before it becomes visible in shared chat state.
  */
 export function persist(plan: Plan, chat?: () => ChatView): Promise<void> {
-	let commit = () =>
-		commitHosted(plan, undefined, `state:${crypto.randomUUID()}`, capture(plan, chat?.()));
+	let commit = () => {
+		if (plan.persistence.discarded) return Promise.reject(plan.persistence.discarded);
+		return commitHosted(plan, undefined, `state:${crypto.randomUUID()}`, capture(plan, chat?.()));
+	};
 	// Not mapped to void: a second step here would move every save a tick later.
 	let pending = plan.flushing.then(commit, commit) as Promise<unknown> as Promise<void>;
 	plan.flushing = pending;
@@ -1324,12 +2061,12 @@ export function exclusive<T>(plan: Plan, action: () => Promise<T>): Promise<T> {
 /** Read one canonical document target in the same queue as live mutations. */
 export function readCurrentDocument(plan: Plan): Promise<DocumentTarget> {
 	return exclusive(plan, async () => {
-		let source = room.project(plan.document);
+		let current = source(plan);
 		return {
 			channelId: plan.id,
 			revision: plan.revision,
-			source,
-			sourceHash: sourceHash(source),
+			source: current,
+			sourceHash: sourceHash(current),
 		};
 	});
 }
@@ -1361,22 +2098,38 @@ export function implementationActive(plan: Plan): boolean {
 }
 
 /** Sidecar-only commit for a caller already holding `exclusive`. */
-export function persistExclusive(plan: Plan, allowArchived = false): Promise<void> {
+/**
+ * Saves the plan's state. With `standing`, only while that person may still have asked for what it
+ * records: refused with `StandingEnded`, writing nothing, once they were signed out everywhere since.
+ */
+export function persistExclusive(
+	plan: Plan,
+	allowArchived = false,
+	standing?: CommitStanding,
+): Promise<void> {
+	if (plan.persistence.discarded) return Promise.reject(plan.persistence.discarded);
 	return commitHosted(
 		plan,
 		undefined,
 		`state:${crypto.randomUUID()}`,
 		capture(plan),
 		allowArchived,
+		[],
+		true,
+		standing,
 	).then(() => {});
 }
 
 type RestoredHosted = {
 	document: Document;
+	/** Canonical MDX of `document` as restored, after its last journal update. */
+	source: string;
 	needsInitialCheckpoint: boolean;
 	sidecar: Sidecar;
 	/** Exact saved sidecar, before interrupted jobs are normalized in memory. */
 	persistedSidecar: JsonValue;
+	/** The Chat storage holds, where the sidecar holds it: undefined while its rows are still read. */
+	storedChat: ChatPart | undefined;
 	interruptedJobs: boolean;
 };
 
@@ -1449,6 +2202,7 @@ export function lifecycleStored(
 
 async function restoreHosted(id: string, loaded: StoredChannel): Promise<RestoredHosted> {
 	let document: Document;
+	let source: string;
 	let needsInitialCheckpoint = false;
 	let pristine = loaded.channel.revision === 0
 		&& loaded.latestSequence === 0
@@ -1457,10 +2211,13 @@ async function restoreHosted(id: string, loaded: StoredChannel): Promise<Restore
 			&& loaded.channel.revision === 0
 		? loaded.snapshot.sidecar
 		: loaded.sidecar;
+	// What storage holds of Chat, before restoring it changes anything in place.
+	let storedChat = loaded.transcriptRows ? undefined : chatOf(persistedSidecar);
 	let sidecar = restoredState(
 		persistedSidecar,
 		pristine,
 		{ channelId: loaded.channel.id, repositoryId: loaded.channel.repositoryId },
+		!!loaded.transcriptRows,
 	);
 	let persistedJobs = persistedSidecar && typeof persistedSidecar === "object"
 			&& !Array.isArray(persistedSidecar)
@@ -1486,21 +2243,30 @@ async function restoreHosted(id: string, loaded: StoredChannel): Promise<Restore
 		if (sourceHash(loaded.snapshot.source) !== loaded.snapshot.sourceHash) {
 			throw new Error(`channel ${id} has a corrupt source hash`);
 		}
-		document = await room.restore(
+		({ document, source } = await room.restoreProjected(
 			loaded.snapshot.epoch,
 			loaded.snapshot.document,
 			loaded.snapshot.source,
 			loaded.updates.map(update => ({ epoch: update.epoch, update: update.update })),
-		);
+		));
 	} else {
 		if (loaded.updates.length > 0) {
 			throw new Error(`channel ${id} has updates without a checkpoint`);
 		}
 		document = await room.create();
+		source = room.project(document);
 		needsInitialCheckpoint = true;
 	}
 	document.seq = sidecar.documentSeq;
-	return { document, needsInitialCheckpoint, sidecar, persistedSidecar, interruptedJobs };
+	return {
+		document,
+		source,
+		needsInitialCheckpoint,
+		sidecar,
+		persistedSidecar,
+		storedChat,
+		interruptedJobs,
+	};
 }
 
 /** Project a closed channel without attaching it to the live room registry. */
@@ -1522,12 +2288,13 @@ export async function readStored(
 	openQuestions?: Questions.StoredOpen[];
 	conversationPlan?: ConversationPlan.State;
 	planSources?: PlanSource[];
+	planState?: PlanState;
 }> {
 	let restored = await restoreHosted(loaded.channel.id, loaded);
 	try {
 		Questions.shutdown(Questions.restore(restored.sidecar.openQuestions));
 		return {
-			source: room.project(restored.document),
+			source: restored.source,
 			revision: restored.sidecar.revision,
 			...(restored.sidecar.questions.length > 0
 				? { records: restored.sidecar.questions.map(Questions.normalizeRecord) }
@@ -1546,27 +2313,629 @@ export async function readStored(
 			...(restored.sidecar.execution ? { execution: restored.sidecar.execution } : {}),
 			...(restored.sidecar.lifecycle ? { lifecycle: restored.sidecar.lifecycle } : {}),
 			...(restored.sidecar.planSources ? { planSources: restored.sidecar.planSources } : {}),
+			...(restored.sidecar.planState ? { planState: restored.sidecar.planState } : {}),
 		};
 	} finally {
 		restored.document.doc.destroy();
 	}
 }
 
+export type StoredDecisions = Pick<
+	Plan,
+	| "records"
+	| "questions"
+	| "document"
+	| "conversationPlan"
+	| "conversationPlanJobs"
+	| "conversationPlanPendingEffects"
+>;
+
+/**
+ * A closed channel's decisions as a live room would hold them (records, drafts, document and
+ * conversation state), restored without attaching it to the live room registry. `close` frees it.
+ */
+export async function restoreStoredDecisions(
+	loaded: StoredChannel,
+): Promise<{ state: StoredDecisions; close(): void }> {
+	let restored = await restoreHosted(loaded.channel.id, loaded);
+	let questions = Questions.restore(restored.sidecar.openQuestions);
+	let sidecar = restored.sidecar;
+	return {
+		state: {
+			records: new Map(
+				sidecar.questions.map(record => [record.id, Questions.normalizeRecord(record)]),
+			),
+			questions,
+			document: restored.document,
+			conversationPlan: sidecar.conversationPlan ?? restoreConversationPlan(undefined),
+			conversationPlanJobs: sidecar.conversationPlanJobs ?? [],
+			conversationPlanPendingEffects: sidecar.conversationPlanPendingEffects ?? [],
+		},
+		close() {
+			Questions.shutdown(questions);
+			restored.document.doc.destroy();
+		},
+	};
+}
+
+/** Read a closed channel's decisions as a live room would hold them, then free them. */
+export async function readStoredDecisions<T>(
+	loaded: StoredChannel,
+	read: (state: StoredDecisions) => T,
+): Promise<T> {
+	let restored = await restoreStoredDecisions(loaded);
+	try {
+		return read(restored.state);
+	} finally {
+		restored.close();
+	}
+}
+
+export type OpeningTitle = {
+	/** Title mode is on: the document's H1 is its title from now on. */
+	titled: boolean;
+	/** What turning title mode on changed in the document, if anything. */
+	normalized?: room.Mutation;
+	/** Opening writes the document back with its title settled, before anyone is served. */
+	rewrite: boolean;
+	/** That write changes the document's MDX, so it is a new revision. */
+	revised: boolean;
+};
+
+/**
+ * Turn title mode on where it applies to a document being opened, and say whether opening must
+ * write it back. `source` is the document's canonical MDX as restored. It is parsed at most once,
+ * and only when the answer depends on it: an archived document, or one an implementation holds,
+ * keeps title mode only if its title is already the channel's; an active one gets title mode
+ * anyway, and is written back if that changed it or its title is not the channel's.
+ */
+export function openingTitle(
+	document: Document,
+	source: string,
+	channel: { titles: boolean; title: string; active: boolean },
+): OpeningTitle {
+	// `source` is the document's projection: its title is read from the editor, without parsing it.
+	let title = () => displayTitle(room.titleText(document) ?? "");
+	let titled = channel.titles
+		&& (channel.active
+			|| title() === channel.title
+				&& serialize(normalizeDocumentTitleTree(parse(source), channel.title)) === source);
+	let normalized = titled ? room.enableTitle(document, channel.title) : undefined;
+	// Nothing changed when title mode found nothing to normalize, so `source` is still the document.
+	let rewrite = titled && channel.active && (!!normalized || title() !== channel.title);
+	let revised = rewrite && !!normalized && normalized.source !== source;
+	return { titled, ...(normalized ? { normalized } : {}), rewrite, revised };
+}
+
 /** Restore one durable channel into its authoritative in-memory document. */
+/**
+ * A channel's stored state with its whole sidecar, its Chat transcript included: from the
+ * transcript's own rows where they are current (`chat_entries`), and from the sidecar's copy where
+ * an earlier release wrote past them. Every reader of a stored document reads it so.
+ */
+export async function loadStored(
+	storage: Pick<StorageAdapter, "collaboration">,
+	id: string,
+	now: Date,
+): Promise<StoredChannel | undefined> {
+	for (let attempt = 0; attempt < 2; attempt++) {
+		let loaded = await storage.collaboration.load(id, now, true);
+		if (!loaded?.transcriptRows) return loaded;
+		let transcript = await storage.collaboration.transcript(id, loaded.channel.revision);
+		if (transcript) return withTranscript(loaded, transcript);
+	}
+	// Written again between its two reads, twice over: read whole, in one.
+	return storage.collaboration.load(id, now);
+}
+
+function withTranscript(loaded: StoredChannel, transcript: JsonValue[]): StoredChannel {
+	let { transcriptRows: _rows, ...rest } = loaded;
+	return { ...rest, sidecar: { ...loaded.sidecar as Record<string, JsonValue>, transcript } };
+}
+
+function hasInterruptedJobs(persistedSidecar: JsonValue): boolean {
+	let persistedJobs = persistedSidecar && typeof persistedSidecar === "object"
+			&& !Array.isArray(persistedSidecar)
+		? (persistedSidecar as Record<string, JsonValue>).conversationPlanJobs
+		: undefined;
+	return Array.isArray(persistedJobs)
+		&& persistedJobs.some(job => (job as { status: string }).status === "running");
+}
+
+function applyTranscriptDelta(
+	previous: ReadonlyMap<string, TranscriptEntryRow>,
+	delta: TranscriptDelta,
+): { map: Map<string, TranscriptEntryRow>; entries: JsonValue[] } | undefined {
+	let changed = new Map(delta.changed.map(row => [row.id, row]));
+	let map = new Map<string, TranscriptEntryRow>();
+	let entries: JsonValue[] = [];
+	for (let [ord, entryId] of delta.orderedIds.entries()) {
+		let row = changed.get(entryId) ?? previous.get(entryId);
+		if (!row) return undefined;
+		// Keep the raw stored row in `map` separate from `entries`, which `restoredState` mutates
+		// in place when merging saved Chat pointers.
+		map.set(entryId, { id: entryId, ord, digest: row.digest, entry: structuredClone(row.entry) });
+		entries.push(structuredClone(row.entry));
+	}
+	return { map, entries };
+}
+
+function digestsOf(map: ReadonlyMap<string, TranscriptEntryRow>): Map<string, TranscriptEntryMeta> {
+	return new Map(
+		[...map.values()].map(row => [row.id, { ord: row.ord, digest: row.digest }]),
+	);
+}
+
+/**
+ * A read-only document pre-read and restored while a server waits in standby for the writer lease.
+ * Held by a single owner and consumed once by `open`, or destroyed if evicted or unused.
+ */
+export type StandbyPreRead = {
+	channelId: string;
+	channel: ChannelRecord;
+	document: Document;
+	source: string;
+	sidecar: Sidecar;
+	persistedSidecar: JsonValue;
+	storedChat: ChatPart | undefined;
+	interruptedJobs: boolean;
+	threadsCurrent?: true;
+	transcriptMap?: Map<string, TranscriptEntryRow>;
+	cursor: PreReadCursor;
+	agent: AgentState | undefined;
+};
+
+/** Destroy the underlying Yjs document of an unconsumed standby pre-read. */
+export function destroyStandby(entry: StandbyPreRead): void {
+	entry.document.doc.destroy();
+}
+
+async function buildStandbyFromLoaded(
+	id: string,
+	loaded: StoredChannel,
+	storage: Pick<StorageAdapter, "collaboration">,
+): Promise<StandbyPreRead | "stale" | undefined> {
+	if (!loaded.snapshot || loaded.channel.archivedAt) return undefined;
+	let readingEntries = loaded.transcriptRows
+		? storage.collaboration.transcriptEntries?.(id, loaded.channel.revision)
+		: undefined;
+	readingEntries?.catch(() => {});
+	let restored = await restoreHosted(id, loaded);
+	let { document, source, sidecar, persistedSidecar, storedChat, interruptedJobs } = restored;
+	let transcriptMap: Map<string, TranscriptEntryRow> | undefined;
+	try {
+		if (loaded.transcriptRows) {
+			let rows = readingEntries ? await readingEntries : undefined;
+			if (!rows) {
+				document.doc.destroy();
+				return readingEntries ? "stale" : undefined;
+			}
+			transcriptMap = new Map(
+				rows.map(row => [row.id, { ...row, entry: structuredClone(row.entry) }]),
+			);
+			let transcript = rows.map(row => row.entry);
+			storedChat = chatPart(
+				transcript,
+				(persistedSidecar as Record<string, JsonValue>).transcriptSeq,
+			);
+			persistedSidecar = { ...persistedSidecar as Record<string, JsonValue>, transcript };
+			let whole = restoredState(persistedSidecar, false, {
+				channelId: loaded.channel.id,
+				repositoryId: loaded.channel.repositoryId,
+			});
+			sidecar = {
+				...sidecar,
+				transcript: whole.transcript,
+				conversationPlan: whole.conversationPlan,
+			};
+			interruptedJobs = hasInterruptedJobs(persistedSidecar);
+		}
+	} catch (err) {
+		document.doc.destroy();
+		throw err;
+	}
+	// Legacy child documents whose conversation has not been cleared yet are skipped so startup
+	// cleanup (`dropChildConversations`, which does not bump revision) never races a standby copy.
+	if (
+		loaded.channel.parentChannelId
+		&& childSidecarWithoutConversation(persistedSidecar) !== "unchanged"
+	) {
+		document.doc.destroy();
+		return undefined;
+	}
+	// Warm parsed block offsets and digests in standby (off the takeover critical path) so
+	// delta catch-up, anchor rebase, and the first post-takeover edit hit the incremental
+	// `blockwise` path instead of reparsing and hashing every block under burst.
+	try {
+		room.digests(document);
+	} catch (err) {
+		document.doc.destroy();
+		throw err;
+	}
+	return {
+		channelId: id,
+		channel: loaded.channel,
+		document,
+		source,
+		sidecar,
+		persistedSidecar,
+		storedChat,
+		interruptedJobs,
+		...(loaded.threadsCurrent ? { threadsCurrent: true as const } : {}),
+		...(transcriptMap ? { transcriptMap } : {}),
+		cursor: {
+			revision: loaded.channel.revision,
+			sequence: loaded.latestSequence,
+			epoch: loaded.snapshot.epoch,
+			throughSequence: loaded.snapshot.throughSequence,
+			...(transcriptMap ? { transcriptDigests: digestsOf(transcriptMap) } : {}),
+		},
+		agent: loaded.agent,
+	};
+}
+
+async function loadStandby(
+	id: string,
+	storage: Pick<StorageAdapter, "collaboration">,
+	now: Date,
+	maxAttempts: number,
+): Promise<StandbyPreRead | undefined> {
+	for (let attempt = 0; attempt < maxAttempts; attempt++) {
+		let loaded = await storage.collaboration.load(id, now, true);
+		if (!loaded) return undefined;
+		let built = await buildStandbyFromLoaded(id, loaded, storage);
+		if (built !== "stale") return built;
+	}
+	return undefined;
+}
+
+/**
+ * Pre-read and restore a single active document read-only in standby, without writing storage,
+ * running writer side effects, or serving clients. Retries once if a concurrent revision bump
+ * invalidates `transcriptEntries`, returning undefined for missing, pristine, archived, or
+ * persistently changing documents.
+ */
+export async function prepareStandby(
+	id: string,
+	storage: Pick<StorageAdapter, "collaboration">,
+	now: Date = new Date(),
+): Promise<StandbyPreRead | undefined> {
+	return loadStandby(id, storage, now, 2);
+}
+
+/**
+ * Refresh an existing standby pre-read read-only against storage. Destroys and returns undefined
+ * if the document was deleted or archived; falls back cleanly to a full rebuild on epoch change
+ * or verification mismatch.
+ */
+export async function refreshStandby(
+	entry: StandbyPreRead,
+	storage: Pick<StorageAdapter, "collaboration">,
+	now: Date = new Date(),
+): Promise<StandbyPreRead | undefined> {
+	if (!storage.collaboration.catchUp) {
+		destroyStandby(entry);
+		return prepareStandby(entry.channelId, storage, now);
+	}
+	let caught: CatchUpResult;
+	try {
+		// Standby refresh never opens Chat, so skip reading waiting Chat queue rows.
+		caught = await storage.collaboration.catchUp(entry.channelId, entry.cursor, now, false);
+	} catch (err) {
+		destroyStandby(entry);
+		throw err;
+	}
+	if (caught.kind === "missing") {
+		destroyStandby(entry);
+		return undefined;
+	}
+	if (caught.kind === "full") {
+		destroyStandby(entry);
+		let rebuilt = await buildStandbyFromLoaded(entry.channelId, caught.loaded, storage);
+		// Share the single-retry budget: `caught.loaded` was attempt 1, so allow at most 1 retry load.
+		return rebuilt === "stale" ? loadStandby(entry.channelId, storage, now, 1) : rebuilt;
+	}
+	if (caught.channel.archivedAt) {
+		destroyStandby(entry);
+		return undefined;
+	}
+	if (caught.kind === "unchanged") {
+		entry.channel = caught.channel;
+		entry.agent = caught.agent;
+		entry.cursor = { ...entry.cursor, throughSequence: caught.throughSequence };
+		return entry;
+	}
+	let staleTranscript = false;
+	try {
+		let next = await applyCatchUpToStandby(entry, caught, storage);
+		if (next === "stale") staleTranscript = true;
+		else if (next) {
+			// Keep block offsets and digests warm after a checkpoint or non-blockwise standby refresh.
+			room.digests(next.document);
+			return next;
+		}
+	} catch {
+		// Fall through to clean rebuild.
+	}
+	destroyStandby(entry);
+	return loadStandby(entry.channelId, storage, now, staleTranscript ? 1 : 2);
+}
+
+async function applyCatchUpToStandby(
+	entry: StandbyPreRead,
+	caught: Extract<CatchUpResult, { kind: "delta" | "checkpoint" }>,
+	storage: Pick<StorageAdapter, "collaboration">,
+): Promise<StandbyPreRead | "stale" | undefined> {
+	let previousSeq = caught.kind === "checkpoint"
+		? caught.snapshot.throughSequence
+		: entry.cursor.sequence;
+	if (caught.kind === "checkpoint") {
+		if (
+			caught.snapshot.revision > caught.channel.revision
+			|| caught.snapshot.throughSequence > caught.latestSequence
+			|| sourceHash(caught.snapshot.source) !== caught.snapshot.sourceHash
+		) {
+			return undefined;
+		}
+	}
+	for (let update of caught.updates) {
+		if (
+			update.sequence <= previousSeq
+			|| update.sequence > caught.latestSequence
+			|| update.revision > caught.channel.revision
+			|| update.epoch !== entry.cursor.epoch
+		) {
+			return undefined;
+		}
+		previousSeq = update.sequence;
+	}
+	let projected = await room.catchUpProjected(entry.document, {
+		...(caught.kind === "checkpoint"
+			? { checkpoint: caught.snapshot.document, checkpointSource: caught.snapshot.source }
+			: {}),
+		journal: caught.updates.map(item => ({ epoch: item.epoch, update: item.update })),
+	});
+	let persistedSidecar = caught.sidecar;
+	let transcriptMap: Map<string, TranscriptEntryRow> | undefined;
+	let storedChat: ChatPart | undefined;
+	if (caught.transcriptRows) {
+		if (caught.transcriptDelta && entry.transcriptMap) {
+			let reconciled = applyTranscriptDelta(entry.transcriptMap, caught.transcriptDelta);
+			if (!reconciled) return undefined;
+			transcriptMap = reconciled.map;
+			storedChat = chatPart(
+				reconciled.entries,
+				(persistedSidecar as Record<string, JsonValue>).transcriptSeq,
+			);
+			persistedSidecar = {
+				...persistedSidecar as Record<string, JsonValue>,
+				transcript: reconciled.entries,
+			};
+		} else {
+			let rows = await storage.collaboration.transcriptEntries?.(
+				entry.channelId,
+				caught.channel.revision,
+			);
+			if (!rows) return "stale";
+			transcriptMap = new Map(
+				rows.map(row => [row.id, { ...row, entry: structuredClone(row.entry) }]),
+			);
+			let transcript = rows.map(row => row.entry);
+			storedChat = chatPart(
+				transcript,
+				(persistedSidecar as Record<string, JsonValue>).transcriptSeq,
+			);
+			persistedSidecar = { ...persistedSidecar as Record<string, JsonValue>, transcript };
+		}
+	} else {
+		storedChat = chatOf(persistedSidecar);
+	}
+	let sidecar = restoredState(persistedSidecar, false, {
+		channelId: caught.channel.id,
+		repositoryId: caught.channel.repositoryId,
+	});
+	projected.document.seq = sidecar.documentSeq;
+	let throughSequence = caught.kind === "checkpoint"
+		? caught.snapshot.throughSequence
+		: caught.throughSequence;
+	return {
+		channelId: entry.channelId,
+		channel: caught.channel,
+		document: projected.document,
+		source: projected.source,
+		sidecar,
+		persistedSidecar,
+		storedChat,
+		interruptedJobs: hasInterruptedJobs(persistedSidecar),
+		...(caught.threadsCurrent ? { threadsCurrent: true as const } : {}),
+		...(transcriptMap ? { transcriptMap } : {}),
+		cursor: {
+			revision: caught.channel.revision,
+			sequence: caught.latestSequence,
+			epoch: entry.cursor.epoch,
+			throughSequence,
+			...(transcriptMap ? { transcriptDigests: digestsOf(transcriptMap) } : {}),
+		},
+		agent: caught.agent,
+	};
+}
+
+/**
+ * Open a stored document. Where its Chat transcript is kept in its own rows, they are read beside
+ * the document, and `ready`, when given, is called with the document as soon as it is restored and
+ * its anchors carried, before its transcript is in: the browser that opened it is answered then. The
+ * plan is returned, and anything of it saved, only once the transcript is in; a save the opening
+ * itself makes (a title, interrupted jobs, a first checkpoint) waits for it.
+ *
+ * When a standby `preRead` is supplied (consumed single-use after acquiring the writer lease),
+ * storage is reconciled in one consistent read by sequence, revision, and epoch.
+ */
 export async function open(
 	id: string,
 	backend: Backend,
 	server: Server<SocketData>,
+	ready?: (plan: Plan) => void,
+	preRead?: StandbyPreRead,
 ): Promise<Plan> {
-	let loaded = await backend.storage.collaboration.load(id, new Date());
-	if (!loaded) throw new Error(`channel ${id} does not exist`);
-	let { document, needsInitialCheckpoint, sidecar, persistedSidecar, interruptedJobs } =
-		await restoreHosted(id, loaded);
+	type ResolvedOpen = {
+		loadedChannel: ChannelRecord;
+		latestSequence: number;
+		journalFrom: number;
+		document: Document;
+		source: string;
+		needsInitialCheckpoint: boolean;
+		interruptedJobs: boolean;
+		sidecar: Sidecar;
+		persistedSidecar: JsonValue;
+		storedChat: ChatPart | undefined;
+		transcriptRows: boolean;
+		threadsCurrent: boolean;
+		reading: Promise<JsonValue[] | undefined> | undefined;
+		lineReading: Promise<ChatQueueRow[]> | undefined;
+	};
+
+	let coldOpen = async (
+		existing?: StoredChannel,
+		existingLineReading?: Promise<ChatQueueRow[]>,
+	): Promise<ResolvedOpen> => {
+		// The checkpoint's copy of the sidecar is read only where the channel's own is unsaved.
+		let loaded = existing ?? await backend.storage.collaboration.load(id, new Date(), true);
+		if (!loaded) throw new ChannelMissing(id);
+		// The transcript's rows and waiting Chat line are read in parallel while the document restores.
+		let reading = loaded.transcriptRows
+			? backend.storage.collaboration.transcript(id, loaded.channel.revision)
+			: undefined;
+		reading?.catch(() => {});
+		let lineReading = existing !== undefined
+			? existingLineReading
+			: loaded.channel.parentChannelId
+			? undefined
+			: backend.storage.chatQueue?.list(id);
+		lineReading?.catch(() => {});
+		let restored = await restoreHosted(id, loaded);
+		return {
+			loadedChannel: loaded.channel,
+			latestSequence: loaded.latestSequence,
+			journalFrom: loaded.snapshot?.throughSequence ?? 0,
+			document: restored.document,
+			source: restored.source,
+			needsInitialCheckpoint: restored.needsInitialCheckpoint,
+			interruptedJobs: restored.interruptedJobs,
+			sidecar: restored.sidecar,
+			persistedSidecar: restored.persistedSidecar,
+			storedChat: restored.storedChat,
+			transcriptRows: !!loaded.transcriptRows,
+			threadsCurrent: !!loaded.threadsCurrent,
+			reading,
+			lineReading,
+		};
+	};
+
+	let resolveOpen = async (): Promise<ResolvedOpen> => {
+		if (preRead && preRead.channelId !== id) {
+			destroyStandby(preRead);
+			preRead = undefined;
+		}
+		if (!preRead || !backend.storage.collaboration.catchUp) {
+			if (preRead) destroyStandby(preRead);
+			return coldOpen();
+		}
+		let caught: CatchUpResult;
+		try {
+			caught = await backend.storage.collaboration.catchUp(id, preRead.cursor, new Date());
+		} catch (err) {
+			destroyStandby(preRead);
+			throw err;
+		}
+		if (caught.kind === "missing") {
+			destroyStandby(preRead);
+			throw new ChannelMissing(id);
+		}
+		if (caught.kind === "full") {
+			destroyStandby(preRead);
+			let lineReading = !caught.loaded.channel.parentChannelId && caught.hasChatQueue
+				? backend.storage.chatQueue?.list(id)
+				: undefined;
+			lineReading?.catch(() => {});
+			return coldOpen(caught.loaded, lineReading);
+		}
+		if (caught.kind === "unchanged") {
+			let lineReading = !caught.channel.parentChannelId && caught.hasChatQueue
+				? backend.storage.chatQueue?.list(id)
+				: undefined;
+			lineReading?.catch(() => {});
+			return {
+				loadedChannel: caught.channel,
+				latestSequence: caught.latestSequence,
+				journalFrom: caught.throughSequence,
+				document: preRead.document,
+				source: preRead.source,
+				needsInitialCheckpoint: false,
+				interruptedJobs: preRead.interruptedJobs,
+				sidecar: preRead.sidecar,
+				persistedSidecar: preRead.persistedSidecar,
+				storedChat: preRead.storedChat,
+				transcriptRows: false,
+				threadsCurrent: !!preRead.threadsCurrent,
+				reading: undefined,
+				lineReading,
+			};
+		}
+		let updated: StandbyPreRead | undefined;
+		try {
+			let next = await applyCatchUpToStandby(preRead, caught, backend.storage);
+			updated = next === "stale" ? undefined : next;
+		} catch {
+			updated = undefined;
+		}
+		if (updated) {
+			let lineReading = !caught.channel.parentChannelId && caught.hasChatQueue
+				? backend.storage.chatQueue?.list(id)
+				: undefined;
+			lineReading?.catch(() => {});
+			return {
+				loadedChannel: updated.channel,
+				latestSequence: updated.cursor.sequence,
+				journalFrom: updated.cursor.throughSequence,
+				document: updated.document,
+				source: updated.source,
+				needsInitialCheckpoint: false,
+				interruptedJobs: updated.interruptedJobs,
+				sidecar: updated.sidecar,
+				persistedSidecar: updated.persistedSidecar,
+				storedChat: updated.storedChat,
+				transcriptRows: false,
+				threadsCurrent: !!updated.threadsCurrent,
+				reading: undefined,
+				lineReading,
+			};
+		}
+		destroyStandby(preRead);
+		return coldOpen();
+	};
+
+	let resolved = await resolveOpen();
+	let { loadedChannel, latestSequence, journalFrom, document, source } = resolved;
+	let { needsInitialCheckpoint, interruptedJobs, transcriptRows, threadsCurrent } = resolved;
+	let { sidecar, persistedSidecar, storedChat, reading, lineReading } = resolved;
+
+	let chat = (line: ChatQueueRow[]) => {
+		let restored = Chat.restore(sidecar.transcript, sidecar.initiativePaused, line, "", {
+			...(sidecar.transcriptSeq !== undefined ? { lastSeq: sidecar.transcriptSeq } : {}),
+			// A turn the process before handed over is the root's alone: a child has no Chat.
+			...(loadedChannel.parentChannelId ? {} : { handed: handedTurn(id) }),
+			...(backend.continuesCutTurns ? { continues: true } : {}),
+		});
+		// Who sent which message, kept by this process for the document across its closing.
+		restored.senders = Chat.sendersOf(id, restored.senders);
+		return restored;
+	};
+	let chatPending = Boolean(reading || lineReading);
 
 	let plan: Plan = {
 		id,
-		...(loaded.channel.parentChannelId
-			? { parentChannelId: loaded.channel.parentChannelId }
+		...(loadedChannel.parentChannelId
+			? { parentChannelId: loadedChannel.parentChannelId }
 			: {}),
 		builds: sidecar.builds ?? [],
 		...(sidecar.creation ? { creation: sidecar.creation } : {}),
@@ -1574,17 +2943,15 @@ export async function open(
 		mcpUpdates: sidecar.mcpUpdates ?? [],
 		coordinationOps: sidecar.coordinationOps ?? [],
 		server,
-		document,
+		document: document!,
 		presence: presence.create(),
 		questions: Questions.rememberRecords(
 			Questions.restore(sidecar.openQuestions),
 			sidecar.questions.map(Questions.normalizeRecord),
 		),
 		comments: Comments.create(),
-		chat: {
-			...Chat.restore(sidecar.transcript, sidecar.initiativePaused),
-			...(sidecar.transcriptSeq !== undefined ? { lastSeq: sidecar.transcriptSeq } : {}),
-		},
+		// Until the transcript and waiting line are in, a Chat of nothing, which nothing reads or saves.
+		chat: chatPending ? Chat.restore([]) : chat([]),
 		conversationPlan: sidecar.conversationPlan ?? restoreConversationPlan(undefined),
 		conversationPlanRetries: sidecar.conversationPlanRetries ?? [],
 		conversationPlanJobs: sidecar.conversationPlanJobs ?? [],
@@ -1604,6 +2971,7 @@ export async function open(
 		lifecycle: sidecar.lifecycle ?? { history: [] },
 		...(sidecar.live ? { live: sidecar.live } : {}),
 		planSources: sidecar.planSources ?? [],
+		...(sidecar.planState ? { planState: sidecar.planState } : {}),
 		claiming: false,
 		queue: [],
 		timer: undefined,
@@ -1611,56 +2979,121 @@ export async function open(
 		flushing: Promise.resolve(),
 		meters: new WeakMap(),
 		persistence: undefined as unknown as Persistence,
+		...(chatPending ? { transcriptPending: true as const } : {}),
 	};
 
-	let committed = capture(plan);
-	plan.persistence = {
+	let close = () => {
+		// An opener answered with this document is then refused, not sent what is destroyed here.
+		if (plan.persistence) plan.persistence.closing = true;
+		if (plan.persistence?.checkpointTimer) clearTimeout(plan.persistence.checkpointTimer);
+		destroyResources(plan);
+	};
+	// The transcript from its rows and the waiting Chat line, checked with the sidecar as a whole as
+	// an open always checks it, and Chat restored with them. Rows written past since the load are not
+	// this revision's.
+	let read = async () => {
+		if (!chatPending) return;
+		let [transcript, line] = await Promise.all([
+			reading,
+			lineReading ?? Promise.resolve([]),
+		]);
+		reading = undefined;
+		lineReading = undefined;
+		chatPending = false;
+		if (transcriptRows) {
+			if (!transcript) throw new Error(`${id} was written to while it opened`);
+			storedChat = chatPart(
+				transcript,
+				(persistedSidecar as Record<string, JsonValue>).transcriptSeq,
+			);
+			persistedSidecar = { ...persistedSidecar as Record<string, JsonValue>, transcript };
+			let whole = restoredState(persistedSidecar, false, {
+				channelId: loadedChannel.id,
+				repositoryId: loadedChannel.repositoryId,
+			});
+			sidecar = { ...sidecar, transcript: whole.transcript };
+			plan.conversationPlan = whole.conversationPlan ?? restoreConversationPlan(undefined);
+		}
+		plan.chat = chat(line);
+		delete plan.transcriptPending;
+	};
+	// What storage holds, as of the load: the sidecar's half once the transcript is in.
+	let stored = {
 		...backend,
 		channelId: id,
-		repositoryId: loaded.channel.repositoryId,
-		committedUnanswered: sidecarUnansweredDecisions(committed.sidecar),
-		committedTitle: loaded.channel.title,
-		revision: loaded.channel.revision,
-		sequence: loaded.latestSequence,
-		lastSidecar: committed.sidecarText,
+		repositoryId: loadedChannel!.repositoryId,
+		channel: loadedChannel!,
+		committedTitle: loadedChannel!.title,
+		revision: loadedChannel!.revision,
+		sequence: latestSequence!,
+		journalFrom: journalFrom!,
 		checkpointTimer: undefined,
-		committedEpoch: committed.epoch,
-		committedSource: committed.source,
-		committedDocument: committed.document,
-		committedSidecar: committed.sidecar,
 		closing: false,
 	};
-	if (interruptedJobs) {
-		plan.persistence.lastSidecar = JSON.stringify(persistedSidecar);
-		plan.persistence.committedSidecar = persistedSidecar;
-	}
+	let persisted = (projected: string) => {
+		// Chat as storage holds it: what restoring it changed is saved by Chat's next save.
+		let committed = capture(plan, undefined, projected, true, storedChat, true);
+		let liveChat = storedChat
+			? chatPart(
+				entriesForStorage(Chat.storedChatEntries(plan.chat.entries)) as unknown as JsonValue,
+				transcriptSeqOf(plan.chat, plan.chat.lastSeq).transcriptSeq,
+				storedChat,
+			)
+			: undefined;
+		// Typing may commit anchors alone from the very first edit only when storage's thread rows are
+		// current AND the stored sidecar core + untouched `storedChat` bytes exactly match the
+		// in-memory projection (avoiding re-reading `persistedSidecar.transcript`, which pointer
+		// restoration mutates in place).
+		let storedMatchesMemory = threadsCurrent
+			&& !interruptedJobs
+			&& !needsInitialCheckpoint
+			&& committed.sidecarText === keyOf(persistedSidecar, storedChat)
+			&& (storedChat === undefined || liveChat === storedChat);
+		plan.persistence = {
+			...stored,
+			committedUnanswered: sidecarUnansweredDecisions(committed.sidecar),
+			committedOpenCards: JSON.stringify(sidecarOpenCards(persistedSidecar)),
+			lastSidecar: committed.sidecarText,
+			...(storedChat ? { storedChat } : {}),
+			...(storedMatchesMemory ? { anchored: committed.anchored } : {}),
+			committedEpoch: committed.epoch,
+			committedSource: committed.source,
+			committed: { base: committed.document!, since: [], vector: committed.vector },
+			committedSidecar: committed.sidecar,
+		};
+		follow(plan);
+		if (interruptedJobs) {
+			plan.persistence.lastSidecar = keyOf(persistedSidecar);
+			plan.persistence.committedSidecar = persistedSidecar;
+		}
+	};
+	let opening: ReturnType<typeof openingTitle>;
 	try {
-		if (interruptedJobs) await persistExclusive(plan, true);
-		let sourceBefore = room.project(document);
-		let alreadyNormalized =
-			serialize(normalizeDocumentTitleTree(parse(sourceBefore), loaded.channel.title))
-				=== sourceBefore
-			&& displayTitle(documentTitleText(parse(sourceBefore)) ?? "") === loaded.channel.title;
-		let titleMode = backend.documentTitles
-			&& (!implementationActive(plan) && !loaded.channel.archivedAt || alreadyNormalized);
-		let normalized = titleMode ? room.enableTitle(document, loaded.channel.title) : undefined;
-		let title = displayTitle(documentTitleText(parse(room.project(document))) ?? "");
-		if (
-			titleMode && !loaded.channel.archivedAt && !implementationActive(plan)
-			&& (normalized || title !== loaded.channel.title)
-		) {
-			if (sourceBefore !== room.project(document)) plan.revision++;
-			await replaceHosted(plan, `title-init:${crypto.randomUUID()}`, capture(plan));
+		opening = openingTitle(document!, source!, {
+			titles: !!backend.documentTitles,
+			title: loadedChannel!.title,
+			active: !implementationActive(plan) && !loadedChannel!.archivedAt,
+		});
+		if (opening.rewrite) {
+			await read();
+			persisted(source!);
+			if (interruptedJobs!) await persistExclusive(plan, true);
+			if (opening.revised) plan.revision++;
+			await replaceHosted(
+				plan,
+				`title-init:${crypto.randomUUID()}`,
+				capture(plan, undefined, opening.normalized?.source ?? source!, false, undefined, true),
+			);
 			announceTitle(plan);
-		} else if (needsInitialCheckpoint) await checkpointHosted(plan);
+		}
 	} catch (error) {
-		if (plan.persistence.checkpointTimer) clearTimeout(plan.persistence.checkpointTimer);
-		Questions.shutdown(plan.questions);
-		presence.destroy(plan.presence);
-		plan.document.doc.destroy();
+		close();
 		throw error;
 	}
 
+	// What was stored, as an opening always took it: before its anchors are carried, so that the
+	// first save writes what carrying them changed.
+	let uncarried = { records: new Map(plan.records), threads: new Map(plan.threads) };
 	// Guarded because this is the last thing between a channel and being open. A
 	// plan whose highlights are stale is worth having; one that refuses to open
 	// because a decision could not be placed is not.
@@ -1671,14 +3104,50 @@ export async function open(
 		console.error(`[plan] could not carry anchors into ${id}:`, err);
 	}
 
+	if (!plan.persistence) {
+		if (ready) {
+			// Answered with the document as storage holds it; nothing is saved before `persisted`.
+			plan.persistence = {
+				...stored,
+				committedUnanswered: 0,
+				committedOpenCards: "",
+				lastSidecar: "",
+				committedEpoch: document!.epoch,
+				committedSource: source!,
+				committed: { base: new Uint8Array(), since: [], vector: Y.encodeStateVector(new Y.Doc()) },
+				committedSidecar: null,
+			};
+			ready(plan);
+		}
+		try {
+			await read();
+			let carried = { records: plan.records, threads: plan.threads };
+			Object.assign(plan, uncarried);
+			try {
+				persisted(source!);
+			} finally {
+				Object.assign(plan, carried);
+			}
+			if (interruptedJobs!) await persistExclusive(plan, true);
+			if (needsInitialCheckpoint!) await checkpointHosted(plan);
+		} catch (error) {
+			close();
+			throw error;
+		}
+	}
+	// A journal an earlier process left is checkpointed as one this process wrote would be.
+	if (plan.persistence.sequence > plan.persistence.journalFrom) scheduleCheckpoint(plan);
 	rememberImplementationLock(plan);
 	backend.rejoinPlannerQuestions?.(plan, server);
 	return plan;
 }
 
-/** Cheap identity of the whole relationship snapshot, for spotting a change. */
-function signature(plan: Plan): string {
-	return JSON.stringify([Questions.anchors(plan), Comments.anchors(plan), Questions.prose(plan)]);
+/**
+ * Cheap identity of the questions' relationship snapshot, for spotting a change. A thread's is told
+ * by `Comments.rebase` and `Comments.settle` replacing it.
+ */
+function questionsSignature(plan: Plan): string {
+	return JSON.stringify([Questions.anchors(plan), Questions.prose(plan)]);
 }
 
 function proseOrphans(plan: Plan): Map<string, boolean> {
@@ -1727,6 +3196,15 @@ function meter(plan: Plan, ws: Socket): Meter {
 
 /** Accept an update for the next batch, or say why not. */
 export function submit(plan: Plan, ws: Socket, msg: Request<Wire.Submit>): void {
+	if (plan.persistence.discarded) {
+		return fail(
+			ws,
+			msg.rid,
+			plan.persistence.discarded instanceof ChannelArchived
+				? "document is archived"
+				: "document is unavailable",
+		);
+	}
 	if (implementationActive(plan)) return fail(ws, msg.rid, "implementation is active");
 	if (msg.epoch !== plan.document.epoch) {
 		// Nothing to correct: the client is describing a history that no longer
@@ -1749,7 +3227,7 @@ export function submit(plan: Plan, ws: Socket, msg: Request<Wire.Submit>): void 
 	if (gauge.recent.length >= RATE_LIMIT) return limited(plan, ws, msg.rid, gauge);
 	gauge.recent.push(Date.now());
 
-	plan.queue.push({ ws, rid: msg.rid, id: msg.id, update });
+	plan.queue.push({ ws, rid: msg.rid, id: msg.id, epoch: msg.epoch, update });
 	schedule(plan);
 }
 
@@ -1774,7 +3252,12 @@ function schedule(plan: Plan): void {
 	if (plan.timer) return;
 	plan.timer = setTimeout(() => {
 		plan.timer = undefined;
-		plan.flushing = plan.flushing.then(() => commit(plan), () => commit(plan));
+		let flush = () =>
+			commit(plan).catch(err => {
+				if (isDiscardReason(err)) return;
+				throw err;
+			});
+		plan.flushing = plan.flushing.then(flush, flush);
 	}, GROUP_MS);
 }
 
@@ -1791,8 +3274,13 @@ async function rejectBatch(plan: Plan, batch: Queued[], issues: string[]): Promi
 		}
 	}
 
+	// Rebuilt from what was committed: the refused batch is already in the live document.
+	if (plan.persistence.committedEpoch === plan.document.epoch) {
+		plan.document.checkpoint = new Uint8Array(committedDocument(plan.persistence));
+	}
 	let rebuilt = await room.rebuild(plan.document);
 	plan.document = rebuilt;
+	follow(plan);
 	// Cursors describe positions in a history that no longer exists. The
 	// agent's is in there too, and the interval repeating it would outlive
 	// the presence it repeats.
@@ -1813,7 +3301,16 @@ async function rejectBatch(plan: Plan, batch: Queued[], issues: string[]): Promi
 	} catch (err) {
 		console.error("[plan] could not carry anchors onto the rebuilt document:", err);
 	}
-	await replaceHosted(plan, `epoch:${rebuilt.epoch}`, capture(plan));
+	try {
+		await replaceHosted(
+			plan,
+			`epoch:${rebuilt.epoch}`,
+			capture(plan, undefined, undefined, false, undefined, true),
+		);
+	} catch (err) {
+		if (isDiscardReason(err)) return;
+		throw err;
+	}
 
 	broadcast(plan.server, plan.id, {
 		kind: "plan:reset",
@@ -1832,10 +3329,24 @@ async function rejectBatch(plan: Plan, batch: Queued[], issues: string[]): Promi
  * remedy — which is why the senders in the batch are the ones charged for it.
  */
 async function commit(plan: Plan): Promise<void> {
-	let batch = plan.queue;
-	if (batch.length === 0) return;
+	let queued = plan.queue;
+	if (queued.length === 0) return;
 	plan.queue = [];
+	if (plan.persistence.discarded) {
+		let reason = plan.persistence.discarded instanceof ChannelArchived
+			? "document is archived"
+			: "document is unavailable";
+		for (let item of queued) fail(item.ws, item.rid, reason);
+		return;
+	}
+	let currentEpoch = plan.document.epoch;
+	let batch = queued.filter(item => item.epoch === currentEpoch);
+	if (batch.length === 0) return;
 
+	// The blocks as they were, so a thread whose block the batch rewrites can follow its words.
+	let digestsBefore = room.digests(plan.document);
+	let blocksBefore = new Set(digestsBefore);
+	let stateBefore = plan.document.editor.getEditorState();
 	let outcome = await room.apply(
 		plan.document,
 		batch.map(item => item.update),
@@ -1871,13 +3382,29 @@ async function commit(plan: Plan): Promise<void> {
 	}
 
 	let relationshipsChanged = false;
-	let before = signature(plan);
+	let before = questionsSignature(plan);
 	let previousRecords = new Map(plan.records);
 	let previousThreads = new Map(plan.threads);
+	let settled: Comments.Settled = { removed: [], returned: [], followed: [] };
 	try {
 		Questions.rebase(plan);
-		Comments.rebase(plan);
-		relationshipsChanged = signature(plan) !== before;
+		// A batch that only changed some blocks leaves the threads on others as they were.
+		let moved = Comments.rebase(
+			plan,
+			outcome.changed && {
+				before: stateBefore,
+				changed: new Set(outcome.changed.map(index => digestsBefore[index]!)),
+			},
+		);
+		settled = Comments.settle(
+			plan,
+			previousThreads,
+			batch.at(-1)?.ws.data.handle ?? "system",
+			blocksBefore,
+		);
+		relationshipsChanged = moved
+			|| settled.removed.length + settled.returned.length + settled.followed.length > 0
+			|| questionsSignature(plan) !== before;
 	} catch (err) {
 		console.error("[plan] could not carry anchors forward:", err);
 	}
@@ -1897,16 +3424,33 @@ async function commit(plan: Plan): Promise<void> {
 		createHash("sha256").update(merged).digest("hex")
 	}`;
 	try {
+		plan.committing = batch;
 		plan.persistence.editor = batch.at(-1)?.ws.data.principalId;
 		await commitHosted(
 			plan,
 			merged,
 			operationId,
-			capture(plan),
+			// Typing's threads and counters alone, where that is all it changed; or the whole sidecar,
+			// keeping the Chat storage holds: only Chat's own saves change Chat.
+			captureAnchors(plan)
+				?? capture(plan, undefined, undefined, false, plan.persistence.storedChat),
 			false,
 			outcome.researchProjections,
 		);
 	} catch (err) {
+		if (isDiscardReason(err)) {
+			plan.revision = previousRevision;
+			plan.titleChosen = previousChosen;
+			plan.records = previousRecords;
+			plan.threads = previousThreads;
+			if (plan.committing) {
+				let reason = err instanceof ChannelArchived
+					? "document is archived"
+					: "document is unavailable";
+				for (let item of batch) fail(item.ws, item.rid, reason);
+			}
+			return;
+		}
 		if (!(err instanceof ResearchProjectionConflict)) throw err;
 		plan.revision = previousRevision;
 		plan.titleChosen = previousChosen;
@@ -1915,6 +3459,7 @@ async function commit(plan: Plan): Promise<void> {
 		await rejectBatch(plan, batch, ["research-reference-conflict"]);
 		return;
 	} finally {
+		plan.committing = undefined;
 		plan.persistence.editor = undefined;
 	}
 
@@ -1946,6 +3491,7 @@ async function commit(plan: Plan): Promise<void> {
 		});
 	}
 	announceTitle(plan);
+	Comments.announceSettled(plan, plan.server, plan.id, settled);
 	if (relationshipsChanged) anchors(plan, plan.server, plan.id);
 }
 
@@ -1961,8 +3507,13 @@ export async function publish(
 	server: Server<SocketData>,
 	roomId: string,
 	mutation: { update: Uint8Array; source: string },
-	options?: { agent?: boolean },
+	/**
+	 * `cause`: who caused the Planner turn that wrote it (`DocumentTarget.cause`); null for a turn
+	 * nobody caused.
+	 */
+	options?: { agent?: boolean; cause?: string | null },
 ): Promise<void> {
+	if (plan.persistence.discarded) throw plan.persistence.discarded;
 	if (implementationActive(plan)) throw new Error("implementation is active");
 	if (plan.persistence.documentTitles && plan.document.titleKey === undefined) {
 		let normalized = room.enableTitle(plan.document, plan.persistence.committedTitle);
@@ -1970,12 +3521,25 @@ export async function publish(
 			mutation = { ...normalized, update: Y.mergeUpdates([mutation.update, normalized.update]) };
 		}
 	}
+	let previousSeq = plan.document.seq;
+	let previousRevision = plan.revision;
 	plan.document.seq++;
 	if (room.project(plan.document) !== plan.persistence.committedSource) plan.revision++;
 	let operationId = `server:${plan.document.epoch}:${
 		createHash("sha256").update(mutation.update).digest("hex")
 	}`;
-	await commitHosted(plan, mutation.update, operationId, capture(plan));
+	plan.persistence.cause = options?.cause;
+	try {
+		await commitHosted(plan, mutation.update, operationId, capture(plan));
+	} catch (err) {
+		if (isPerDocumentRefusal(err)) {
+			plan.document.seq = previousSeq;
+			plan.revision = previousRevision;
+		}
+		throw err;
+	} finally {
+		plan.persistence.cause = undefined;
+	}
 	try {
 		broadcast(server, roomId, {
 			kind: "plan:update",
@@ -1997,15 +3561,19 @@ export class ImplementationActiveError extends Error {
 	}
 }
 
-/** Commit a staged document and sidecar before bringing the live room forward. */
+/**
+ * Commit a staged document and sidecar before bringing the live room forward. `cause`, as for
+ * `publish`: who caused the Planner turn that wrote it, null for a turn nobody caused.
+ */
 export async function publishStaged(
 	plan: Plan,
 	server: Server<SocketData>,
 	roomId: string,
 	candidate: Plan,
 	mutation?: room.Mutation,
-	options?: { notifyDocumentPersisted?: boolean; agent?: boolean },
+	options?: { notifyDocumentPersisted?: boolean; agent?: boolean; cause?: string | null },
 ): Promise<void> {
+	if (plan.persistence.discarded) throw plan.persistence.discarded;
 	if (implementationActive(plan)) throw new ImplementationActiveError();
 	if (
 		(plan.document.titleKey !== undefined || plan.persistence.documentTitles)
@@ -2013,13 +3581,13 @@ export async function publishStaged(
 	) {
 		if (
 			plan.document.titleKey !== undefined
-			&& documentTitleText(parse(room.project(candidate.document))) !== undefined
+			&& room.titleText(candidate.document) !== undefined
 		) {
 			room.trackTitle(candidate.document);
 		}
 		let normalized = room.enableTitle(
 			candidate.document,
-			documentTitleText(parse(room.project(plan.document))) ?? plan.persistence.committedTitle,
+			room.titleText(plan.document) ?? plan.persistence.committedTitle,
 		);
 		if (normalized) {
 			mutation = {
@@ -2039,15 +3607,20 @@ export async function publishStaged(
 			createHash("sha256").update(mutation.update).digest("hex")
 		}`
 		: `state:${crypto.randomUUID()}`;
-	await commitHosted(
-		plan,
-		mutation?.update,
-		operationId,
-		capture(candidate),
-		false,
-		[],
-		options?.notifyDocumentPersisted !== false,
-	);
+	plan.persistence.cause = options?.cause;
+	try {
+		await commitHosted(
+			plan,
+			mutation?.update,
+			operationId,
+			capture(candidate),
+			false,
+			[],
+			options?.notifyDocumentPersisted !== false,
+		);
+	} finally {
+		plan.persistence.cause = undefined;
+	}
 	if (mutation) {
 		Y.applyUpdate(plan.document.doc, mutation.update);
 		await room.settle();
@@ -2087,9 +3660,13 @@ export async function rewrite(
 	nextSource: string,
 	/** An MCP rewrite's idempotency record; a restore from history has none. */
 	record: ((source: string, revision: number) => McpUpdateRecord) | undefined,
-	/** The person whose MCP client sent the rewrite, so history can credit them. */
-	author?: string,
+	/**
+	 * The person whose MCP client sent the rewrite, so history can credit them; null for one made as
+	 * nobody (a Planner's call in no live turn), which nobody caused.
+	 */
+	author?: string | null,
 ): Promise<edit.Result> {
+	if (plan.persistence.discarded) throw plan.persistence.discarded;
 	if (implementationActive(plan)) throw new Error("implementation is active");
 	let before = room.project(plan.document);
 	let document = await room.restore(
@@ -2142,12 +3719,14 @@ export async function rewrite(
 			...capture(candidate),
 			finalizeTitleReceipt: recorded !== undefined && candidate.document.titleKey !== undefined,
 		};
-		plan.persistence.author = author;
+		plan.persistence.author = author ?? undefined;
+		plan.persistence.cause = author === null ? null : undefined;
 		plan.persistence.newSession = record === undefined;
 		try {
 			await commitHosted(plan, outcome.mutation?.update, operationId, captured);
 		} finally {
 			plan.persistence.author = undefined;
+			plan.persistence.cause = undefined;
 			plan.persistence.newSession = undefined;
 		}
 		if (recorded && captured.finalizeTitleReceipt) {
@@ -2445,38 +4024,61 @@ export async function abortOpening(plan: Plan): Promise<void> {
 			throw new AggregateError(failed.map(result => result.reason), "document cleanup failed");
 		}
 	} finally {
-		try {
-			Questions.shutdown(plan.questions);
-		} finally {
-			try {
-				presence.destroy(plan.presence);
-			} finally {
-				plan.document.doc.destroy();
-			}
-		}
+		destroyResources(plan);
 	}
 }
 
 /** Write anything outstanding and let go. */
-export async function close(plan: Plan): Promise<void> {
+export async function close(
+	plan: Plan,
+	options: { checkpoint?: boolean } = {},
+): Promise<void> {
 	if (plan.timer) clearTimeout(plan.timer);
 	clearInterval(plan.attention);
 	let persistence = plan.persistence;
 	persistence.closing = true;
 	if (persistence.checkpointTimer) clearTimeout(persistence.checkpointTimer);
 	persistence.checkpointTimer = undefined;
-	await Chat.close(plan.chat);
-	await plan.flushing;
-	await commitHosted(plan, undefined, `state:${crypto.randomUUID()}`, capture(plan), true);
-	await checkpointIfStale(plan);
-	Questions.shutdown(plan.questions);
-	presence.destroy(plan.presence);
-	plan.document.doc.destroy();
+	try {
+		await Chat.close(plan.chat);
+		await plan.flushing.catch(err => {
+			if (!isPerDocumentRefusal(err)) throw err;
+		});
+		if (persistence.discarded) return;
+		await commitHosted(plan, undefined, `state:${crypto.randomUUID()}`, capture(plan), true)
+			.catch(err => {
+				if (!(err instanceof ChannelMissing) && !(err instanceof ChannelEpochChanged)) throw err;
+			});
+		if (persistence.discarded) return;
+		// Keep the closing checkpoint on every close except a graceful handover cut whose pre-cut
+		// `settle` already checkpointed this process and left fewer than `CHECKPOINT_MAX_UPDATES`
+		// trailing updates, so the next process catches up by tiny journal delta instead of snapshot.
+		let skipCheckpoint = options.checkpoint === false
+			&& persistence.checkpointed !== undefined
+			&& persistence.sequence - persistence.journalFrom < CHECKPOINT_MAX_UPDATES;
+		if (!skipCheckpoint) {
+			await checkpointIfStale(plan).catch(err => {
+				if (!(err instanceof ChannelMissing) && !(err instanceof ChannelEpochChanged)) throw err;
+			});
+		}
+	} finally {
+		destroyResources(plan);
+	}
 }
 
 /** Current canonical source. */
 export function source(plan: Plan): string {
+	if (plan.persistence.discarded) return plan.persistence.committedSource;
 	return room.project(plan.document);
+}
+
+/**
+ * The channel record as read when the plan opened, updated when its title commits.
+ * Covers immutable/lock-guarded fields (`parentChannelId`, `archivedAt` under `withDocumentLock`);
+ * fields mutated outside the document lock (such as `needs` or `osFixed`) must be read from storage.
+ */
+export function openedChannel(plan: Plan): ChannelRecord {
+	return plan.persistence.channel;
 }
 
 /**
@@ -2507,11 +4109,13 @@ export async function documentIdentity(
 
 /** Size of the Yjs history, for the idle compaction check. */
 export function size(plan: Plan): number {
+	if (plan.persistence.discarded) return 0;
 	return Y.encodeStateAsUpdate(plan.document.doc).byteLength;
 }
 
 export function placeResearchReference(plan: Plan, id: string): Promise<"placed" | "deferred"> {
 	return exclusive(plan, async () => {
+		if (plan.persistence.discarded) throw plan.persistence.discarded;
 		if (implementationActive(plan)) return "deferred";
 		let document = await room.restore(
 			plan.document.epoch,
@@ -2547,6 +4151,7 @@ export function placeInvestigationReference(
 	after?: { index: number; digest: string },
 ): Promise<room.InvestigationPlacement> {
 	return exclusive(plan, async () => {
+		if (plan.persistence.discarded) throw plan.persistence.discarded;
 		if (implementationActive(plan)) throw new ImplementationActiveError();
 		let document = await room.restore(
 			plan.document.epoch,
@@ -2563,7 +4168,7 @@ export function placeInvestigationReference(
 				agent: true,
 			});
 			// Marked only once the update that created the card has been relayed.
-			let index = parse(room.project(plan.document)).children.findIndex(node =>
+			let index = room.parsed(plan.document).children.findIndex(node =>
 				node.type === "mdxJsxFlowElement" && node.name === "Investigation"
 				&& node.attributes.some(item => "name" in item && item.name === "id" && item.value === id)
 			);
@@ -2590,6 +4195,7 @@ export function placeExperimentReference(
 	remove = false,
 ): Promise<void> {
 	return exclusive(plan, async () => {
+		if (plan.persistence.discarded) throw plan.persistence.discarded;
 		if (implementationActive(plan)) throw new ImplementationActiveError();
 		let document = await room.restore(
 			plan.document.epoch,
@@ -2618,6 +4224,7 @@ export async function rename(
 	plan: Plan,
 	title: string,
 ): Promise<{ channel: ChannelRecord; changed: boolean }> {
+	if (plan.persistence.discarded) throw plan.persistence.discarded;
 	if (implementationActive(plan)) throw new ImplementationActiveError();
 	let before = room.project(plan.document);
 	let next = withDocumentTitle(before, title);
@@ -2653,6 +4260,7 @@ export async function rename(
 
 /** Caller holds the queue; unlock and restore activate a deferred legacy title without eviction. */
 export async function activateTitles(plan: Plan): Promise<void> {
+	if (plan.persistence.discarded) throw plan.persistence.discarded;
 	if (
 		!plan.persistence.documentTitles || plan.document.titleKey !== undefined
 		|| implementationActive(plan)

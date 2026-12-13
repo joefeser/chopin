@@ -138,6 +138,37 @@ export function settleDecisionWatch(
 	return next;
 }
 
+/**
+ * The repositories a watch reply starts on this connection: the ledger, settled with the reply,
+ * still watches them, and the connection had not been told so before (`watching`). Nothing was
+ * sent of them before the server watched them, so their documents are read again.
+ */
+export function newlyWatched(
+	ledger: WatchLedger,
+	watching: ReadonlySet<string>,
+	reply: Sidebar.Watched,
+): string[] {
+	return reply.watched.filter(repositoryId =>
+		ledger.get(repositoryId)?.status === "watched" && !watching.has(repositoryId)
+	);
+}
+
+/**
+ * The server stopped watching these repositories after GitHub refused the person on a recheck.
+ * They stay refused, as a refused watch does, until the sidebar stops showing them.
+ */
+export function unwatchedDecisionWatch(
+	ledger: WatchLedger,
+	repositoryIds: readonly string[],
+): WatchLedger {
+	let next = new Map(ledger);
+	for (let repositoryId of repositoryIds) {
+		let entry = next.get(repositoryId);
+		if (entry) next.set(repositoryId, { ...entry, status: "refused" });
+	}
+	return next;
+}
+
 export function awaitingRetry(ledger: WatchLedger): boolean {
 	return [...ledger.values()].some(entry => entry.status === "unavailable");
 }

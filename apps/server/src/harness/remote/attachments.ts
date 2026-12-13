@@ -14,23 +14,27 @@
  * another machine for it, archiving or deleting the document, or any other
  * release of the stored ownership closes the link and frees the document at once.
  *
- * A paired machine's Planner owns through the machine's delegated login
- * instead, whose GitHub token is the machine's own; it ends when the machine
- * is revoked or must be authorized again, never with a browser sign-out.
+ * A pool machine's Planner owns through a login delegated from its
+ * requester's sign-in instead; it ends when the machine is revoked or spent,
+ * and with that sign-in.
  */
 
 import { LINK_CLOSE } from "@chopin/agent-link";
 
 import { GitHubError } from "../../github/client";
+import { forgetHandedTurn, HandedTurn, handedTurn, registerHandedTurn } from "./handed-turns";
 import { AgentLink, type RejoinHost } from "./link";
 import { attachLink } from "./registry";
+import { refusal } from "@chopin/protocol/reasons";
 
 import type { Session } from "@chopin/protocol";
+import type { Refusal } from "@chopin/protocol/reasons";
 import type { Admission } from "../../auth/admission";
 import type { AuthConfig } from "../../auth/config";
 import type { AuthenticatedSession, Sessions } from "../../auth/session";
+import type { MachineMay } from "../../experiments/machine-may";
 import type { GitHub } from "../../github/client";
-import type { PlannerLinkHold, StoredPlannerLinkHold } from "../../storage/model";
+import type { PlannerHeldTurn, PlannerLinkHold, StoredPlannerLinkHold } from "../../storage/model";
 import type { StorageAdapter } from "../../storage/port";
 
 export type AttachmentAuth = {
@@ -38,7 +42,7 @@ export type AttachmentAuth = {
 	storage: Pick<StorageAdapter, "channels"> & Partial<Pick<StorageAdapter, "machines">>;
 	github: Pick<GitHub, "repositoryAccess">;
 	admission: Pick<Admission, "allowed">;
-	sessions: Pick<Sessions, "forUser" | "resolve" | "use">;
+	sessions: Pick<Sessions, "forUser" | "resolve" | "use" | "signedIn">;
 	clock: () => Date;
 };
 
@@ -54,6 +58,13 @@ export type AttachRequest = {
 	machine?: string;
 	/** That machine's id, so choosing another machine for the document can stop its Planner. */
 	machineId?: string;
+	/**
+	 * The caller's own authority beyond its sign-in, such as the OAuth grant a Chopin-issued token
+	 * rests on: asked inside the document's queue as the last wait before this request displaces
+	 * another link or becomes the Planner, and its refusal given instead. Only a caller that owns
+	 * through a browser sign-in has one; a machine owns through its own login.
+	 */
+	authority?: () => Promise<AttachRefusal | undefined>;
 };
 
 export type AttachRefusal = {
@@ -72,10 +83,17 @@ export type AttachGrant = {
 	ok: true;
 	/** Lets go of the attachment; `suspended` keeps the link's sessions for the next link to resume. */
 	detach: (suspended?: boolean) => void;
-	/** Takes the sessions the account's earlier link kept while it was disconnected, if any. */
-	claim: () => AgentLink | undefined;
+	/** Takes the sessions the account's earlier link kept while it was disconnected, where it kept any. */
+	claim?: () => AgentLink | undefined;
+	/** Its link said what it takes back of them, and that is answered: it is ready from then. */
+	settled?: () => void;
 	/** The link that dropped with work kept has none left, so its hold runs a grace period. */
 	lapse: () => void;
+	/**
+	 * Writes the hold's row from the armed turns (`turn-reattach`) its live link keeps now, or removes
+	 * the row once none is left. Says whether the row is as the link keeps it.
+	 */
+	keep?: () => Promise<boolean>;
 	/**
 	 * Present when the account's earlier link still counted as attached: the grant stands for
 	 * nothing until the client's first message, a resume naming a session that earlier link
@@ -95,6 +113,8 @@ export type AttachGrant = {
  */
 export type HoldStore = {
 	put(hold: PlannerLinkHold): Promise<void>;
+	/** Optional fenced batch replacement; callers fall back per-row on error to isolate failures. */
+	putMany?(holds: readonly PlannerLinkHold[]): Promise<void>;
 	delete(channelId: string): Promise<void>;
 };
 
@@ -111,7 +131,32 @@ export type PlannerAttachmentOptions = {
 	endAi?: (launchId: string) => void;
 	/** Hears that a rebuilt hold's session holds an AI launch, or no longer does. */
 	aiHeld?: (launchId: string, holding: boolean) => void;
+	/**
+	 * The one gate every credential a machine is handed, and every use of a live one, passes
+	 * (`MachineMay`): a hold rebuilt on a machine that may no longer hold its Planner is stale.
+	 */
+	machineMay: MachineMay;
+	/** How long a request's `authority` may hold the document's queue (`AUTHORITY_TIMEOUT_MS`). */
+	authorityTimeoutMs?: number;
 };
+
+/**
+ * How long a request's own authority may take to answer inside the document's queue, which waits
+ * behind it, before the request is refused as unavailable.
+ */
+const AUTHORITY_TIMEOUT_MS = 10_000;
+
+/** A request whose authority couldn't be read in time, or whose link ended while it waited. */
+const AUTHORITY_UNAVAILABLE = {
+	ok: false,
+	code: "unavailable",
+	message: "Chopin couldn't check this connection's sign-in in time.",
+} as const;
+const LINK_ENDED = {
+	ok: false,
+	code: "unavailable",
+	message: "The connection ended before it took the document.",
+} as const;
 
 /** What a document's members are told about its Planner: only the holder's login and state. */
 export type PlannerAttachment = Session.PlannerAttachment;
@@ -140,6 +185,11 @@ type Hold = {
 	handoverTimer?: ReturnType<typeof setTimeout>;
 	/** Whether storage holds a row for it that something must remove. */
 	persisted?: boolean;
+	/**
+	 * Its row holds the armed turns of its live link (`keepLive`): rewritten as they change, and
+	 * removed once none is left.
+	 */
+	armedRow?: boolean;
 };
 
 type PendingAttach = {
@@ -151,55 +201,205 @@ type PendingAttach = {
 };
 
 /**
- * What `@chopin` and `invoke_planner` say when no Planner is attached to the document, in plain
- * words that name none of Chopin's own terms: a machine is needed. With `machines`, when Chopin
- * runs Planners on people's machines, how to get one there; otherwise how to connect a client.
+ * What `@chopin` and `invoke_planner` are refused with when no Planner is attached to the
+ * document, in plain words that name none of Chopin's own terms, and never ask a person to connect
+ * a machine. With `machines`, when Chopin runs Planners on its pool's machines, that none will
+ * start it and who adds one, as the session's strip says it (`no-machine`); otherwise how to attach
+ * an agent client (`no-client`).
  */
-export function notAttachedMessage(url: string, repository: string, machines = false): string {
-	if (machines) {
-		return "Connect a machine to get a reply. Choose one with the machine button, "
-			+ "or run `chopin connect` on a machine that can reply.";
+export function notAttachedRefusal(url: string, repository: string, machines = false): Refusal {
+	return machines ? refusal("no-machine") : refusal("no-client", url, repository);
+}
+
+/**
+ * What `@chopin` and `invoke_planner` are refused with when the Planner the pool is starting is not
+ * ready: its place in the line while it waits for a machine with room, still connecting, or, once
+ * its backend has failed to start more than once, that it can't start and why, as the machine
+ * reported it. What was tried is never counted for a person: it connects, or it can't, and why.
+ * Held back by the pool's start breaker (`pool-start-paused`), that the message wasn't sent, to
+ * send once the session starts.
+ */
+export function startingRefusal(failure?: Session.PlannerStartFailure, waiting?: number): Refusal {
+	if (waiting !== undefined) return refusal("waiting", waiting);
+	// Held back by the pool's start breaker, sending again changes nothing: it tries by itself.
+	if (failure?.code === "pool-start-paused") return refusal("pool-start-paused");
+	// A message clears a stall, so sending again tries again.
+	if (failure?.code === "start-stalled") return refusal("start-stalled");
+	if (failure) return refusal("cant-start", failure.reason);
+	return refusal("still-starting");
+}
+
+/**
+ * How long a Planner request (`@chopin`, a comment to the Planner, `invoke_planner`, a saved answer
+ * handed to the Planner) may take, from when it began, before it is answered while the document's
+ * Planner is still on its way: a machine is starting it, or it is coming back after a cut. Past
+ * this it is refused as still starting (`still-starting`). Well under the 30 s an MCP client
+ * commonly gives a call, so the refusal reaches a caller who would otherwise give up first and hear
+ * nothing, as every request on a document did after a crash whose Planner never came back.
+ */
+export const PLANNER_ANSWER_MS = 20_000;
+
+/** What is left of a Planner request's `PLANNER_ANSWER_MS` (or `ms`), begun at `since` (`performance.now()`). */
+export function answerBy(since: number, ms = PLANNER_ANSWER_MS): () => number {
+	return () => since + ms - performance.now();
+}
+
+/**
+ * Waits for the document's Planner as a Planner request does, never past what `left` allows, and
+ * says whether it finished within it (`false`: it ran out). `ask` asks for the Planner and says
+ * whether a machine is starting it; it is handed a signal that aborts at the bound, on which it
+ * stops waiting (`undefined`). If a machine is starting it, this waits in what is left for it to
+ * attach. A request whose bound is already spent still asks, and waits for none of it.
+ */
+export async function untilAnswer(
+	attachments: Pick<PlannerAttachments, "attachedWithin">,
+	channelId: string,
+	ask: (signal: AbortSignal) => Promise<boolean | undefined>,
+	left: () => number,
+): Promise<boolean> {
+	let starting = await askWithin(ask, left);
+	if (starting === undefined || left() <= 0) return false;
+	if (!starting) return true;
+	// Not attached by the end of the wait, which is what was left: the request ran out.
+	return await attachments.attachedWithin(channelId, left());
+}
+
+/**
+ * Asks for the document's Planner as a Planner request does (`ask`, which says whether a machine is
+ * starting it), never waiting past what `left` allows: `undefined` once that has passed. The ask is
+ * handed a signal that aborts then, on which it stops waiting; one that doesn't is not waited for,
+ * and goes on by itself.
+ */
+export async function askWithin(
+	ask: (signal: AbortSignal) => Promise<boolean | undefined>,
+	left: () => number,
+): Promise<boolean | undefined> {
+	let bound = new AbortController();
+	let timer = setTimeout(() => bound.abort(), Math.max(0, left()));
+	let ranOut = new Promise<undefined>(resolve =>
+		bound.signal.addEventListener("abort", () => resolve(undefined), { once: true })
+	);
+	try {
+		return await Promise.race([ask(bound.signal), ranOut]);
+	} finally {
+		clearTimeout(timer);
 	}
-	return `Connect a machine to get a reply. Connect an agent client to ${url} over the agent `
-		+ `connection from a session in a checkout of ${repository}.`;
 }
 
 /**
- * What `@chopin` and `invoke_planner` say while the document's Planner is disconnected: that the
- * message was not sent, since nothing is kept for a machine that is away, and what to do. It does
- * not speak of the machine's own work (that is kept, and the document says so where it shows the
- * machine). It names only its owner's login, never the machine.
+ * Asks once for the document's Planner, for every request that joins the ask (`PlannerAsks`), and
+ * says whether a machine is starting it. A Planner attached, or one a cut closed that comes back
+ * before its hand-over window ends, is there: `asked` records the ask, and nothing starts. Otherwise
+ * `start` asks the pool, which says whether a machine is starting it.
+ *
+ * Its wait for a Planner coming back ends with the window, never with one request's bound: each
+ * request that joined it stops waiting at its own (`untilAnswer`).
  */
-export function disconnectedMessage(login: string | undefined): string {
-	return `${
-		login ? `@${login}'s machine` : "The machine"
-	} is offline, so this message wasn't sent. `
-		+ "Send it again when it's back.";
-}
-
-/**
- * What `@chopin` and `invoke_planner` say while a process that has just taken over waits inside its
- * hand-over window for the machine's connection to return: still connecting, so this message was
- * not sent, and to send it again in a moment. It names only its owner's login, never the machine.
- */
-export function reconnectingMessage(login: string | undefined): string {
-	return `Still connecting to ${
-		login ? `@${login}'s machine` : "the machine"
-	}, so this message wasn't sent. Send it again in a moment.`;
-}
-
-/**
- * What `@chopin` and `invoke_planner` say when the Planner a machine is starting is not ready:
- * still connecting to it, wait a moment, or, once its backend has failed to start more than once,
- * that it can't connect and why, as the machine reported it. It speaks of the machine, as the
- * document's machine button does, and names only its owner's login, never the machine.
- */
-export function startingMessage(login: string, failure?: Session.PlannerStartFailure): string {
-	// What was tried is never counted for a person: it connects, or it can't, and why.
-	if (failure) {
-		return `Can't connect to @${login}'s machine: ${failure.reason}. Try again once that is fixed.`;
+export async function askOnce(
+	attachments: Pick<PlannerAttachments, "attached" | "reconnecting" | "resumed">,
+	channelId: string,
+	asked: () => Promise<void>,
+	start: () => Promise<boolean>,
+): Promise<boolean> {
+	if (attachments.attached(channelId)) {
+		await asked();
+		return false;
 	}
-	return `Still connecting to @${login}'s machine. Try again in a moment.`;
+	// A Planner a cut closed is shown as attached through its window and is on its way back: the
+	// request waits for it there, never refused for arriving first.
+	if (attachments.reconnecting(channelId) && await attachments.resumed(channelId)) {
+		await asked();
+		return false;
+	}
+	return await start();
+}
+
+/**
+ * Asks of documents' Planners under way, one for each `key` at a time. Asking writes the document's
+ * OS and may request a runner, under the pool's locks; a request that comes while the same ask runs
+ * joins it rather than start another beside it. The key names everything that makes an ask its
+ * own, such as who asked and why (an explicit Retry is not an ordinary send), so joining never drops
+ * one. A request that stops waiting (`signal`) is let go of at once, and holds nothing of the ask.
+ */
+export class PlannerAsks {
+	#asking = new Map<string, Set<(starting: boolean) => void>>();
+
+	ask(
+		key: string,
+		start: () => Promise<boolean>,
+		signal?: AbortSignal,
+	): Promise<boolean | undefined> {
+		let waiters = this.#asking.get(key);
+		if (!waiters) {
+			let started = new Set<(starting: boolean) => void>();
+			this.#asking.set(key, started);
+			waiters = started;
+			// A failed ask starts nothing: the request is refused as if no machine were starting it.
+			void start().catch(() => false).then(starting => {
+				if (this.#asking.get(key) === started) this.#asking.delete(key);
+				for (let wake of started) wake(starting);
+				started.clear();
+			});
+		}
+		let joined = waiters;
+		return new Promise(resolve => {
+			if (signal?.aborted) return resolve(undefined);
+			let wake = (starting: boolean) => {
+				signal?.removeEventListener("abort", leave);
+				resolve(starting);
+			};
+			let leave = () => {
+				joined.delete(wake);
+				resolve(undefined);
+			};
+			joined.add(wake);
+			signal?.addEventListener("abort", leave, { once: true });
+		});
+	}
+}
+
+/**
+ * Whether one Planner request's wait for the Planner ran out (`starting`, or its asking, `asking`),
+ * so its refusal is worded at once from what this process holds, still starting or reconnecting,
+ * instead of waiting again on the lookups that would word it (`diagnose`) and that may be what ran
+ * it out.
+ */
+export class RequestWait {
+	#ranOut = false;
+	/** Whether it only asked (`asking`), waiting for no attach. */
+	#asked = false;
+
+	async starting(wait: () => Promise<boolean | void>): Promise<void> {
+		this.#ranOut = await wait() === false;
+	}
+
+	/**
+	 * Asks within what `left` allows (`askWithin`), for a request that waits for no attach: an
+	 * answer that comes once `left` is spent ran out too.
+	 */
+	async asking(
+		ask: (signal: AbortSignal) => Promise<boolean | undefined>,
+		left: () => number,
+	): Promise<void> {
+		this.#asked = true;
+		this.#ranOut = await askWithin(ask, left) === undefined || left() <= 0;
+	}
+
+	/**
+	 * One that ran out without a Planner attached is answered at once. So is one that only asked,
+	 * even once a link attached: whether that link may serve is for the lookups to confirm, which
+	 * it waits for no longer.
+	 */
+	refusal(
+		attachments: Pick<PlannerAttachments, "attached" | "unavailable">,
+		channelId: string,
+		diagnose: () => Promise<Refusal | undefined>,
+	): Promise<Refusal | undefined> {
+		if (this.#ranOut && (this.#asked || !attachments.attached(channelId))) {
+			return Promise.resolve(attachments.unavailable(channelId) ?? startingRefusal());
+		}
+		return diagnose();
+	}
 }
 
 export function forbiddenMessage(repository: string): string {
@@ -217,6 +417,17 @@ const LOGIN_POLL_MS = 50;
  */
 const HOLD_STALE_MS = 60 * 60_000;
 
+/**
+ * Every one of `work` once each has settled, or the first failure, thrown only then: nothing one
+ * started is still running when a caller hears that another failed.
+ */
+async function settled<T>(work: Promise<T>[]): Promise<T[]> {
+	let results = await Promise.allSettled(work);
+	let failed = results.find(result => result.status === "rejected");
+	if (failed) throw failed.reason;
+	return results.map(result => (result as PromiseFulfilledResult<T>).value);
+}
+
 export class PlannerAttachments {
 	#auth: AttachmentAuth;
 	#graceMs: number;
@@ -231,8 +442,19 @@ export class PlannerAttachments {
 	#rows = new Map<string, Promise<void>>();
 	/** The cut has taken the holds' state: nothing more is written, and nothing is announced. */
 	#frozen = false;
+	/** The server is going down: a link that attaches from now on withdraws nothing either. */
+	#stopping = false;
+	/** The turns handed over with the holds this process rebuilt, while it holds them. */
+	#handedTurns = new Set<HandedTurn>();
+	/** Every request waiting on a document's Planner (`#until`), each answered at once by `close`. */
+	#waiters = new Set<() => void>();
 
-	constructor(auth: AttachmentAuth, graceMs: number, options: PlannerAttachmentOptions = {}) {
+	/**
+	 * Documents whose last link dropped with its latest turn's file changes unsaved
+	 * (`AgentLink.unsaved`), until a link attaches for it again. Forgotten with a restart.
+	 */
+	#unsaved = new Set<string>();
+	constructor(auth: AttachmentAuth, graceMs: number, options: PlannerAttachmentOptions) {
 		this.#auth = auth;
 		this.#graceMs = graceMs;
 		this.#options = options;
@@ -257,15 +479,17 @@ export class PlannerAttachments {
 
 	/**
 	 * What a Planner request is refused with while the document's machine is still connecting in its
-	 * hand-over window, or away (disconnected, or stepped away within its grace period); nothing when
-	 * it is neither.
+	 * hand-over window (`reconnecting`), or away (`offline`: disconnected, or stepped away within its
+	 * grace period); nothing when it is neither. Nothing is kept for a machine that is away, so each
+	 * says the message wasn't sent.
 	 */
-	unavailable(channelId: string): string | undefined {
-		if (this.reconnecting(channelId)) return reconnectingMessage(this.holder(channelId));
-		let { state } = this.status(channelId);
-		if (state === "disconnected" || state === "held") {
-			return disconnectedMessage(this.holder(channelId));
+	unavailable(channelId: string): Refusal | undefined {
+		// A returning client is still reconnecting until it has said what it takes back.
+		if (this.reconnecting(channelId) || this.#holds.get(channelId)?.link?.settling) {
+			return refusal("reconnecting");
 		}
+		let { state } = this.status(channelId);
+		if (state === "disconnected" || state === "held") return refusal("offline");
 		return undefined;
 	}
 
@@ -279,12 +503,96 @@ export class PlannerAttachments {
 	}
 
 	/**
+	 * Who the document's Planner runs for and on which login: the account, the login it attached
+	 * through (a machine's own delegated one, on a paired machine), and the machine. Only for the
+	 * server's own bookkeeping.
+	 */
+	owner(
+		channelId: string,
+	): { userId: string; login: string; ownerSessionId: string; machineId?: string } | undefined {
+		let hold = this.#holds.get(channelId);
+		if (!hold) return undefined;
+		return {
+			userId: hold.userId,
+			login: hold.login,
+			ownerSessionId: hold.ownerSessionId,
+			...(hold.machineId !== undefined ? { machineId: hold.machineId } : {}),
+		};
+	}
+
+	/**
+	 * Whether `turn` of the document's Planner, the turn that rests on a login (`Sessions.rest`), still
+	 * runs: its attached client is starting or running it, it asked a question still open, or the
+	 * client hasn't said its files are saved (`AgentLink.runs`); or the hold waits in its hand-over
+	 * window for its client to come back, which may be running it. A hold whose link dropped outside
+	 * that window runs nothing, and neither does any other turn.
+	 */
+	working(channelId: string, turn: { session: string; turn: string }): boolean {
+		let hold = this.#holds.get(channelId);
+		if (!hold) return false;
+		let link = hold.link;
+		if (link) return link.runs(turn);
+		return this.#inWindow(hold);
+	}
+
+	/**
 	 * Whether the client attached to the document is mid-work: replying or asking. A disconnected
 	 * client's kept work is mid-work, as nothing says it ended.
 	 */
 	busy(channelId: string): boolean {
 		let hold = this.#holds.get(channelId);
 		return hold?.link ? hold.link.busy : hold?.parked !== undefined;
+	}
+
+	/** Whether a turn is starting on the client attached to the document (`AgentLink.turnStarting`). */
+	starting(channelId: string): boolean {
+		return !!this.#holds.get(channelId)?.link?.turnStarting;
+	}
+
+	/**
+	 * Whether the document's Planner may move to another machine and lose nothing: its attached
+	 * client said the turn it ended last was saved, and it is idle (`AgentLink.portable`).
+	 */
+	portable(channelId: string): boolean {
+		return !!this.#holds.get(channelId)?.link?.portable;
+	}
+
+	/**
+	 * Whether the document's attached client will say whether its Planner's last turn is saved, and
+	 * hasn't yet (`AgentLink.saveWordAwaited`).
+	 */
+	saveWordAwaited(channelId: string): boolean {
+		return !!this.#holds.get(channelId)?.link?.saveWordAwaited;
+	}
+
+	/**
+	 * Whether a Planner turn ran on the document's attached link, or on one that dropped with its
+	 * work kept: none ran on one just attached, which has nothing to save.
+	 */
+	ranTurn(channelId: string): boolean {
+		let hold = this.#holds.get(channelId);
+		return hold?.link
+			? hold.link.ranTurn
+			: hold?.parked !== undefined || this.#unsaved.has(channelId);
+	}
+
+	/** Whether the document's attached client says whether its turns are saved (`portable-idle`). */
+	offersPortable(channelId: string): boolean {
+		return !!this.#holds.get(channelId)?.link?.offersPortable;
+	}
+
+	/**
+	 * Whether the document's Planner's latest turn left file changes only on its machine, as its
+	 * client said (`AgentLink.unsaved`), attached or since its link dropped.
+	 */
+	unsaved(channelId: string): boolean {
+		let link = this.#holds.get(channelId)?.link;
+		return link ? link.unsaved : this.#unsaved.has(channelId);
+	}
+
+	/** What a dropped link said of saving its turn has been told (`unsaved`): it isn't told again. */
+	forgetUnsaved(channelId: string): void {
+		this.#unsaved.delete(channelId);
 	}
 
 	/**
@@ -295,30 +603,74 @@ export class PlannerAttachments {
 		return this.waiting(channelId) || this.busy(channelId);
 	}
 
+	/**
+	 * Waits, while the document's Planner is in its hand-over window, until it is no longer waited
+	 * for there: its client resumed, its window ran out, or its hold ended; whether a client is
+	 * attached then. Returns at once outside a window.
+	 */
+	resumed(channelId: string): Promise<boolean> {
+		let hold = this.#holds.get(channelId);
+		if (!hold || !this.#inWindow(hold)) return Promise.resolve(this.attached(channelId));
+		return this.#until(
+			channelId,
+			() => this.attached(channelId) || !this.reconnecting(channelId),
+			hold.handoverUntil!.getTime() - this.#auth.clock().getTime(),
+		);
+	}
+
 	/** Waits at most `ms` for a client to attach to the document; whether one is attached then. */
 	attachedWithin(channelId: string, ms: number): Promise<boolean> {
 		if (this.attached(channelId)) return Promise.resolve(true);
+		return this.#until(channelId, () => this.attached(channelId), ms);
+	}
+
+	/**
+	 * Whether a client is attached to the document once `done` says so after one of its changes, or
+	 * once `ms` pass, or once this process closes, whichever comes first.
+	 */
+	#until(channelId: string, done: () => boolean, ms: number): Promise<boolean> {
 		return new Promise(resolve => {
 			let finish = () => {
 				clearTimeout(timer);
 				unsubscribe();
+				this.#waiters.delete(finish);
 				resolve(this.attached(channelId));
 			};
 			let unsubscribe = this.onChange(id => {
-				if (id === channelId && this.attached(channelId)) finish();
+				if (id === channelId && done()) finish();
 			});
 			let timer = setTimeout(finish, ms);
+			timer.unref?.();
+			this.#waiters.add(finish);
 		});
 	}
 
 	/**
 	 * Whether a client is attached and its ownership still stands, checked as
-	 * the link's periodic recheck does. A stale attachment is closed and
+	 * the link's periodic recheck does, and it has said what it takes back of
+	 * an earlier link's work (`settling`). A stale attachment is closed and
 	 * released here, so a Planner request never proceeds on it.
 	 */
 	async confirmed(channelId: string): Promise<boolean> {
 		let link = this.#holds.get(channelId)?.link;
-		return link !== undefined && await this.verify(channelId, link);
+		// One whose client hasn't yet said what it takes back of an earlier link's work isn't yet.
+		return link !== undefined && !link.settling && await this.verify(channelId, link);
+	}
+
+	/**
+	 * Whether the document's Planner takes a turn now: a client attached and confirmed
+	 * (`confirmed`), nothing holding its turns back (`held`, as a pool runner that closes does), and
+	 * the same link still attached once `held` is answered, as a link can close while it is asked.
+	 */
+	async turnReady(
+		channelId: string,
+		held: () => Promise<boolean>,
+	): Promise<"ready" | "held" | "unattached"> {
+		// Confirmed as every Planner request is (`confirmed`), its link read first, as it asks.
+		let link = this.#holds.get(channelId)?.link;
+		if (link === undefined || !await this.confirmed(channelId)) return "unattached";
+		if (await held()) return "held";
+		return this.#holds.get(channelId)?.link === link ? "ready" : "unattached";
 	}
 
 	/** The GitHub login holding the document's Planner, attached or within its grace period. */
@@ -349,7 +701,7 @@ export class PlannerAttachments {
 			userId: hold.userId,
 			login: hold.login,
 			...(hold.machineId !== undefined ? { machineId: hold.machineId } : {}),
-			attached: hold.link !== undefined || this.#inWindow(hold),
+			attached: this.#stateOf(hold).state === "attached",
 			disconnected: hold.link === undefined && !this.#inWindow(hold) && hold.parked !== undefined,
 		};
 	}
@@ -371,20 +723,26 @@ export class PlannerAttachments {
 	 * reconnecting connector keeps running their backends even when `inUse` has not seen them yet.
 	 */
 	parkedForMachine(machineId: string): string[] {
-		let documents: string[] = [];
+		return this.parkedOnMachines().filter(value => value.machineId === machineId)
+			.map(value => value.documentId);
+	}
+
+	/** Every document whose Planner hold is parked or restored for a paired machine, and that machine. */
+	parkedOnMachines(): Array<{ machineId: string; documentId: string }> {
+		let found: Array<{ machineId: string; documentId: string }> = [];
 		for (let hold of this.#holds.values()) {
-			if (hold.machineId === machineId && (hold.parked || hold.restored)) {
-				documents.push(hold.channelId);
+			if (hold.machineId !== undefined && (hold.parked || hold.restored)) {
+				found.push({ machineId: hold.machineId, documentId: hold.channelId });
 			}
 		}
-		return documents;
+		return found;
 	}
 
 	/**
-	 * The Planner backend of paired machine `machineId` stops being the document's Planner, as its
-	 * owner chose another machine or it disconnected: an attached link is refused with `message`
-	 * and closed, and the ownership released without a grace period, ending what a disconnected
-	 * link kept as well, since a person chose that. A hold through any other login, or one
+	 * The Planner backend of paired machine `machineId` stops being the document's Planner, as the
+	 * line moved it off that machine or the machine disconnected: an attached link is refused with
+	 * `message` and closed, and the ownership released without a grace period, ending what a
+	 * disconnected link kept as well. A hold through any other login, or one
 	 * already in its grace period, is left as it is.
 	 */
 	stopMachine(channelId: string, machineId: string, message: string): Promise<void> {
@@ -398,19 +756,40 @@ export class PlannerAttachments {
 	}
 
 	/**
+	 * Chopin took the document's Planner from paired machine `machineId`, to run it elsewhere or
+	 * not at all: whatever hold that machine has of it ends now, an attached link refused with
+	 * `message`, and one in its grace period, parked or rebuilt released too, so it never keeps the
+	 * next host waiting.
+	 */
+	endMachine(channelId: string, machineId: string, message: string): Promise<void> {
+		return this.#serialized(channelId, async () => {
+			let hold = this.#holds.get(channelId);
+			if (!hold || hold.machineId !== machineId) return;
+			this.#invalidate(hold, { ok: false, code: "access-revoked", message });
+			await this.#release(hold);
+		});
+	}
+
+	/**
 	 * Whether the document's Planner is attached, disconnected with its work kept, held through a
 	 * grace period, or free, and by whom.
 	 */
 	status(channelId: string): PlannerAttachment {
 		let hold = this.#holds.get(channelId);
-		if (!hold) return { state: "none" };
+		return hold ? this.#stateOf(hold) : { state: "none" };
+	}
+
+	/**
+	 * A hold's state, the one every reading of it derives from: attached while its link is, or while
+	 * it is waited for in its hand-over window; held through its grace period; otherwise away, with
+	 * its work kept, or with a window that ran out and is still being settled (`#windowEnded`).
+	 */
+	#stateOf(hold: Hold): PlannerAttachment {
 		if (hold.link || this.#inWindow(hold)) return { state: "attached", login: hold.login };
-		if (!hold.releaseAt) {
-			return hold.parked
-				? { state: "disconnected", login: hold.login }
-				: { state: "attached", login: hold.login };
+		if (hold.releaseAt) {
+			return { state: "held", login: hold.login, until: hold.releaseAt.toISOString() };
 		}
-		return { state: "held", login: hold.login, until: hold.releaseAt.toISOString() };
+		return { state: "disconnected", login: hold.login };
 	}
 
 	/**
@@ -429,7 +808,8 @@ export class PlannerAttachments {
 
 	/**
 	 * A hold a restart rebuilt for a browser sign-in is taken back only once that sign-in is back,
-	 * which its browser's cookie restores. The returning client's first message, its `resume`, waits
+	 * which the writer restores from storage as it takes the lease (`Sessions.restoreSealed`), or its
+	 * browser's cookie restores. The returning client's first message, its `resume`, waits
 	 * for it through the hold's window: nothing is refused, the link stays as it is, the document
 	 * shows the machine attached, and the sessions are handed back the moment the sign-in is. A
 	 * resume still without it when the window is over, or after it, is refused with `unavailable`,
@@ -444,7 +824,6 @@ export class PlannerAttachments {
 		return {
 			ok: true,
 			detach: () => {},
-			claim: () => undefined,
 			lapse: () => {},
 			// Waiting outside the document's queue, which the window's own end needs.
 			takeover: async names => {
@@ -470,8 +849,12 @@ export class PlannerAttachments {
 		) await new Promise(resolve => setTimeout(resolve, LOGIN_POLL_MS));
 	}
 
-	/** The browser login ended: every document it owns through an attachment is released. */
-	async sessionRevoked(sessionId: string): Promise<void> {
+	/**
+	 * The browser login ended: every document it owns through an attachment is released, and nothing
+	 * attaching through it now attaches. A browser that signed out of it while documents' Planner
+	 * turns rested on it (`resting`) keeps those documents held until that work ends.
+	 */
+	async sessionRevoked(sessionId: string, resting?: ReadonlySet<string>): Promise<void> {
 		let origin = this.#auth.config.origin;
 		for (let pending of this.#pending.values()) {
 			if (!pending.sessionIds.has(sessionId)) continue;
@@ -481,7 +864,9 @@ export class PlannerAttachments {
 				? signInEndedRefusal(origin, pending.login)
 				: signInRefusal(origin, pending.login);
 		}
-		let held = [...this.#holds.values()].filter(hold => hold.ownerSessionId === sessionId);
+		let held = [...this.#holds.values()].filter(hold =>
+			hold.ownerSessionId === sessionId && !resting?.has(hold.channelId)
+		);
 		for (let hold of held) this.#invalidate(hold, endedRefusal(origin, hold));
 		await Promise.all(held.map(hold => this.#release(hold)));
 	}
@@ -521,15 +906,17 @@ export class PlannerAttachments {
 		let stored = await this.#auth.storage.channels.readAgent(channelId, this.#auth.clock());
 		let live = await this.#auth.sessions.resolve(hold.ownerSessionId);
 		if (this.#holds.get(channelId) !== hold || hold.link !== link) return false;
+		let owned = stored?.agent?.ownerSessionId === hold.ownerSessionId
+			&& stored.agent.generation === hold.generation;
+		if (live && owned) return true;
+		// A server going down ends no hold: the cut hands it to the next process, which checks it again
+		// as its client resumes.
+		if (this.#stopping) return false;
 		if (!live) {
 			this.#invalidate(hold, endedRefusal(this.#auth.config.origin, hold));
 			await this.#release(hold);
 			return false;
 		}
-		if (
-			stored?.agent?.ownerSessionId === hold.ownerSessionId
-			&& stored.agent.generation === hold.generation
-		) return true;
 		this.#invalidate(hold, {
 			ok: false,
 			code: "access-revoked",
@@ -539,7 +926,7 @@ export class PlannerAttachments {
 		return false;
 	}
 
-	/** A machine was revoked or must be authorized again: the hold a restart rebuilt for it ends. */
+	/** A machine was revoked or spent: the hold a restart rebuilt for it ends. */
 	async machineEnded(machineId: string): Promise<void> {
 		let ended = [...this.#holds.values()].filter(hold =>
 			hold.machineId === machineId && hold.link === undefined
@@ -556,86 +943,209 @@ export class PlannerAttachments {
 	 * whose stored owner is no longer the login it named, ends and its row with it. Until its
 	 * window runs out a hold a cut closed is shown as attached. Only this process is given that
 	 * window: its row is rewritten without it, so a process that starts after this one crashed
-	 * finds the hold of a link that had already dropped, disconnected.
+	 * finds the hold of a link that had already dropped, disconnected. Each document's hold is
+	 * rebuilt apart from every other's, and they are rebuilt together, so a process with many is
+	 * ready in about one hold's reads.
 	 */
 	async restore(rows: StoredPlannerLinkHold[]): Promise<void> {
 		let now = this.#auth.clock();
-		for (let row of rows) {
-			let channel = await this.#auth.storage.channels.get(row.channelId);
-			let machines = this.#auth.storage.machines;
-			let machine = row.machineId !== undefined && machines
-				? await machines.get(row.machineId)
-				: undefined;
-			let agent = row.ownerSessionId !== undefined
-				? (await this.#auth.storage.channels.readAgent(row.channelId, now))?.agent
-				: undefined;
-			let stale = !channel || channel.archivedAt
-				|| (row.machineId !== undefined && machines && (!machine || machine.revokedAt))
-				|| (row.ownerSessionId !== undefined
-					&& (agent?.ownerSessionId !== row.ownerSessionId || agent.generation !== row.generation));
-			let hold: Hold = {
-				channelId: row.channelId,
-				userId: row.userId,
-				login: row.login,
-				ownerSessionId: row.ownerSessionId ?? "",
-				generation: row.generation,
-				...(row.machineId !== undefined ? { machineId: row.machineId } : {}),
-				...(row.machine !== undefined ? { machine: row.machine } : {}),
-				restored: true,
-				persisted: true,
-			};
-			if (stale) {
-				for (let { aiLaunchId } of row.sessions) {
-					if (aiLaunchId) this.#options.endAi?.(aiLaunchId);
-				}
-				this.#forgetRow(hold);
-				continue;
-			}
-			// A session is kept only for a question its client waits on or an answer it has not
-			// acknowledged. An earlier release also kept one for a workflow run, which nothing keeps now.
+		// Every hold is judged, by reads alone, before any is rebuilt: one that can't be judged fails the
+		// restore at once, having taken back nothing, not another hold's one-use window or turn for a
+		// process that won't serve. Rebuilding does take them back, so a failure there is heard only
+		// once every hold's rebuilding has ended.
+		let stale = await Promise.all(rows.map(row => this.#stale(row, now)));
+		let toConsume: Array<{ index: number; cleaned: PlannerLinkHold }> = [];
+		for (let index = 0; index < rows.length; index++) {
+			if (stale[index]) continue;
+			let row = rows[index]!;
 			let sessions = row.sessions.filter(session =>
-				session.waiting.length > 0 || session.owed.length > 0
+				session.waiting.length > 0 || session.owed.length > 0 || session.turn !== undefined
 			);
-			for (let { aiLaunchId } of row.sessions.filter(session => !sessions.includes(session))) {
-				if (aiLaunchId) this.#options.endAi?.(aiLaunchId);
-			}
-			if (sessions.length > 0) {
-				let open = this.#options.openDocument;
-				hold.parked = AgentLink.rebuilt(row.channelId, sessions, {
-					lapse: () => this.#lapsed(hold, hold.parked!),
-					...(open ? { open: () => open(row.channelId) } : {}),
-					...(this.#options.endAi ? { endAi: this.#options.endAi } : {}),
-					...(this.#options.aiHeld ? { aiHeld: this.#options.aiHeld } : {}),
-				});
-			}
 			let length = row.handoverUntil
-					&& this.#auth.clock().getTime() - row.suspendedAt.getTime() <= HOLD_STALE_MS
+					&& now.getTime() - row.suspendedAt.getTime() <= HOLD_STALE_MS
 				? row.handoverUntil.getTime() - row.suspendedAt.getTime()
 				: undefined;
-			// Before the hold is shown, so a crash from here on leaves a row with no window. A write
-			// that fails leaves the row as it was, and the window the client was told is still given.
-			if (length !== undefined && this.#options.store) {
-				try {
-					await this.#options.store.put({ ...row, sessions, handoverUntil: undefined });
-				} catch (error) {
-					console.error("[agent] keeping a remote Planner's link state failed:", error);
-				}
-			}
-			this.#holds.set(row.channelId, hold);
-			// The window is the length the cut gave, counted from here: the cut could not know when
-			// its lease would be released, and this is after it was, however long the steps between
-			// its write and its release took and however late this process took the lease. Only a
-			// row older than `HOLD_STALE_MS` is no window's: no process was started to take it back.
-			let taken = this.#auth.clock();
-			if (length !== undefined) {
-				hold.handoverUntil = new Date(taken.getTime() + length);
-				hold.handoverTimer = setTimeout(() => void this.#windowEnded(hold), length);
-				hold.handoverTimer.unref?.();
-			} else if (!hold.parked) {
-				// A window that ran out while no process was there, for a client with nothing to resume.
-				this.#startGrace(hold);
+			let hasTurns = sessions.some(session => session.turn !== undefined);
+			if ((length !== undefined || hasTurns) && this.#options.store) {
+				toConsume.push({
+					index,
+					cleaned: {
+						...row,
+						sessions: sessions.map(({ turn: _turn, ...session }) => session),
+						handoverUntil: undefined,
+					},
+				});
 			}
 		}
+		let preConsumed: Set<number> | undefined;
+		if (toConsume.length > 1 && this.#options.store?.putMany) {
+			try {
+				await this.#options.store.putMany(toConsume.map(item => item.cleaned));
+				preConsumed = new Set(toConsume.map(item => item.index));
+			} catch {
+				// One row failed (e.g. concurrent machine revocation): fall back to per-row puts so
+				// every healthy hold still consumes its window and turns independently.
+			}
+		}
+		await settled(
+			rows.map((row, index) =>
+				this.#restoreRow(row, stale[index]!, now, preConsumed?.has(index) ?? false)
+			),
+		);
+	}
+
+	/** Whether a hold the cut kept is no longer its client's: its document, machine or owner is gone. */
+	async #stale(row: StoredPlannerLinkHold, now: Date): Promise<boolean> {
+		let channel = await this.#auth.storage.channels.get(row.channelId);
+		let agent = row.ownerSessionId !== undefined
+			? (await this.#auth.storage.channels.readAgent(row.channelId, now))?.agent
+			: undefined;
+		return !channel || !!channel.archivedAt
+			|| (row.machineId !== undefined
+				&& !await this.#options.machineMay(
+					row.machineId,
+					"planner-link",
+					row.channelId,
+					row.userId,
+				))
+			|| (row.ownerSessionId !== undefined
+				&& (agent?.ownerSessionId !== row.ownerSessionId || agent.generation !== row.generation));
+	}
+
+	/** One document's hold, as `restore` rebuilds it once every hold is judged (`stale`). */
+	async #restoreRow(
+		row: StoredPlannerLinkHold,
+		stale: boolean,
+		now: Date,
+		alreadyConsumed = false,
+	): Promise<void> {
+		let hold: Hold = {
+			channelId: row.channelId,
+			userId: row.userId,
+			login: row.login,
+			ownerSessionId: row.ownerSessionId ?? "",
+			generation: row.generation,
+			...(row.machineId !== undefined ? { machineId: row.machineId } : {}),
+			...(row.machine !== undefined ? { machine: row.machine } : {}),
+			restored: true,
+			persisted: true,
+		};
+		if (stale) {
+			for (let { aiLaunchId } of row.sessions) {
+				if (aiLaunchId) this.#options.endAi?.(aiLaunchId);
+			}
+			// A turn handed over with it is not taken back; Chat still says what its writes came to.
+			for (let session of row.sessions) {
+				if (session.turn) this.#handed(row, session.id, session.turn, false, now);
+			}
+			this.#forgetRow(hold);
+			return;
+		}
+		// A session is kept only for a question its client waits on, an answer it has not
+		// acknowledged, or a turn its client was told to keep running (`turn-handover`). An earlier
+		// release also kept one for a workflow run, which nothing keeps now.
+		let sessions = row.sessions.filter(session =>
+			session.waiting.length > 0 || session.owed.length > 0 || session.turn !== undefined
+		);
+		for (let { aiLaunchId } of row.sessions.filter(session => !sessions.includes(session))) {
+			if (aiLaunchId) this.#options.endAi?.(aiLaunchId);
+		}
+		let length = row.handoverUntil
+				&& now.getTime() - row.suspendedAt.getTime() <= HOLD_STALE_MS
+			? row.handoverUntil.getTime() - row.suspendedAt.getTime()
+			: undefined;
+		let turns = sessions.filter(session => session.turn !== undefined);
+		// Before the hold is shown, so a crash from here on leaves a row with no window, and with no
+		// turn to take back: a turn handed over is taken back once, by this process, or by none. A
+		// write that fails leaves the row as it was: the window the client was told is still given,
+		// but a turn whose row still holds it is only ended, never taken back.
+		let consumed = alreadyConsumed;
+		if (!consumed && (length !== undefined || turns.length > 0) && this.#options.store) {
+			try {
+				await this.#options.store.put({
+					...row,
+					sessions: sessions.map(({ turn: _turn, ...session }) => session),
+					handoverUntil: undefined,
+				});
+				consumed = true;
+			} catch (error) {
+				console.error("[agent] keeping a remote Planner's link state failed:", error);
+			}
+		}
+		// The turn waits for its client at least as long as the window and as long as the client was
+		// told to keep it, counted from here.
+		let handed = new Map(turns.map(session => [
+			session.id,
+			this.#handed(
+				row,
+				session.id,
+				session.turn!,
+				consumed,
+				new Date(
+					this.#auth.clock().getTime() + Math.max(length ?? 0, session.turn!.withinMs),
+				),
+			),
+		]));
+		if (sessions.length > 0) {
+			let open = this.#options.openDocument;
+			hold.parked = AgentLink.rebuilt(row.channelId, sessions, {
+				lapse: () => this.#lapsed(hold, hold.parked!),
+				...(open ? { open: () => open(row.channelId) } : {}),
+				...(this.#options.endAi ? { endAi: this.#options.endAi } : {}),
+				...(this.#options.aiHeld ? { aiHeld: this.#options.aiHeld } : {}),
+				handed: id => {
+					let turn = handed.get(id);
+					return turn?.state === "waiting" ? turn : undefined;
+				},
+			});
+		}
+		this.#holds.set(row.channelId, hold);
+		// The window is the length the cut gave, counted from here: the cut could not know when
+		// its lease would be released, and this is after it was, however long the steps between
+		// its write and its release took and however late this process took the lease. Only a
+		// row older than `HOLD_STALE_MS` is no window's: no process was started to take it back.
+		let taken = this.#auth.clock();
+		if (length !== undefined) {
+			hold.handoverUntil = new Date(taken.getTime() + length);
+			hold.handoverTimer = setTimeout(() => void this.#windowEnded(hold), length);
+			hold.handoverTimer.unref?.();
+		} else if (!hold.parked) {
+			// A window that ran out while no process was there, for a client with nothing to resume.
+			this.#startGrace(hold);
+		}
+	}
+
+	/**
+	 * A turn the process before handed over with a hold this process rebuilt: registered for Chat to
+	 * hold open and its client to take back, if it may be (`adoptable`), until `until`.
+	 */
+	#handed(
+		row: StoredPlannerLinkHold,
+		sessionId: string,
+		held: PlannerHeldTurn,
+		adoptable: boolean,
+		until: Date,
+	): HandedTurn {
+		let turn = new HandedTurn({
+			channelId: row.channelId,
+			sessionId,
+			held,
+			userId: row.userId,
+			...(row.machineId !== undefined ? { machineId: row.machineId } : {}),
+			login: row.login,
+			adoptable,
+			until,
+			signedIn: () => this.#auth.sessions.signedIn(row.userId),
+			origin: this.#auth.config.origin,
+		});
+		// One turn per document is taken back; another, which no Planner of this release hands over,
+		// only ends.
+		if (handedTurn(row.channelId)?.state === "waiting") turn.end("ended");
+		else {
+			registerHandedTurn(turn);
+			this.#handedTurns.add(turn);
+		}
+		return turn;
 	}
 
 	/**
@@ -653,9 +1163,11 @@ export class PlannerAttachments {
 	 * everything this one does with holds. A hold whose link is live gets a hand-over window, whose
 	 * length the next process counts from the moment it rebuilds the hold, which is after the
 	 * release; one that was already disconnected keeps its state, because the deploy did not cause
-	 * it, and one in its grace period keeps nothing.
+	 * it, and one in its grace period keeps nothing. Every link is shut down first: with its hold
+	 * taken, none can tell any more whether its account still holds the document.
 	 */
 	freeze(windowMs: number): PlannerLinkHold[] {
+		this.shutdown();
 		this.#frozen = true;
 		let now = this.#auth.clock();
 		let rows: PlannerLinkHold[] = [];
@@ -697,28 +1209,80 @@ export class PlannerAttachments {
 		let store = this.#options.store;
 		if (!store) return;
 		await Promise.all(this.#rows.values());
+		if (rows.length === 0) return;
 		let written = this.#auth.clock();
-		await Promise.all(rows.map(async row => {
+		let dated = rows.map(row =>
+			row.handoverUntil
+				? {
+					...row,
+					suspendedAt: written,
+					handoverUntil: new Date(
+						written.getTime() + row.handoverUntil.getTime() - row.suspendedAt.getTime(),
+					),
+				}
+				: row
+		);
+		if (dated.length > 1 && store.putMany) {
 			try {
-				await store.put(
-					row.handoverUntil
-						? {
-							...row,
-							suspendedAt: written,
-							handoverUntil: new Date(
-								written.getTime() + row.handoverUntil.getTime() - row.suspendedAt.getTime(),
-							),
-						}
-						: row,
-				);
+				await store.putMany(dated);
+				return;
+			} catch {
+				// Preserve per-row isolation if one hold fails (e.g. a concurrently revoked machine):
+				// retry row by row so healthy holds still persist while the refused hold is dropped.
+			}
+		}
+		await Promise.all(dated.map(async row => {
+			try {
+				await store.put(row);
 			} catch (error) {
 				console.error("[agent] keeping a remote Planner's link state failed:", error);
 			}
 		}));
 	}
 
+	/**
+	 * Writes the document's hold now, while this process still serves and holds the writer lease,
+	 * with the turn its Planner has just handed over (`turn-handover`): the next process can take the
+	 * turn back only from this row, so the lease is never released before it is written. The row has
+	 * no hand-over window, which only the cut gives (a process that crashes before its cut leaves the
+	 * link's hold disconnected); the cut writes it again. Says whether it was written.
+	 */
+	async keepHandedTurn(channelId: string): Promise<boolean> {
+		let store = this.#options.store;
+		let hold = this.#holds.get(channelId);
+		let source = hold?.link ?? hold?.parked;
+		if (!store || !hold || !source) return false;
+		let sessions = source.snapshot();
+		if (!sessions.some(session => session.turn)) return false;
+		let { ownerSessionId, machineId, machine } = hold;
+		let row: PlannerLinkHold = {
+			channelId,
+			userId: hold.userId,
+			login: hold.login,
+			...(machineId === undefined ? { ownerSessionId } : { machineId, machine: machine! }),
+			generation: hold.generation,
+			sessions,
+			suspendedAt: this.#auth.clock(),
+		};
+		let written = (this.#rows.get(channelId) ?? Promise.resolve()).then(() => store.put(row));
+		let settled = written.then(() => {}, () => {});
+		this.#rows.set(channelId, settled);
+		void settled.then(() => {
+			if (this.#rows.get(channelId) === settled) this.#rows.delete(channelId);
+		});
+		try {
+			await written;
+			hold.persisted = true;
+			return true;
+		} catch (error) {
+			console.error("[agent] keeping a handed-over Planner turn failed:", error);
+			return false;
+		}
+	}
+
 	/** The server is going down: no link withdraws a question it asked on its way out. */
 	shutdown(): void {
+		this.#stopping = true;
 		for (let hold of this.#holds.values()) {
 			hold.link?.shutdown();
 			hold.parked?.shutdown();
@@ -728,12 +1292,17 @@ export class PlannerAttachments {
 	/** Stops every grace timer. Ownership stays in storage, which startup clears. */
 	close(): void {
 		this.#frozen = true;
+		// What waits to be taken back went with the holds the cut wrote: this process holds none.
+		for (let turn of this.#handedTurns) forgetHandedTurn(turn);
+		this.#handedTurns.clear();
 		for (let hold of this.#holds.values()) {
 			clearTimeout(hold.timer);
 			clearTimeout(hold.handoverTimer);
 			hold.parked?.terminate();
 		}
 		this.#holds.clear();
+		// Nothing waits on a document's Planner here any more: each request is answered now.
+		for (let finish of this.#waiters) finish();
 	}
 
 	async #attach(
@@ -760,7 +1329,6 @@ export class PlannerAttachments {
 				return {
 					ok: true,
 					detach: () => {},
-					claim: () => undefined,
 					lapse: () => {},
 					takeover: names => this.#takeover(request, link, earlier, names, ending),
 				};
@@ -782,6 +1350,27 @@ export class PlannerAttachments {
 	}
 
 	/**
+	 * The request's own authority, asked in the document's queue and given at most
+	 * `authorityTimeoutMs`, so a read that doesn't answer refuses this request rather than holding
+	 * up the document's next one.
+	 */
+	async #authority(request: AttachRequest): Promise<AttachRefusal | undefined> {
+		if (!request.authority) return undefined;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let late = new Promise<AttachRefusal>(resolve => {
+			timer = setTimeout(
+				() => resolve(AUTHORITY_UNAVAILABLE),
+				this.#options.authorityTimeoutMs ?? AUTHORITY_TIMEOUT_MS,
+			);
+		});
+		try {
+			return await Promise.race([request.authority(), late]);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	/**
 	 * A resume that names a session `earlier` holds shows its client left that link: it is closed
 	 * as the unexpected drop it is, its work parked, and this link attaches and takes it. Any
 	 * other first message, or another link already holding the document, is refused as before.
@@ -794,6 +1383,10 @@ export class PlannerAttachments {
 		ending: number,
 	): Promise<AttachGrant | AttachRefusal> {
 		return this.#serialized(request.channelId, async () => {
+			let refused = await this.#authority(request);
+			if (refused) return refused;
+			// A link that ended while its takeover waited, as at its deadline, displaces nothing.
+			if (link.ended) return LINK_ENDED;
 			// The document archived, or was deleted, while this link waited for its first message.
 			if ((this.#endings.get(request.channelId) ?? 0) !== ending) return documentEndedRefusal();
 			let current = this.#holds.get(request.channelId);
@@ -837,6 +1430,15 @@ export class PlannerAttachments {
 			held && !returning
 			&& (request.login ? held.ownerSessionId !== request.login : held.machine !== undefined)
 		) {
+			// Another's hold, and the work it parked, end only for a request whose authority stands.
+			if (this.#holds.get(channelId) === held) {
+				let refused = await this.#authority(request);
+				if (pending.invalidated) return pending.invalidated;
+				if (refused) return refused;
+				// A link that ended while its authority was read can't take the document: what the hold
+				// parked stays for its own client.
+				if (link.ended) return LINK_ENDED;
+			}
 			if (this.#holds.get(channelId) === held) {
 				this.#drop(held);
 				await this.#release(held);
@@ -862,12 +1464,18 @@ export class PlannerAttachments {
 		if (held && this.#holds.get(channelId) === held) {
 			let stored = await this.#auth.storage.channels.readAgent(channelId, now);
 			let live = await this.#auth.sessions.resolve(held.ownerSessionId);
+			let refused = live ? await this.#authority(request) : undefined;
 			if (pending.invalidated) return pending.invalidated;
+			if (refused) return refused;
 			if (
 				live && this.#holds.get(channelId) === held
 				&& stored?.agent?.ownerSessionId === held.ownerSessionId
 				&& stored.agent.generation === held.generation
-			) return this.#bind(held, link);
+			) {
+				// A link that ended while this waited takes nothing: the hold, and what it parked, stay.
+				if (link.ended) return LINK_ENDED;
+				return this.#bind(held, link);
+			}
 			this.#drop(held);
 			if (!live) await this.#release(held);
 		}
@@ -898,6 +1506,15 @@ export class PlannerAttachments {
 		let live = await this.#auth.sessions.resolve(hold.ownerSessionId);
 		let refusal = pending.invalidated
 			?? (live ? undefined : endedRefusal(this.#auth.config.origin, hold, false));
+		if (!refusal) {
+			try {
+				refusal = await this.#authority(request);
+			} catch (error) {
+				await this.#release(hold);
+				throw error;
+			}
+			refusal ??= pending.invalidated ?? (link.ended ? LINK_ENDED : undefined);
+		}
 		if (refusal) {
 			await this.#release(hold);
 			return refusal;
@@ -965,6 +1582,7 @@ export class PlannerAttachments {
 	}
 
 	#bind(hold: Hold, link: AgentLink): AttachGrant {
+		this.#unsaved.delete(hold.channelId);
 		clearTimeout(hold.timer);
 		clearTimeout(hold.handoverTimer);
 		hold.timer = undefined;
@@ -974,19 +1592,91 @@ export class PlannerAttachments {
 		hold.restored = false;
 		this.#forgetRow(hold);
 		hold.link = link;
+		// A link that attaches as the server goes down leaves its questions open, as the others do,
+		// and answers no resume.
+		if (this.#stopping) link.shutdown();
 		hold.forget = attachLink(hold.channelId, link);
-		this.#changed(hold.channelId);
+		// A link that may take back what an earlier one kept is told attached once it has said what it
+		// takes (`settled`), so what waits for the Planner wakes when it is ready; any other at once.
+		let kept = hold.parked !== undefined;
+		if (!kept) this.#changed(hold.channelId);
 		return {
 			ok: true,
 			detach: suspended => this.#detached(hold, link, suspended),
-			claim: () => {
-				if (hold.link !== link) return undefined;
-				let parked = hold.parked;
-				hold.parked = undefined;
-				return parked;
-			},
+			...kept
+				? {
+					claim: () => {
+						if (hold.link !== link) return undefined;
+						let parked = hold.parked;
+						hold.parked = undefined;
+						return parked;
+					},
+					settled: () => {
+						if (hold.link === link) this.#changed(hold.channelId);
+					},
+				}
+				: {},
 			lapse: () => this.#lapsed(hold, link),
+			keep: () => this.#keepLive(hold, link),
 		};
+	}
+
+	/**
+	 * Writes the hold's row with the sessions of its live link that hold an armed turn
+	 * (`turn-reattach`), while this process serves and holds the writer lease: what a process that
+	 * takes over after this one is killed rebuilds to take each turn back. Once none holds one, the
+	 * row this wrote is removed, or left to what the link's hold keeps now. Says whether the row is as
+	 * the link keeps it.
+	 */
+	async #keepLive(hold: Hold, link: AgentLink): Promise<boolean> {
+		let store = this.#options.store;
+		if (!store || this.#frozen || this.#holds.get(hold.channelId) !== hold) return false;
+		// A link that dropped and kept its sessions has its row written by the hold (`#saveRow`).
+		if (hold.link !== link && hold.parked === link) return true;
+		// One that ended while another link backs the hold leaves the row to that link.
+		if (hold.link && hold.link !== link) return this.#keepLive(hold, hold.link);
+		let sessions = hold.link === link
+			? link.snapshot().filter(session => session.turn?.armed)
+			: [];
+		let write: () => Promise<void>;
+		if (sessions.length > 0) {
+			let { ownerSessionId, machineId, machine } = hold;
+			let row: PlannerLinkHold = {
+				channelId: hold.channelId,
+				userId: hold.userId,
+				login: hold.login,
+				...(machineId === undefined ? { ownerSessionId } : { machineId, machine: machine! }),
+				generation: hold.generation,
+				sessions,
+				suspendedAt: this.#auth.clock(),
+			};
+			write = () => store.put(row);
+		} else if (hold.armedRow) {
+			if (hold.parked) {
+				this.#saveRow(hold, hold.parked);
+				return true;
+			}
+			write = () => store.delete(hold.channelId);
+		} else return true;
+		let armed = sessions.length > 0;
+		// Armed from the moment its write is queued: one that finds no armed turn later removes the
+		// row after it, in order, even while it is still being written.
+		if (armed) hold.armedRow = true;
+		let written = (this.#rows.get(hold.channelId) ?? Promise.resolve()).then(write);
+		let settled = written.then(() => {}, () => {});
+		this.#rows.set(hold.channelId, settled);
+		void settled.then(() => {
+			if (this.#rows.get(hold.channelId) === settled) this.#rows.delete(hold.channelId);
+		});
+		try {
+			await written;
+			hold.armedRow = armed;
+			hold.persisted = armed;
+			return true;
+		} catch (error) {
+			console.error("[agent] keeping a remote Planner's armed turn failed:", error);
+			return false;
+		}
 	}
 
 	/** The disconnected link has nothing left to keep: its account holds the document as a detached one does. */
@@ -1010,6 +1700,9 @@ export class PlannerAttachments {
 			return;
 		}
 		hold.link = undefined;
+		// What its link last said of saving its turn outlives the hold, for a lost machine to tell.
+		if (link.unsaved) this.#unsaved.add(hold.channelId);
+		else this.#unsaved.delete(hold.channelId);
 		hold.forget?.();
 		hold.forget = undefined;
 		if (this.#holds.get(hold.channelId) !== hold) {
@@ -1093,9 +1786,10 @@ export class PlannerAttachments {
 				`chopin: remote Planner miss: the hand-over window of ${hold.channelId} ran out with `
 					+ `${cause === "login" ? "its owner's sign-in not back" : "its client not back"}`,
 			);
-			if (!hold.parked) this.#startGrace(hold);
 			this.#options.missed?.(hold.channelId, cause);
-			this.#changed(hold.channelId);
+			// Announced once: as the grace period an idle Planner starts, or as disconnected.
+			if (!hold.parked) this.#startGrace(hold);
+			else this.#changed(hold.channelId);
 		});
 	}
 
@@ -1114,6 +1808,7 @@ export class PlannerAttachments {
 			suspendedAt: this.#auth.clock(),
 		};
 		hold.persisted = true;
+		hold.armedRow = false;
 		this.#writeRow(hold.channelId, () => store.put(row));
 	}
 
@@ -1122,6 +1817,7 @@ export class PlannerAttachments {
 		let store = this.#options.store;
 		if (!store || this.#frozen || !hold.persisted) return;
 		hold.persisted = false;
+		hold.armedRow = false;
 		this.#writeRow(hold.channelId, () => store.delete(hold.channelId));
 	}
 
@@ -1206,9 +1902,8 @@ function machineEndedRefusal(machine: string, login: string): AttachRefusal {
 	return {
 		ok: false,
 		code: "access-revoked",
-		message: `The paired machine ${machine} that connected ${login} to this document was `
-			+ `disconnected from Chopin or must be paired again, so the connection was released. `
-			+ "Run `chopin pair` on it, then connect again.",
+		message: `The machine ${machine} that connected ${login} to this document was disconnected `
+			+ "from Chopin, so the connection was released.",
 	};
 }
 
@@ -1218,6 +1913,7 @@ function signInEndedRefusal(origin: string, login: string): AttachRefusal {
 		code: "sign-in-required",
 		message: `The Chopin browser sign-in that connected ${login} to this document ended, so the `
 			+ `connection was released. Sign in to Chopin at ${origin} in a browser as ${login}, then `
-			+ `connect again.`,
+			+ `connect again. An app with its own sign-in to Chopin, which that sign-out ended, signs in `
+			+ `again first.`,
 	};
 }

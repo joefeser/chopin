@@ -5,7 +5,7 @@ import { serialize } from "@chopin/dialect/serialize";
 import { assert } from "@chopin/dialect/validate";
 
 import { summaryAgent } from "../harness/agents";
-import { openWorkerSession, workerModel } from "./worker-session";
+import { openWorkerSession, runModel, workerModel } from "./worker-session";
 import type { Config } from "../config";
 import type { DocumentTarget } from "../plan/service";
 import type { JsonValue } from "../storage/model";
@@ -101,12 +101,19 @@ function description(value: unknown): string {
 function input(value: JsonValue): DocumentSummaryInput {
 	let record = object(value);
 	let output = record.output;
-	fields(
-		record,
-		output === undefined
-			? ["generatorVersion", "revision", "sourceHash"]
-			: ["generatorVersion", "output", "revision", "sourceHash"],
-	);
+	// `payerId`, the job service's own (`EnqueueJob`), names whose AI accounts it runs on.
+	let payer = record.payerId;
+	if (
+		payer !== undefined && payer !== null
+		&& (typeof payer !== "string" || !payer || payer.length > 255)
+	) throw new Error("payer is invalid");
+	fields(record, [
+		"generatorVersion",
+		...(output === undefined ? [] : ["output"]),
+		...(payer === undefined ? [] : ["payerId"]),
+		"revision",
+		"sourceHash",
+	]);
 	if (record.generatorVersion !== 1) throw new Error("generator version must be 1");
 	if (output !== undefined && output !== "description") {
 		throw new Error("document summary output is invalid");
@@ -219,6 +226,9 @@ class HarnessSummaryEngine {
 		if (materials.length * 2 - 1 > MAX_AI_CREDITS) {
 			throw new Error("Document description requires too many bounded worker turns.");
 		}
+		// Named before anything is opened, the deadline's timer included: a payer whose models can't be
+		// listed opens nothing, and leaves nothing to reject unheard once the deadline passes.
+		let model = runModel(credential, this.#config.model);
 		let abortSignal = AbortSignal.any([
 			execution.signal,
 			...(credential.signal ? [credential.signal] : []),
@@ -234,6 +244,8 @@ class HarnessSummaryEngine {
 			token: () => credential.token,
 			maxAiCredits: MAX_AI_CREDITS,
 			aborted,
+			job: "document-summary",
+			...(credential.payer ? { payer: credential.payer } : {}),
 		});
 		try {
 			let active = worker.session;
@@ -251,7 +263,7 @@ class HarnessSummaryEngine {
 						prompt,
 						abortSignal,
 						options: {
-							model: this.#config.model,
+							model,
 							instructions: [
 								"Identify what each supplied document is, using its type, purpose, and subject.",
 								"Return one concise plain-text noun phrase such as 'PRD for XYZ',",
@@ -295,7 +307,7 @@ class HarnessSummaryEngine {
 				}
 				partials = reduced;
 			}
-			return { description: partials[0]!, model: workerModel(this.#config.model) };
+			return { description: partials[0]!, model: workerModel(model) };
 		} finally {
 			await worker.close();
 		}

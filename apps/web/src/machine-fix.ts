@@ -1,24 +1,23 @@
 /**
  * The machine fix-it steps, as plain decisions: what to do when the document's machine can't be
- * connected to, is offline, or there is none. One model for every place that draws them, the
- * machine button's menu and the "How to fix" of a refused `@chopin` (`fix-steps.tsx`).
+ * connected to, is offline, or there is none, as the "How to fix" of a refused `@chopin` draws them
+ * (`fix-steps.tsx`). Every machine is one of the server's pool, so a person never runs anything on
+ * one: they send the message again, or ask whoever runs the server.
  *
- * A short title, one plain sentence of why, then numbered steps of one action each, a command
- * standing alone in its own block so it can be copied whole. What the machine reported, word for
- * word, is kept for "Show details", with when it was last tried; how often is never said. Only
- * the owner's login names someone else's machine (`planner-status.ts`); the viewer's own is named
- * plainly, and only the viewer's own machine is told to run something.
+ * A short title, one plain sentence of why, then numbered steps of one action each. What the
+ * machine reported, word for word, is kept for "Show details", with when it was last tried; how
+ * often is never said.
  */
 
 import { PLANNER_HOW_TO_FIX } from "./chat/planner-status";
+import type { StartCode } from "@chopin/protocol/reasons";
 import type { PlannerStatus } from "./chat/planner-status";
 
-const DOCS = "https://github.com/githubnext/chopin/blob/main/docs/chopin-cli.md";
-const KEEP_RUNNING = `${DOCS}#keep-it-running`;
-const ADD_A_MACHINE = `${DOCS}#add-a-machine`;
+const POOL_MACHINES =
+	"https://github.com/githubnext/chopin/blob/main/docs/self-hosting.md#pool-machines";
 
-/** Where the Machines page's Add machine flow starts: Add your computer, opened at once. */
-export const ADD_MACHINE_PATH = "/machines?add";
+/** What a person does where the server's pool has no machine for them. */
+export const ADD_TO_POOL = "Ask whoever runs this Chopin server to add runners.";
 
 export type FixStep = {
 	/** The one action, in a sentence; it ends with a colon where a command follows. */
@@ -27,8 +26,6 @@ export type FixStep = {
 	command?: string;
 	/** A place in Chopin that does it. */
 	link?: { label: string; href: string };
-	/** The machine button's choice does it, opened from here. */
-	choose?: true;
 	/** A quiet line under the action, where it needs one. */
 	hint?: string;
 };
@@ -44,99 +41,78 @@ export type MachineFix = {
 	learnMore: string;
 };
 
-/** Where the person is reading the steps, which decides how another machine is chosen. */
-export type FixPlace = "menu" | "note";
-
 /**
- * Why a machine's Planner keeps stopping, in a sentence, from the line it reported. The line itself
- * is the machine's (a path, a command, an exit code) and is never tidied; it stays in the details.
+ * Why a session keeps stopping before it connects, in a sentence, by why its start failed
+ * (`START_REASONS` in `@chopin/protocol/reasons`): never by the words, which stay in the details.
+ * The line the machine printed stays in its log.
  */
-export function startWhy(reason: string): string {
-	if (/chopin update/.test(reason)) return "It runs an older chopin that can't say why it stops.";
-	if (/hasn't answered yet/.test(reason)) return "It hasn't answered yet.";
-	if (/No such file or directory|command not found|not found|ENOENT|exit 127/i.test(reason)) {
-		return "A program it needs can't be found on it.";
-	}
-	if (/permission denied|EACCES|EPERM/i.test(reason)) {
-		return "It isn't allowed to run something it needs.";
-	}
-	return "It stops each time before it connects.";
+const START_WHY: Record<StartCode, string> = {
+	"not-found": "A program it needs can't be found on it.",
+	"not-allowed": "It isn't allowed to run something it needs.",
+	"missing-path": "A file or folder it needs is missing on it.",
+	auth: "Its AI provider turned it away.",
+	"rate-limited": "Its AI provider's rate limit was reached.",
+	quota: "Its AI provider's quota or usage limit was reached.",
+	sandbox: "Its machine's sandbox couldn't start it.",
+	other: "This session stops each time before it connects.",
+	"stopped-silently": "This session stops each time before it connects.",
+	"not-connected-yet": "It started but hasn't connected yet.",
+	"not-answering": "It hasn't answered yet.",
+	"image-outdated": "Its machine runs an older chopin that can't say why it stops.",
+	"start-stalled": "It didn't start on 2 machines in a row.",
+	"pool-start-paused": "Several sessions in a row failed to start, so Chopin paused new starts.",
+};
+
+export function startWhy(code: StartCode | undefined): string {
+	// A code a newer server added has no words here yet: it reads as a stop it can't say more of.
+	return (code && START_WHY[code]) ?? START_WHY.other;
 }
 
 /**
  * The steps for the Planner's status, or nothing where there is nothing to fix: it is attached,
- * connecting, or stepped away and coming back by itself. `mine` is the viewer's own machine, the
- * only one they can run a command on; `choose` is whether they may choose another for the document.
+ * connecting, or stepped away and coming back by itself.
  */
-export function machineFix(
-	status: PlannerStatus | undefined,
-	{ mine, choose, place }: { mine: boolean; choose: boolean; place: FixPlace },
-): MachineFix | undefined {
+export function machineFix(status: PlannerStatus | undefined): MachineFix | undefined {
 	if (!status) return undefined;
-	let another: FixStep[] = !choose
-		? []
-		: place === "menu"
-		? [{ text: "Or choose another machine below." }]
-		: [{ text: "Or use another machine for this document.", choose: true }];
 	if (status.kind === "cant-start") {
-		let older = /chopin update/.test(status.reason);
-		let silent = status.attempts === 0;
-		let steps: FixStep[] = !mine
-			? [{ text: `Ask @${status.login} to run this on their machine:`, command: "chopin status" }]
-			: older
-			? [{ text: `On ${status.where}, update chopin:`, command: "chopin update" }]
-			: silent
-			? [
-				{ text: `Check that ${status.where} is on and online.` },
-				{ text: "On it, check that chopin is connected:", command: "chopin status" },
-			]
-			: [
-				{ text: `On ${status.where}, see why it stops:`, command: "chopin status" },
-				{ text: "Fix what it names, such as a program that isn't installed." },
-			];
-		// Chopin keeps trying, so the last thing to do is nothing: it connects by itself.
-		let wait: FixStep[] = mine
-			? [{ text: "Wait a moment.", hint: "It connects again by itself once it's fixed." }]
-			: [];
 		return {
 			kind: "cant-start",
 			title: status.title,
-			why: startWhy(status.reason),
-			steps: [...steps, ...wait, ...another],
+			why: startWhy(status.code),
+			steps: [
+				{
+					text: "Send the message again.",
+					hint: "Chopin starts this session on another machine.",
+				},
+				{
+					text: "If it keeps stopping, tell whoever runs this Chopin server what the details say.",
+				},
+			],
 			details: [status.reason, status.detail],
 			learnMore: PLANNER_HOW_TO_FIX,
 		};
 	}
 	if (status.kind === "disconnected") {
-		let steps: FixStep[] = mine
-			? [
-				{ text: `Check that ${status.where} is awake and online.` },
-				{ text: "Start chopin on it again:", command: "chopin connect" },
-			]
-			: [{ text: `Ask @${status.login} to bring their machine back online.` }];
 		return {
 			kind: "offline",
-			title: `${status.where} is offline`,
+			title: "This session's machine is offline",
 			why: status.seen
 				? `It was last seen at ${status.seen}. Your work is kept.`
 				: "Your work is kept until it's back.",
-			steps: [...steps, ...another],
-			learnMore: KEEP_RUNNING,
+			steps: [{
+				text: "Send the message again in a moment.",
+				hint: "Chopin moves this session to another machine.",
+			}],
+			learnMore: POOL_MACHINES,
 		};
 	}
 	if (status.kind === "none") {
 		return {
 			kind: "none",
-			title: "No machine is connected",
-			why: "Replies come from a machine connected to this document.",
-			steps: [
-				{
-					text: "Add your computer or a cloud machine.",
-					link: { label: "Add machine", href: ADD_MACHINE_PATH },
-				},
-				...another,
-			],
-			learnMore: ADD_A_MACHINE,
+			title: "No machine for this session yet",
+			why: "Sessions run on this Chopin server's runners.",
+			steps: [{ text: ADD_TO_POOL }],
+			learnMore: POOL_MACHINES,
 		};
 	}
 	return undefined;

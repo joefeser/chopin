@@ -13,6 +13,7 @@ import {
 	MAX_LINK_ATTACHMENT_BYTES,
 	MAX_LINK_MESSAGE_BYTES,
 	MAX_LINK_NOTE_LENGTH,
+	MAX_TURN_REATTACH_MS,
 	parseClientMessage,
 	parseServerMessage,
 	RESTART_RESUME_RETRY_MS,
@@ -81,6 +82,59 @@ describe("Agent connection messages", () => {
 		];
 		for (let message of messages) {
 			expect(parseClientMessage(JSON.stringify(message))).toEqual({ ok: true, message } as never);
+		}
+	});
+
+	it("takes what a client says of saving its last turn, and of a session held elsewhere", () => {
+		let messages = [
+			{ type: "flushed", session: "s", turn: "t", flushed: true, snapshot: null },
+			{ type: "flushed", session: "s", turn: "t", flushed: true, snapshot: "snap-1" },
+			{
+				type: "flushed",
+				session: "s",
+				turn: "t",
+				flushed: true,
+				generation: 7,
+				attestation: { v: 1, keyId: "holder", payload: "signed", signature: "proof" },
+			},
+			{
+				type: "flushed",
+				session: "s",
+				turn: "t",
+				flushed: false,
+				omitted: [
+					{ reason: "over-file-cap", path: "assets/video.mp4", bytes: 9_000_000 },
+					{ reason: "unpushed-submodule-commit", path: "vendor/lib", commits: 2 },
+					{ reason: "uncaptured" },
+				],
+			},
+			{
+				type: "start-failed",
+				session: "s",
+				message: "The Planner's session is still open on another machine",
+				code: "session-held",
+			},
+		];
+		for (let message of messages) {
+			expect(parseClientMessage(JSON.stringify(message))).toEqual({ ok: true, message } as never);
+		}
+		// At most 32 things left out, each with a short reason; nothing else is said of a turn.
+		let many = Array.from({ length: 33 }, () => ({ reason: "snapshot-ignore" }));
+		for (
+			let wrong of [
+				{ type: "flushed", session: "s", turn: "t", flushed: false, omitted: many },
+				{
+					type: "flushed",
+					session: "s",
+					turn: "t",
+					flushed: false,
+					omitted: [{ reason: "x".repeat(65) }],
+				},
+				{ type: "flushed", session: "s", turn: "t", flushed: true, sha: "abc" },
+				{ type: "start-failed", session: "s", message: "no", code: "busy" },
+			]
+		) {
+			expect(parseClientMessage(JSON.stringify(wrong)).ok).toBe(false);
 		}
 	});
 
@@ -286,11 +340,18 @@ describe("Agent connection messages", () => {
 			attachments: AGENT_FEATURES.attachments,
 			sessionForks: AGENT_FEATURES.sessionForks,
 			steerTurn: AGENT_FEATURES.steerTurn,
+			steerUnsent: AGENT_FEATURES.steerUnsent,
 			retryTurn: AGENT_FEATURES.retryTurn,
 			sessionChoice: AGENT_FEATURES.sessionChoice,
 			aiCredentials: AGENT_FEATURES.aiCredentials,
 			aiCatalog: AGENT_FEATURES.aiCatalog,
 			catalogLaunches: AGENT_FEATURES.catalogLaunches,
+			accountIds: AGENT_FEATURES.accountIds,
+			turnHandover: AGENT_FEATURES.turnHandover,
+			turnReattach: AGENT_FEATURES.turnReattach,
+			maxTurnReattachMs: MAX_TURN_REATTACH_MS,
+			turnLaunches: AGENT_FEATURES.turnLaunches,
+			portableIdle: AGENT_FEATURES.portableIdle,
 			aiLaunchHeader: AI_LAUNCH_HEADER,
 			restartResumeRetryMs: RESTART_RESUME_RETRY_MS,
 		});
@@ -318,6 +379,21 @@ describe("Agent connection messages", () => {
 		expect(parseServerMessage(JSON.stringify({ ...steer, extra: 1 }))).toMatchObject({ ok: false });
 		// Only the server steers: a client that sends one is malformed.
 		expect(parseClientMessage(JSON.stringify(steer))).toMatchObject({ ok: false });
+	});
+
+	it("lets a refused steer say nothing of it reached the turn, with steer-unsent, and nothing else", () => {
+		expect(AGENT_FEATURES.steerUnsent).toBe("steer-unsent");
+		let refused = {
+			type: "control-result",
+			request: "r",
+			ok: false,
+			message: "The turn has ended.",
+			unsent: true,
+		} as const;
+		expect(parseClientMessage(encodeMessage(refused))).toEqual({ ok: true, message: refused });
+		expect(parseClientMessage(JSON.stringify({ ...refused, unsent: false }))).toMatchObject({
+			ok: false,
+		});
 	});
 
 	it("may name the document's chosen model and level on a session's start or fork, as strings", () => {
@@ -439,6 +515,91 @@ describe("Agent connection messages", () => {
 		}
 	});
 
+	it("names each grant's account connection in `account`, an opaque id of 1 to 43 base64url characters, and reads a grant without one as before", () => {
+		expect(AGENT_FEATURES.accountIds).toBe("account-ids");
+		let named = {
+			launch: "chopin_launch_x",
+			expiresAt: 1_700_000_000_000,
+			providers: [{
+				provider: "openai",
+				baseUrl: "https://chopin.example/api/v1/ai/openai/v1",
+				placeholder: "chopin_ai_x",
+				keyVariable: "OPENAI_API_KEY",
+				account: "Qm9_-hY2Zz1wQ2xx3Ae0Lw",
+			}],
+			withheld: [],
+		};
+		for (
+			let message of [
+				{ type: "start", session: "s", mode: "planner", ai: named },
+				{ type: "ai", session: "s", ai: named },
+				{ type: "ai-catalog", ai: named, catalogLaunch: "c-1" },
+			] as const
+		) {
+			expect(parseServerMessage(encodeMessage(message))).toEqual({ ok: true, message });
+		}
+		let grant = named.providers[0]!;
+		for (let account of ["a", "A".repeat(43)]) {
+			let ai = { ...named, providers: [{ ...grant, account }] };
+			expect(parseServerMessage(JSON.stringify({ type: "ai", session: "s", ai })))
+				.toMatchObject({ ok: true });
+		}
+		for (let account of ["", "A".repeat(44), "a+b/c=", "has space", 1, null]) {
+			let ai = { ...named, providers: [{ ...grant, account }] };
+			expect(parseServerMessage(JSON.stringify({ type: "ai", session: "s", ai })))
+				.toMatchObject({ ok: false });
+		}
+		// A grant without the feature names no account and is read as before.
+		let { account: _, ...unnamed } = grant;
+		let plain: ServerMessage = { type: "ai", session: "s", ai: { ...named, providers: [unnamed] } };
+		expect(parseServerMessage(encodeMessage(plain))).toEqual({ ok: true, message: plain });
+	});
+
+	it("names a session grant's person in `payer`, an opaque id of 1 to 64 base64url characters, and reads a grant without one as nobody's", () => {
+		expect(AGENT_FEATURES.turnLaunches).toBe("turn-launches");
+		let grant = {
+			launch: "chopin_launch_x",
+			expiresAt: 1_700_000_000_000,
+			providers: [{
+				provider: "openai",
+				baseUrl: "https://chopin.example/api/v1/ai/openai/v1",
+				placeholder: "chopin_ai_x",
+				keyVariable: "OPENAI_API_KEY",
+			}],
+			withheld: [],
+		};
+		for (let payer of ["a", "Qm9_-hY2Zz1wQ2xx3Ae0Lw", "A".repeat(64)]) {
+			for (
+				let message of [
+					{ type: "start", session: "s", mode: "planner", ai: { ...grant, payer } },
+					{ type: "ai", session: "s", ai: { ...grant, payer } },
+				] as const
+			) {
+				expect(parseServerMessage(encodeMessage(message))).toEqual({ ok: true, message });
+			}
+		}
+		for (let payer of ["", "A".repeat(65), "a+b/c=", "has space", 1, null]) {
+			expect(
+				parseServerMessage(JSON.stringify({ type: "ai", session: "s", ai: { ...grant, payer } })),
+			)
+				.toMatchObject({ ok: false });
+		}
+		let nobody: ServerMessage = { type: "ai", session: "s", ai: { providers: [], withheld: [] } };
+		expect(parseServerMessage(encodeMessage(nobody))).toEqual({ ok: true, message: nobody });
+		// `attached` names the link's own person the same way.
+		let attached: ServerMessage = {
+			type: "attached",
+			version: 1,
+			document: { id: "d", title: "Plan", repository: "octo/app" },
+			features: ["turn-launches"],
+			payer: "Qm9_-hY2Zz1wQ2xx3Ae0Lw",
+		};
+		expect(parseServerMessage(encodeMessage(attached))).toEqual({ ok: true, message: attached });
+		expect(parseServerMessage(JSON.stringify({ ...attached, payer: "a+b" }))).toMatchObject({
+			ok: false,
+		});
+	});
+
 	it("names the Chat message a turn answers, and a retry of it as `true` or nothing", () => {
 		expect(AGENT_FEATURES.retryTurn).toBe("retry-turn");
 		let turn: ServerMessage = {
@@ -516,6 +677,94 @@ describe("Agent connection messages", () => {
 			expect(parseClientMessage(JSON.stringify({ type: "resume", sessions }))).toMatchObject({
 				ok: false,
 				code: "malformed-message",
+			});
+		}
+	});
+
+	it("numbers a turn's frames, hands a turn over and lists what a resume took back, with turn-handover", () => {
+		expect(AGENT_FEATURES.turnHandover).toBe("turn-handover");
+		let frames: ClientMessage[] = [
+			{ type: "tools", session: "s", turn: "t", names: ["read"], seq: 1 },
+			{ type: "part", session: "s", turn: "t", part: { type: "text-start", id: "a" }, seq: 2 },
+			{
+				type: "host-tool-call",
+				session: "s",
+				turn: "t",
+				toolCallId: "c",
+				toolName: "read_plan",
+				input: "{}",
+				seq: 3,
+			},
+			{ type: "turn-end", session: "s", turn: "t", status: "aborted", seq: 4 },
+		];
+		for (let frame of frames) {
+			expect(parseClientMessage(encodeMessage(frame))).toEqual({ ok: true, message: frame });
+		}
+		for (let seq of [0, -1, 1.5, "1", Number.MAX_SAFE_INTEGER + 2]) {
+			expect(parseClientMessage(JSON.stringify({ ...frames[3], seq }))).toMatchObject({
+				ok: false,
+			});
+		}
+		let handover: ServerMessage = {
+			type: "turn-handover",
+			session: "s",
+			turn: "t",
+			after: 0,
+			withinMs: 30_000,
+		};
+		expect(parseServerMessage(encodeMessage(handover))).toEqual({ ok: true, message: handover });
+		for (let bad of [{ after: -1 }, { withinMs: 0 }, { withinMs: 1.5 }, { extra: true }]) {
+			expect(parseServerMessage(JSON.stringify({ ...handover, ...bad }))).toMatchObject({
+				ok: false,
+			});
+		}
+		let resume: ClientMessage = {
+			type: "resume",
+			sessions: [{ session: "s", requests: [] }],
+			turns: [{ session: "s", turn: "t" }],
+		};
+		expect(parseClientMessage(encodeMessage(resume))).toEqual({ ok: true, message: resume });
+		expect(parseClientMessage(JSON.stringify({ ...resume, turns: [{ session: "s" }] })))
+			.toMatchObject({ ok: false });
+		let resumed: ServerMessage = {
+			type: "resumed",
+			sessions: [{ session: "s", requests: [] }],
+			turns: [{ session: "s", turn: "t", after: 7 }],
+		};
+		expect(parseServerMessage(encodeMessage(resumed))).toEqual({ ok: true, message: resumed });
+		expect(
+			parseServerMessage(
+				JSON.stringify({ ...resumed, turns: [{ session: "s", turn: "t", after: -1 }] }),
+			),
+		).toMatchObject({ ok: false });
+	});
+
+	it("arms a turn for a process that stops without warning, and says how far storage holds it, with turn-reattach", () => {
+		expect(AGENT_FEATURES.turnReattach).toBe("turn-reattach");
+		let armed: ServerMessage = {
+			type: "turn",
+			session: "s",
+			turn: "t",
+			prompt: "Go.",
+			tools: [],
+			reattachWithinMs: 120_000,
+		};
+		expect(parseServerMessage(encodeMessage(armed))).toEqual({ ok: true, message: armed });
+		expect(MAX_TURN_REATTACH_MS).toBe(600_000);
+		expect(parseServerMessage(encodeMessage({ ...armed, reattachWithinMs: 600_000 })))
+			.toMatchObject({
+				ok: true,
+			});
+		for (let reattachWithinMs of [0, -1, 1.5, "120000", 600_001]) {
+			expect(parseServerMessage(JSON.stringify({ ...armed, reattachWithinMs }))).toMatchObject({
+				ok: false,
+			});
+		}
+		let applied: ServerMessage = { type: "turn-applied", session: "s", turn: "t", after: 3 };
+		expect(parseServerMessage(encodeMessage(applied))).toEqual({ ok: true, message: applied });
+		for (let bad of [{ after: 0 }, { after: 1.5 }, { after: "3" }, { extra: true }]) {
+			expect(parseServerMessage(JSON.stringify({ ...applied, ...bad }))).toMatchObject({
+				ok: false,
 			});
 		}
 	});

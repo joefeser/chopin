@@ -4,7 +4,7 @@ import { serialize } from "@chopin/dialect/serialize";
 
 import { NAMES_AS_WRITTEN } from "../agent/identity";
 import { historySummaryAgent } from "../harness/agents";
-import { openWorkerSession, workerModel } from "./worker-session";
+import { openWorkerSession, runModel, workerModel } from "./worker-session";
 import type { Config } from "../config";
 import type { JsonValue, StoredDocumentVersion, SummarizeDocumentVersion } from "../storage/model";
 import type { JobDefinition, JobExecution } from "./registry";
@@ -14,7 +14,11 @@ export const MAX_SUMMARIZED_VERSIONS = 20;
 const MAX_CHANGE_BYTES = 1_536;
 const MAX_PROMPT_BYTES = 48 * 1024;
 const MAX_SUMMARY_CHARACTERS = 120;
-const MAX_AI_CREDITS = 4;
+/**
+ * One short turn's budget, at Copilot's minimum session limit: the only harness that holds a worker to
+ * a limit opens none lower (`COPILOT_MIN_AI_CREDITS`).
+ */
+const MAX_AI_CREDITS = 30;
 
 export type VersionSummaryInput = {
 	generatorVersion: 1;
@@ -202,6 +206,9 @@ class HarnessVersionSummaryEngine {
 		}
 		let credential = execution.credential;
 		let prompt = summaryPrompt(changes);
+		// Named before anything is opened, the deadline's timer included: a payer whose models can't be
+		// listed opens nothing, and leaves nothing to reject unheard once the deadline passes.
+		let model = runModel(credential, this.#config.historyModel);
 		let abortSignal = AbortSignal.any([
 			execution.signal,
 			...(credential.signal ? [credential.signal] : []),
@@ -217,6 +224,8 @@ class HarnessVersionSummaryEngine {
 			token: () => credential.token,
 			maxAiCredits: MAX_AI_CREDITS,
 			aborted,
+			job: "version-summary",
+			...(credential.payer ? { payer: credential.payer } : {}),
 		});
 		try {
 			if (!await credential.authorize()) throw new Error("History summary authorization ended");
@@ -225,12 +234,12 @@ class HarnessVersionSummaryEngine {
 					session: worker.session,
 					prompt,
 					abortSignal,
-					options: { model: this.#config.historyModel, instructions: INSTRUCTIONS },
+					options: { model, instructions: INSTRUCTIONS },
 				}),
 				aborted,
 			]);
 			let output = result.output as { summaries: { id: string; summary: string }[] };
-			return { summaries: output.summaries, model: workerModel(this.#config.historyModel) };
+			return { summaries: output.summaries, model: workerModel(model) };
 		} finally {
 			await worker.close();
 		}

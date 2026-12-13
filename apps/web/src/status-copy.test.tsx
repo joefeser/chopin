@@ -9,10 +9,16 @@ import { expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup as render } from "react-dom/server";
 
-import { buildLook, CONNECT_MACHINE_TO_BUILD, draftRefusalCopy } from "./build-model";
+import { buildLook, draftRefusalCopy } from "./build-model";
+import { SESSION_NOT_RUNNING } from "./session-status";
+import { REFUSALS } from "@chopin/protocol/reasons";
+
+import type { RefusalCode } from "@chopin/protocol/reasons";
+
+/** Every reason a session refuses a request for. */
+const REFUSAL_CODES = Object.keys(REFUSALS) as RefusalCode[];
 import { BuildPlanButton } from "./build-plan-button";
-import { SETUP } from "./build-connection-popover";
-import { SHARE_DETAIL, YourMachines } from "./experiments/machine-list";
+import { RunnerPool } from "./experiments/runner-pool";
 import { ChatComposer } from "./chat/composer";
 import {
 	ACCOUNTS_OUTDATED,
@@ -40,13 +46,7 @@ import {
 	JOB_RETRY_FAILED,
 	PlannerJobDiagnostics,
 } from "./conversation-plan/planner-job-diagnostics";
-import {
-	plannerButtonLabel,
-	plannerGlyph,
-	plannerSentence,
-	plannerStatus,
-} from "./chat/planner-status";
-import { MachineButton, MachineGlyph, PlannerNote } from "./machine-button";
+import { plannerSentence, plannerStatus } from "./chat/planner-status";
 import { ConnectionAnnouncement, ConnectionBannerView } from "./chat/connection-banner";
 import {
 	connectionSpeech,
@@ -63,8 +63,7 @@ import { INTERNAL, INTERNAL_IN_STATUS } from "@chopin/protocol/plain-words";
 
 import type { ConversationPlan, Session } from "@chopin/protocol";
 import type { ImplementationSnapshot } from "@chopin/protocol/implementation";
-import type { PlannerGlyph, PlannerStatus } from "./chat/planner-status";
-import type { MachineChoice } from "./machine-choice";
+import type { PlannerStatus } from "./chat/planner-status";
 
 const AT = "2026-11-04T18:29:00.000Z";
 
@@ -123,8 +122,8 @@ test("the leak check flags every banned term in any form, and none of the plain 
 		"Build box is offline. Your work is kept.",
 		"Build box stepped away. Your work is kept until 10:31 AM.",
 		"No machine is connected.",
-		"Connect a machine to get a reply.",
-		"Reconnect the machine to build.",
+		"This session has no agent client yet, so this message wasn't sent.",
+		"This session's machine is offline. Select Build plan once it's back.",
 		"The shelled output was upheld",
 		"Chopin",
 	];
@@ -139,37 +138,6 @@ function statuses(): PlannerStatus[] {
 		MACHINES.flatMap(machine => [undefined, AT].map(seen => plannerStatus(planner, machine, seen)))
 			.filter(Boolean) as PlannerStatus[]
 	);
-}
-
-function choice(): MachineChoice {
-	return {
-		state: {
-			choice: "M_box",
-			favorite: null,
-			automatic: null,
-			machines: [{
-				id: "M_box",
-				label: "Build box",
-				connected: true,
-				reauthorize: false,
-				createdAt: 0,
-				lastSeenAt: 0,
-				version: null,
-				hostname: null,
-				platform: null,
-				agent: null,
-				service: false,
-				planner: false,
-			}],
-		},
-		read: 1,
-		saving: false,
-		chosen: 0,
-		choose: async () => {},
-		refresh: () => {},
-		moves: 0,
-		endSwitch: () => {},
-	};
 }
 
 function decode(text: string): string {
@@ -215,21 +183,15 @@ const COMPOSER = {
 	},
 };
 
-test("every state's sentence, button name, menu note and live-region word is plain", () => {
+test("every state's sentence and live-region word is plain", () => {
 	let all = statuses();
 	expect(all.length).toBeGreaterThanOrEqual(10);
 	for (let status of all) {
 		let sentence = plannerSentence(status);
 		let texts = [
 			sentence,
-			plannerButtonLabel("Runs on Build box", status),
 			told(status),
 			...(status.kind === "cant-start" ? [status.title, status.detail] : [status.text]),
-			...words(render(createElement(PlannerNote, { status }))),
-			...words(render(createElement(MachineButton, { choice: choice(), planner: status }))),
-			...words(
-				render(createElement(MachineButton, { choice: choice(), phone: true, planner: status })),
-			),
 		];
 		expectPlain(`${status.kind} ${sentence}`, texts);
 		// Said once as entered, and every first telling is plain.
@@ -237,40 +199,28 @@ test("every state's sentence, button name, menu note and live-region word is pla
 	}
 });
 
-test("every glyph the button's dot takes says nothing, and none of it is an internal term", () => {
-	let glyphs = new Set<PlannerGlyph | undefined>(statuses().map(plannerGlyph));
-	expect([...glyphs].filter(Boolean).sort()).toEqual(["away", "failing", "none", "starting"]);
-	for (let glyph of glyphs) {
-		expectPlain(`the ${glyph} dot`, words(render(createElement(MachineGlyph, { planner: glyph }))));
-	}
-});
-
 test("the machine's state is never drawn in Chat; its fix-it steps and quiet note say every state in plain words", () => {
 	for (let status of statuses()) {
-		for (let hasButton of [true, false]) {
+		for (let onRunner of [true, false]) {
 			let view = connectionStep(INITIAL_MEMORY, {
 				...WELL,
-				planner: plannerForBanner(status, hasButton),
+				planner: plannerForBanner(status, onRunner),
 			}).view;
-			// Presence and the menu tell it; nothing is drawn by the offline bar or the composer.
+			// Nothing is drawn by the offline bar or the composer.
 			expect(render(createElement(ConnectionBannerView, { onRetry: () => {}, view }))).toBe("");
-			for (let place of ["menu", "note"] as const) {
-				for (let mine of [true, false]) {
-					let fix = machineFix(status, { mine, choose: hasButton, place });
-					if (!fix) continue;
-					expectPlain(
-						`steps ${status.kind} ${place} ${mine}`,
-						words(render(createElement(FixSteps, { fix, menu: place === "menu" })))
-							// The machine's own words are its own, shown as reported.
-							.filter(text => !fix.details?.join("\n").includes(text)),
-					);
-					expectPlain(
-						`note ${status.kind} ${place} ${mine}`,
-						words(render(createElement(QuietNote, { fix, text: "Message not sent." }))),
-					);
-				}
-			}
 		}
+		let fix = machineFix(status);
+		if (!fix) continue;
+		expectPlain(
+			`steps ${status.kind}`,
+			words(render(createElement(FixSteps, { fix })))
+				// The machine's own words are its own, shown as reported.
+				.filter(text => !fix.details?.join("\n").includes(text)),
+		);
+		expectPlain(
+			`note ${status.kind}`,
+			words(render(createElement(QuietNote, { fix, text: "Message not sent." }))),
+		);
 	}
 });
 
@@ -328,18 +278,18 @@ test("a failed reply says what happened in plain words, in the banner and as it 
 test("the words for the states the user named are exactly theirs, with plain apostrophes", () => {
 	let say = (planner: Session.PlannerAttachment) =>
 		plannerSentence(plannerStatus(planner, "Build box")!);
-	expect(say({ state: "starting", login: "mona" })).toBe("Connecting to Build box");
+	expect(say({ state: "starting", login: "mona" })).toBe("Starting on a machine");
 	expect(
 		say({ state: "starting", login: "mona", failure: { attempts: 3, reason: "x", at: AT } }),
-	).toBe("Can't connect to Build box.");
+	).toBe("This session can't start.");
 	expect(say({ state: "disconnected", login: "mona" })).toBe(
-		"Build box is offline. Your work is kept.",
+		"This session's machine is offline. Your work is kept.",
 	);
 	expect(plannerSentence(plannerStatus({ state: "disconnected", login: "mona" }, "Build box", AT)!))
-		.toMatch(/^Build box is offline\. Last seen .+\.$/);
-	expect(say({ state: "none" })).toBe("No machine is connected.");
+		.toMatch(/^This session's machine is offline, last seen .+\.$/);
+	expect(say({ state: "none" })).toBe("No machine is running this session yet.");
 	expect(say({ state: "held", login: "mona", until: AT })).toMatch(
-		/^Build box stepped away\. Your work is kept until \d{1,2}:\d{2}/,
+		/^This session's machine stepped away\. Your work is kept until \d{1,2}:\d{2}/,
 	);
 	for (let status of statuses()) expect(plannerSentence(status)).not.toContain("\u2019");
 });
@@ -436,39 +386,22 @@ test("what a message's analysis, its evidence and a failed background job say is
 	expectPlainWords("the background jobs", [...words(jobs), JOB_RETRY_FAILED]);
 });
 
-test("the setup Build plan offers and the Machines page speak of machines, replies and teammates' work, not of Planners", () => {
-	expectPlain("the setup", [...Object.values(SETUP), SHARE_DETAIL]);
-	expect(SETUP.label).toBe("Connect a machine");
-	let machine = {
-		id: "m1",
-		label: "build-box",
-		autoRun: false,
-		createdAt: 1,
-		lastSeenAt: 2,
-		connected: true,
-		reauthorize: false,
-		version: "0.1.5",
-		hostname: "build-box.local",
-		platform: { os: "linux", arch: "x64" },
-		agent: { name: "GitHub Copilot CLI", version: "1.0.97" },
-		service: true,
-		planner: true,
-		favorite: false,
-		shared: true,
-	};
-	let table = render(createElement(YourMachines, {
-		owner: { login: "ada" },
-		machines: { machines: [machine], teammates: [], error: "", recommended: null } as never,
+test("the Runners page speaks of runners, not of Planners", () => {
+	let pool = render(createElement(RunnerPool, {
+		onSaved: () => {},
+		pool: {
+			sizes: { linux: 8, windows: 8 },
+			operator: true,
+			counts: [{ os: "linux", runners: 2, spares: 1, waiting: 0 }],
+		},
 	}));
-	expect(table).toContain("Can reply");
-	expectPlain("the Machines table", words(table));
+	expectPlain("the Runners page", words(pool));
 });
 
 /** A document with no tasks yet, so what is left to say about Build plan is why it must wait. */
 const DRAFTING = {
 	revision: 1,
 	planRevision: 4,
-	localAgent: false,
 	blockers: [],
 	buildReady: true,
 	lifecycle: { execution: { state: "idle" }, history: [] },
@@ -479,75 +412,57 @@ test("every reason Build plan waits and every refusal Build shows is plain, mach
 	for (let planner of [true, false]) {
 		for (let connected of [true, false]) {
 			for (let hasContent of [true, false]) {
-				for (let plannerDetached of [undefined, true]) {
-					for (let plannerDisconnected of [undefined, true]) {
-						let look = buildLook(DRAFTING, {
-							state: { stage: "idle" },
-							live: false,
-							canEdit: true,
-							connected,
-							planner,
-							plannerDetached,
-							plannerDisconnected,
-							hasContent,
-						});
-						if ("blocked" in look && look.blocked) reasons.push(look.blocked);
-					}
-				}
+				let look = buildLook(DRAFTING, {
+					state: { stage: "idle" },
+					canEdit: true,
+					connected,
+					planner,
+					hasContent,
+				});
+				if ("blocked" in look && look.blocked) reasons.push(look.blocked);
 			}
 		}
 	}
-	// The two reasons that used to name the Planner are among them, so this is not vacuous.
-	expect(reasons).toContain(CONNECT_MACHINE_TO_BUILD);
-	expect(reasons).toContain("Reconnect the machine to build");
+	expect(reasons).not.toHaveLength(0);
 	expectPlain("Build plan's reasons", reasons);
 
 	let refusals = [
-		[
-			"@mona's machine is offline, so this message wasn't sent. Send it again when it's back.",
-			undefined,
-		],
-		[
-			"Still connecting to @mona's machine, so this message wasn't sent. Send it again in a moment.",
-			"planner-not-attached",
-		],
-		["anything", "planner-not-attached"],
-		["Connect a machine to get a reply. Choose one with the machine button.", undefined],
-		["accepted comments awaiting plan changes", undefined],
-		["implementation is already active", undefined],
-		["the queue is full", undefined],
-		["the reply queue is full", undefined],
-		["Planner is not running", undefined],
-		["chopin is not running", undefined],
-		["write access is needed", undefined],
-		["this cannot be built", undefined],
+		...REFUSAL_CODES.map(reason => ["anything", "planner-not-attached", reason] as const),
+		["anything", "planner-not-attached", undefined],
+		["accepted comments awaiting plan changes", undefined, undefined],
+		["implementation is already active", undefined, undefined],
+		["the queue is full", undefined, undefined],
+		["the reply queue is full", undefined, undefined],
+		["Planner is not running", undefined, undefined],
+		["chopin is not running", undefined, undefined],
+		["write access is needed", undefined, undefined],
+		["this cannot be built", undefined, undefined],
 	] as const;
-	let shown = refusals.map(([message, code]) => draftRefusalCopy(message, code));
+	let shown = refusals.map(([message, code, reason]) => draftRefusalCopy(message, code, reason));
 	expect(shown.filter(Boolean)).toHaveLength(refusals.length);
-	expect(shown).toContain("Reconnect the machine to build.");
-	expect(shown).toContain(`${CONNECT_MACHINE_TO_BUILD}.`);
+	expect(shown).toContain("This session's machine is offline. Select Build plan once it's back.");
+	expect(shown).toContain(`${SESSION_NOT_RUNNING}. Select Build plan once it's running.`);
 	expectPlain("Build's refusals", shown.filter(Boolean) as string[]);
 });
 
-test("Build plan says it plainly and still opens how to connect a machine for that one reason", () => {
+test("Build plan says why it waits plainly, in the inert button's tooltip and description", () => {
 	let plan = (blocked: string) =>
 		render(
 			createElement(BuildPlanButton, {
 				build: { look: { kind: "plan", blocked }, press: () => {} } as never,
 				canEdit: true,
-				documentURL: "http://localhost:8787/githubnext/chopin/cache-plan",
 				onHover: () => {},
 				onOpen: () => {},
 			}),
 		);
-	// Needing a machine offers to connect one, in place of a button that cannot be pressed.
-	let connect = plan(CONNECT_MACHINE_TO_BUILD);
-	expect(connect).toContain("Connect a machine");
-	expect(connect).not.toContain('aria-label="Build plan"');
-	// Any other reason leaves the inert button with the reason in its tooltip and description.
-	let reconnect = plan("Reconnect the machine to build");
+	let waiting = plan("Waiting for a machine, 2nd in line");
+	expect(waiting).toContain('aria-label="Build plan"');
+	expect(decode(waiting)).toContain(`data-tooltip="Waiting for a machine, 2nd in line"`);
+	let reconnect = plan("This session's machine is offline. Select Build plan once it's back");
 	expect(reconnect).toContain('aria-label="Build plan"');
-	expect(decode(reconnect)).toContain('data-tooltip="Reconnect the machine to build"');
+	expect(decode(reconnect)).toContain(
+		`data-tooltip="This session's machine is offline. Select Build plan once it's back"`,
+	);
 	expectPlain("Build plan's tooltip", words(reconnect));
 });
 

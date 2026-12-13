@@ -53,8 +53,7 @@ export const OWNER_AGENT_VARIABLES = new Set([
  * given, by name: where the system, the person's account and their tools are, its locale, its
  * certificates and its proxy, none of which reaches a model. Everything else the connector was
  * started with is left out, whatever it is called: a provider's key, an agent's configuration, a
- * token of another service. `LC_` variables are kept by their prefix. Only Linux's names: every
- * agent runs in a Linux microVM, whatever the host (see `vmSpec`).
+ * token of another service. `LC_` variables are kept by their prefix.
  */
 const PERMITTED = new Set([
 	// The system and the person's account.
@@ -170,7 +169,7 @@ export function privateAgentState(home: string): Record<string, string> {
 
 /**
  * Makes `path` a directory of the connector's own where a guest may have left something else: a
- * folder shared writable with a microVM is the guest's, and a link it makes there is a real link on
+ * folder shared writable with a sandbox is the launch's, and a link it makes there is a real link on
  * the host, which the connector's writes would follow out of it. Whatever is there that is not a
  * directory goes (removing a link removes the link, never what it names), and the directory is made.
  */
@@ -265,7 +264,16 @@ export function atomicModels(
  * key (Copilot's). An agent that reads no provider's own variables reaches each provider with its
  * pair alone; see `docs/chopin-cli.md`.
  */
-export const AI_PROVIDERS_VARIABLE = "CHOPIN_AI_PROVIDERS";
+const AI_PROVIDERS_VARIABLE = "CHOPIN_AI_PROVIDERS";
+
+/**
+ * How long an unattended run's Atomic agent waits on a provider that asked it to (`Retry-After`):
+ * Atomic's `httpIdleTimeoutMs`, past which a request held for a provider's wait fails as an admission
+ * timeout. A longer wait fails the request at once, with Atomic's words and how long the provider
+ * asked for. Nobody is there to try again, so a run waits out what a person at a Planner's turn,
+ * held to Atomic's 60 seconds, is told about at once.
+ */
+export const UNATTENDED_RETRY_DELAY_MS = 600_000;
 
 /**
  * Prepares `home`, an agent state directory of the launch's own, and returns what the agent's
@@ -273,7 +281,8 @@ export const AI_PROVIDERS_VARIABLE = "CHOPIN_AI_PROVIDERS";
  * together, in `CHOPIN_AI_PROVIDERS`; each provider's key variable set to its stand-in and the base
  * URL variables the providers' own clients read pointed at the relay; and every agent's state and
  * configuration directory moved into `home`, so none of the owner's is read or written. An Atomic
- * agent also finds there a `models.json` that sends each granted provider through the relay. The
+ * agent also finds there a `models.json` that sends each granted provider through the relay, and, for
+ * an `unattended` run, settings that wait out a provider's wait up to `UNATTENDED_RETRY_DELAY_MS`. The
  * launch's own credential is in none of it: the relay adds it.
  */
 export function agentAiEnvironment(options: {
@@ -281,6 +290,8 @@ export function agentAiEnvironment(options: {
 	home: string;
 	providers: readonly AiProviderGrant[];
 	relayed: Pick<RelayedLaunch, "baseUrls" | "catalogUrl">;
+	/** A build's or investigation's: nobody is there to try again. */
+	unattended?: boolean;
 }): Record<string, string> {
 	let { home, providers, relayed } = options;
 	let places = privateAgentState(home);
@@ -290,6 +301,16 @@ export function agentAiEnvironment(options: {
 			join(atomic, "models.json"),
 			JSON.stringify(atomicModels(providers, relayed), null, "\t") + "\n",
 		);
+		if (options.unattended) {
+			writeOwn(
+				join(atomic, "settings.json"),
+				JSON.stringify(
+					{ retry: { provider: { maxRetryDelayMs: UNATTENDED_RETRY_DELAY_MS } } },
+					null,
+					"\t",
+				) + "\n",
+			);
+		}
 	}
 	let env: Record<string, string> = {
 		...places,

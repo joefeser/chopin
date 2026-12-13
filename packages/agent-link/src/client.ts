@@ -32,11 +32,19 @@ export const WIRE = {
 	attachments: "attachments",
 	sessionForks: "session-forks",
 	steerTurn: "steer-turn",
+	steerUnsent: "steer-unsent",
 	retryTurn: "retry-turn",
 	sessionChoice: "session-choice",
 	aiCredentials: "ai-credentials",
 	aiCatalog: "ai-catalog",
 	catalogLaunches: "catalog-launches",
+	accountIds: "account-ids",
+	turnHandover: "turn-handover",
+	turnReattach: "turn-reattach",
+	/** The longest time a `turn` may give with `turn-reattach`, 10 minutes: a longer one counts as this. */
+	maxTurnReattachMs: 10 * 60_000,
+	turnLaunches: "turn-launches",
+	portableIdle: "portable-idle",
 	/** The header a runner sends the launch's own credential in, to Chopin's credential proxy. */
 	aiLaunchHeader: "x-chopin-launch",
 	/** How often a client retries a `resume` refused with `retry`, after a `restarting` notice. */
@@ -61,14 +69,20 @@ export type TurnEnd = ClientMessageOf<"turn-end">["status"];
 /** One turn the server asked the attached Planner to run. */
 export type TurnContext = {
 	readonly message: ServerMessageOf<"turn">;
-	/** Aborted when the server aborts the turn, destroys its session, or the link closes. */
+	/**
+	 * Aborted when the server aborts the turn, destroys its session, or the link closes. A turn the
+	 * server handed over (`turn-handover`), or armed when it started (`turn-reattach`), runs on
+	 * across the close, and is aborted only when no later link takes it back within the time the
+	 * server gave.
+	 */
 	readonly signal: AbortSignal;
 	emit(part: StreamPart): void;
 	/** The client's own tools this turn may call, declared before calling any. */
 	offerTools(names: string[]): void;
 	/**
 	 * Runs one of Chopin's tools in the server, against the document. Settles with an
-	 * error result once the turn is aborted, destroyed, or ended, or the link closes.
+	 * error result once the turn is aborted, destroyed, or ended, or the link closes, except that
+	 * a handed-over or armed turn's calls stay open for the process that takes it back to answer.
 	 */
 	callHostTool(toolName: string, input: unknown): Promise<HostToolResult>;
 	end(status: TurnEnd, message?: string): void;
@@ -89,8 +103,8 @@ export type AgentHandlers = {
 	destroy?(message: ServerMessageOf<"destroy">): void;
 	/**
 	 * Gives a person's message to the turn that is running, to read at its next step. Throw to say
-	 * the turn could not take it. Having it asks for `steer-turn`; a turn that has already ended is
-	 * answered without calling it.
+	 * the turn could not take it. Having it asks for `steer-turn` and `steer-unsent`; a turn that has
+	 * already ended is answered without calling it, saying nothing of the message reached it.
 	 */
 	steer?(message: ServerMessageOf<"steer">): void | Promise<void>;
 	/**
@@ -122,6 +136,14 @@ export type AgentOptions = {
 	 * and open Decisions however long the client is away, and `resumption` says what to hand the
 	 * next `connectAgent` as `resume`. A client that sets `false` ends everything when its link
 	 * drops, as the earlier protocol always did.
+	 *
+	 * It asks for `turn-handover` too: a turn the server hands over before a restart keeps running
+	 * across the close, with its host calls open and its frames kept, until a link given the
+	 * `resumption` takes it back or the time the server gave runs out. A turn whose kept frames pass
+	 * 32 MiB is no longer handed over and ends with its link, as before.
+	 *
+	 * And `turn-reattach`: a turn the server armed as it started does the same when the link closes
+	 * with no handover, as when the server process was killed, for the time its `turn` gave.
 	 */
 	resumable?: boolean;
 	/** What a dropped link of this client held, from its `resumption`; implies `resumable`. */
@@ -163,6 +185,23 @@ export type AgentOptions = {
 	 * `capabilities` sent on attach among them, is no report.
 	 */
 	catalogLaunches?: boolean;
+	/**
+	 * Asks for `account-ids`, which takes effect only with `handlers.ai`: each provider of a grant
+	 * (`start`, `fork`, `ai` and `ai-catalog`) then names the person's connection of that provider in
+	 * `account`, the same until they connect, replace or remove it, except that GitHub Copilot through
+	 * their GitHub sign-in is one account and keeps its id when they go back to it from a token. An
+	 * `ai-catalog` grant lists the models of the connections it names alone. With `catalogLaunches`,
+	 * a model list read under an earlier catalog launch may be reported naming a new one only when
+	 * every provider of the new grant carries `account` and the list was read for exactly the same
+	 * `provider` and `account` pairs; the client still lists them through the new launch and reports
+	 * what it reads.
+	 */
+	accountIds?: boolean;
+	/**
+	 * With an `ai` handler: offer `turn-launches`, so a session's grants are each turn's own person's
+	 * and name them (`payer`). True unless said, where the handler is given.
+	 */
+	turnLaunches?: boolean;
 };
 
 /** A question this client asked and still waits on, which a later link may carry on. */
@@ -179,12 +218,13 @@ type PendingAsk = {
 };
 
 /**
- * The sessions a link that dropped unexpectedly held, and the questions each still waited on. It
- * is only a token: give it to `connectAgent` as `resume`.
+ * The sessions a link that dropped unexpectedly held, the questions each still waited on, and the
+ * turns the server handed over. It is only a token: give it to `connectAgent` as `resume`.
  */
 export type Resumption = {
 	readonly sessions: ReadonlySet<string>;
 	readonly asks: ReadonlyMap<string, PendingAsk>;
+	readonly turns: ReadonlyMap<string, TurnState>;
 };
 
 export type LinkClosed = {
@@ -192,9 +232,11 @@ export type LinkClosed = {
 	reason: string;
 	/**
 	 * Set when the server said, with `restarting` before it closed the link, that it is restarting
-	 * and a new process is expected within this many milliseconds. Connect again at once, and retry
-	 * a `resume` refused with `retry` every `WIRE.restartResumeRetryMs` until this time has passed,
-	 * then go back to the client's own backoff.
+	 * and a new process is expected within this many milliseconds, or when the link closed with
+	 * armed turns running (`turn-reattach`): then the longest time one of them waits to be taken
+	 * back. Connect again at once, and retry a `resume` refused with `retry` every
+	 * `WIRE.restartResumeRetryMs` until this time has passed, then go back to the client's own
+	 * backoff.
 	 */
 	reconnectWithinMs?: number;
 };
@@ -214,7 +256,7 @@ export type AgentClient = {
 	readonly features: readonly string[];
 	/**
 	 * Settles when the link closes: with what a resumable link held when it dropped unexpectedly,
-	 * or undefined when the link ended any other way, which ends every question it held.
+	 * or undefined when the link ended any other way, which ends every question and turn it held.
 	 */
 	readonly resumption: Promise<Resumption | undefined>;
 	/** Asks the document's members through Decisions. */
@@ -225,7 +267,8 @@ export type AgentClient = {
 	): Promise<ServerMessageOf<"input-result">>;
 	/**
 	 * Reports a changed catalog, replacing the earlier one whole. With `catalog-launches`,
-	 * `catalogLaunch` names the `ai-catalog` its models were listed through; it is left out for a
+	 * `catalogLaunch` names the `ai-catalog` its models were listed through, or, with `account-ids`,
+	 * a later one for exactly the same accounts (see `AgentOptions.accountIds`); it is left out for a
 	 * server that did not accept the feature. False when the server did not accept
 	 * `capability-catalog` or the link is no longer open.
 	 */
@@ -285,22 +328,28 @@ export function linkSocket(
 	aiCredentials = false,
 	aiCatalog = false,
 	catalogLaunches = false,
+	accountIds = false,
+	turnLaunches = false,
 ): WebSocket {
 	return new (WebSocket as unknown as HeaderWebSocket)(url, {
 		headers: {
 			authorization: `Bearer ${token}`,
 			[WIRE.featuresHeader]: [
 				WIRE.decisionOptionPreviews,
-				...(resumable ? [WIRE.resumableSessions, WIRE.restartNotice] : []),
+				...(resumable
+					? [WIRE.resumableSessions, WIRE.restartNotice, WIRE.turnHandover, WIRE.turnReattach]
+					: []),
 				...(catalog ? [WIRE.capabilityCatalog] : []),
 				...(attachments ? [WIRE.attachments] : []),
 				...(sessionForks ? [WIRE.sessionForks] : []),
-				...(steering ? [WIRE.steerTurn] : []),
+				...(steering ? [WIRE.steerTurn, WIRE.steerUnsent] : []),
 				...(retryTurns ? [WIRE.retryTurn] : []),
 				...(sessionChoice ? [WIRE.sessionChoice] : []),
 				...(aiCredentials ? [WIRE.aiCredentials] : []),
 				...(aiCredentials && aiCatalog ? [WIRE.aiCatalog] : []),
 				...(aiCredentials && aiCatalog && catalogLaunches ? [WIRE.catalogLaunches] : []),
+				...(aiCredentials && accountIds ? [WIRE.accountIds] : []),
+				...(aiCredentials && turnLaunches ? [WIRE.turnLaunches] : []),
 			].join(", "),
 		},
 		protocols: [WIRE.subprotocol],
@@ -423,13 +472,131 @@ export async function fitImages(
 
 const LINK_CLOSED = "The agent connection closed.";
 
+/** The message as one frame and its bytes, or an error when it is larger than one may be. */
+function encode(message: ClientMessage): { text: string; size: number } {
+	let text = JSON.stringify(message);
+	let size = new TextEncoder().encode(text).byteLength;
+	if (size > WIRE.maxMessageBytes) {
+		throw new Error("The message exceeds the agent connection's size limit.");
+	}
+	return { text, size };
+}
+
+/**
+ * The most a turn keeps of its frames for a process that may take it over, in bytes of their JSON.
+ * A turn past it can no longer be handed over: it ends with its link, as before the feature.
+ */
+const MAX_KEPT_BYTES = 32 * 1024 * 1024;
+
+/** A message of a turn: each carries `seq` on a link that accepted `turn-handover`. */
+type TurnFrame = ClientMessageOf<"tools" | "part" | "host-tool-call" | "turn-end">;
+
+/** One link: how it sends, and the turns it runs. */
+type Link = {
+	send(message: ClientMessage): boolean;
+	/** Sends a frame `encode` made; false when the link is no longer open. */
+	sendText(text: string): boolean;
+	turns: Map<string, TurnState>;
+};
+
+/**
+ * With `turn-handover`: the number of a turn's last frame, and every frame after the latest
+ * cursor a server gave, which the process that takes the turn over may need again, with their
+ * bytes. `kept` is gone once those passed `MAX_KEPT_BYTES`.
+ */
+type Frames = {
+	seq: number;
+	kept?: Array<{ seq: number; text: string; size: number }>;
+	size: number;
+};
+
 type TurnState = {
+	key: string;
+	session: string;
+	turn: string;
 	controller: AbortController;
 	ended: boolean;
 	calls: Map<string, (result: HostToolResult) => void>;
 	/** A part being made to fit a frame, which what the turn sends next waits for. */
 	outbox?: Promise<unknown>;
+	/** The link its frames go to: the next one's once that link takes a handed-over turn back. */
+	link: Link;
+	frames?: Frames;
+	/**
+	 * With `turn-reattach`, the time its `turn` gave: a close with no handover hands the turn over
+	 * at the server's last `turn-applied` cursor, for this long. Gone once its kept frames pass the
+	 * cap, the server ends it, or a link without the feature takes it back.
+	 */
+	armed?: number;
+	/** From a `turn-handover` until the `resumed` that lists or leaves out the turn. */
+	handover?: {
+		withinMs: number;
+		/** Started as the link closes: gives the turn up unless a later link took it back. */
+		timer?: ReturnType<typeof setTimeout>;
+		/** No process took the turn back in time, or the one asked did not list it. */
+		abandoned?: true;
+	};
 };
+
+/**
+ * Sends one of a turn's frames. With `turn-handover` each is numbered and kept for a process that
+ * may take the turn over, and held back from the server once it handed the turn over. False when
+ * nothing was sent.
+ */
+function sendFrame(state: TurnState, message: TurnFrame): boolean {
+	let frames = state.frames;
+	if (!frames) return state.link.send(message);
+	let seq = frames.seq + 1;
+	let { text, size } = encode({ ...message, seq });
+	frames.seq = seq;
+	if (frames.kept) {
+		frames.kept.push({ seq, text, size });
+		frames.size += size;
+		if (frames.size > MAX_KEPT_BYTES) {
+			// Past the cap it ends with its link as before the feature: at once if that has closed.
+			frames.kept = undefined;
+			state.armed = undefined;
+			if (state.handover?.timer) {
+				settleCalls(state, LINK_CLOSED);
+				abandon(state);
+			} else state.handover = undefined;
+		}
+	}
+	return !state.handover && state.link.sendText(text);
+}
+
+/** Keeps only the frames after `after`, which a server has not applied, and counts their bytes. */
+function keepAfter(frames: Frames, after: number): Array<{ text: string }> {
+	let kept = frames.kept!.filter(frame => frame.seq > after);
+	frames.kept = kept;
+	frames.size = kept.reduce((sum, frame) => sum + frame.size, 0);
+	return kept;
+}
+
+function forget(state: TurnState): void {
+	if (state.link.turns.get(state.key) === state) state.link.turns.delete(state.key);
+}
+
+/** Ends a turn at the server's word: it is no longer handed over, and an ended one is forgotten. */
+function stop(state: TurnState): void {
+	state.handover = undefined;
+	state.armed = undefined;
+	state.controller.abort();
+	if (state.ended) forget(state);
+}
+
+/** Gives up a handed-over turn no process took back: it is aborted, and sends nothing more. */
+function abandon(state: TurnState): void {
+	if (!state.handover || state.handover.abandoned) return;
+	clearTimeout(state.handover.timer);
+	state.handover.abandoned = true;
+	// Nothing takes its frames now, however long a caller keeps the resumption that holds it.
+	if (state.frames) {
+		state.frames.kept = undefined;
+		state.frames.size = 0;
+	}
+	state.controller.abort();
+}
 
 function hostFailure(message: string): HostToolResult {
 	return { output: { error: message }, isError: true };
@@ -445,6 +612,13 @@ function cancelAsks(held: Iterable<[string, PendingAsk]>): void {
 /** Text cut to the wire's limit for `message` and error fields. */
 function note(text: string): string {
 	return text.length > WIRE.maxNoteLength ? text.slice(0, WIRE.maxNoteLength) : text;
+}
+
+/** Whether a handler refused a session because it is still open on another machine. */
+/** Whether a refused start says the session is held elsewhere: only to a server that takes it. */
+function held(error: unknown, features: readonly string[]): boolean {
+	return features.includes(WIRE.portableIdle)
+		&& (error as { code?: unknown } | undefined)?.code === "session-held";
 }
 
 function reason(error: unknown): string {
@@ -473,8 +647,9 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 		options.handlers.ai !== undefined,
 		options.handlers.aiCatalog !== undefined,
 		options.catalogLaunches === true,
+		options.accountIds === true,
+		options.turnLaunches !== false,
 	);
-	let turns = new Map<string, TurnState>();
 	let asks = new Map<string, PendingAsk>();
 	let sessions = new Set<string>();
 	let closing = Promise.withResolvers<LinkClosed>();
@@ -487,21 +662,40 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 	let ended = false;
 	/** What the server said, just before closing, about when it expects to be back. */
 	let restartWithin: number | undefined;
-	let route = { send: (message: ClientMessage) => send(message) };
-
-	function send(message: ClientMessage): boolean {
-		let encoded = JSON.stringify(message);
-		if (new TextEncoder().encode(encoded).byteLength > WIRE.maxMessageBytes) {
-			throw new Error("The message exceeds the agent connection's size limit.");
-		}
-		if (socket.readyState !== WebSocket.OPEN) return false;
-		socket.send(encoded);
-		return true;
-	}
+	/** The handed-over turns this link's `resume` named, which its `resumed` takes back or not. */
+	let naming: TurnState[] = [];
+	let link: Link = {
+		send: message => link.sendText(encode(message).text),
+		sendText(text) {
+			if (socket.readyState !== WebSocket.OPEN) return false;
+			socket.send(text);
+			return true;
+		},
+		turns: new Map(),
+	};
+	let { turns, send } = link;
 
 	function runTurn(message: ServerMessageOf<"turn">): void {
 		let key = `${message.session}/${message.turn}`;
-		let state: TurnState = { controller: new AbortController(), ended: false, calls: new Map() };
+		// The server starts a session's next turn only once it has the last one's end, so the frames
+		// an ended turn kept for a handover are no longer needed.
+		for (let state of turns.values()) {
+			if (state.ended && state.session === message.session) forget(state);
+		}
+		let state: TurnState = {
+			key,
+			session: message.session,
+			turn: message.turn,
+			controller: new AbortController(),
+			ended: false,
+			calls: new Map(),
+			link,
+			...(features.includes(WIRE.turnHandover) ? { frames: { seq: 0, kept: [], size: 0 } } : {}),
+			...(features.includes(WIRE.turnReattach) && Number.isSafeInteger(message.reattachWithinMs)
+					&& message.reattachWithinMs! >= 1
+				? { armed: Math.min(message.reattachWithinMs!, WIRE.maxTurnReattachMs) }
+				: {}),
+		};
 		turns.set(key, state);
 		state.controller.signal.addEventListener(
 			"abort",
@@ -522,17 +716,17 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 				};
 				if (!state.outbox && !fitsWithoutImages(made)) {
 					// Too large even without its images: it fails here, as it always has.
-					send(made);
+					sendFrame(state, made);
 					return;
 				}
 				if (!state.outbox && bytes(made) <= WIRE.maxMessageBytes) {
-					send(made);
+					sendFrame(state, made);
 					return;
 				}
 				// Made smaller off this call, so the parts after it wait their turn behind it.
 				let outbox: Promise<unknown> = (state.outbox ?? Promise.resolve())
 					.then(() => fitImages(made))
-					.then(send)
+					.then(fitted => sendFrame(state, fitted))
 					.catch(() => {})
 					.finally(() => {
 						if (state.outbox === outbox) state.outbox = undefined;
@@ -540,7 +734,7 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 				state.outbox = outbox;
 			},
 			offerTools: names =>
-				send({
+				sendFrame(state, {
 					type: "tools",
 					session: message.session,
 					turn: message.turn,
@@ -558,7 +752,7 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 				state.calls.set(toolCallId, result.resolve);
 				let sent: boolean;
 				try {
-					sent = send({
+					sent = sendFrame(state, {
 						type: "host-tool-call",
 						session: message.session,
 						turn: message.turn,
@@ -570,7 +764,9 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 					state.calls.delete(toolCallId);
 					return Promise.reject(error);
 				}
-				if (!sent) {
+				// A handed-over turn keeps the call for the process that takes the turn back, and so does
+				// an armed one whose link is closing: its frame is kept, and the close hands it over.
+				if (!sent && !state.handover && !(state.armed !== undefined && state.frames?.kept)) {
 					state.calls.delete(toolCallId);
 					return Promise.resolve(hostFailure(LINK_CLOSED));
 				}
@@ -579,10 +775,12 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 			end: (status, text) => {
 				if (state.ended) return;
 				state.ended = true;
-				turns.delete(key);
+				// A turn with frames to give a process that takes it over keeps them until the server can
+				// no longer hand it over.
+				if (!state.frames) forget(state);
 				settleCalls(state, "The turn has ended.");
 				let finish = () =>
-					send({
+					sendFrame(state, {
 						type: "turn-end",
 						session: message.session,
 						turn: message.turn,
@@ -602,13 +800,22 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 	}
 
 	/**
+	 * What the resumption this link was given holds ends: its questions are cancelled and its
+	 * handed-over turns given up.
+	 */
+	function endResumption(): void {
+		cancelAsks(options.resume?.asks ?? []);
+		for (let state of options.resume?.turns.values() ?? []) abandon(state);
+	}
+
+	/**
 	 * The server refused or failed the link before it was ready. What a resumption holds ends with
 	 * it, except when the refusal says Chopin could not decide (`retry`): the same resumption can
-	 * succeed later, so its questions stay pending for the caller to try again.
+	 * succeed later, so its questions stay pending and its turns run on for the caller to try again.
 	 */
 	function failAttach(retry: boolean, error: Error): void {
 		ended = true;
-		if (!ready && !retry) cancelAsks(options.resume?.asks ?? []);
+		if (!ready && !retry) endResumption();
 		attaching.reject(error);
 	}
 
@@ -624,6 +831,7 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 						type: "start-failed",
 						session: message.session,
 						message: reason(error),
+						...(held(error, features) ? { code: "session-held" as const } : {}),
 					});
 				}
 				return;
@@ -640,26 +848,61 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 						type: "start-failed",
 						session: message.session,
 						message: reason(error),
+						...(held(error, features) ? { code: "session-held" as const } : {}),
 					});
 				}
 				return;
 			case "turn":
 				return runTurn(message);
-			case "abort":
-				turns.get(`${message.session}/${message.turn}`)?.controller.abort();
+			case "abort": {
+				let state = turns.get(`${message.session}/${message.turn}`);
+				if (state) stop(state);
 				return;
+			}
+			case "turn-handover": {
+				// The server applied the turn through `after` and takes nothing more of it: the rest is
+				// kept for the process that takes it back, unless the turn already passed the cap.
+				let state = turns.get(`${message.session}/${message.turn}`);
+				if (!state?.frames?.kept) return;
+				keepAfter(state.frames, message.after);
+				state.handover = { withinMs: message.withinMs };
+				return;
+			}
+			case "turn-applied": {
+				// Storage has the armed turn through `after`: a process that takes it over needs only
+				// what follows, and one that ended needs nothing more once storage has its last frame. A
+				// cursor past the last frame sent, or for a turn not armed, counts for nothing.
+				let state = turns.get(`${message.session}/${message.turn}`);
+				if (
+					state?.armed !== undefined && state.frames?.kept && !state.handover
+					&& Number.isSafeInteger(message.after) && message.after <= state.frames.seq
+				) {
+					keepAfter(state.frames, message.after);
+					if (state.ended && message.after === state.frames.seq) forget(state);
+				}
+				return;
+			}
 			case "steer": {
 				let running = turns.get(`${message.session}/${message.turn}`);
+				if (
+					!options.handlers.steer || !running || running.ended
+					|| running.controller.signal.aborted
+				) {
+					// Nothing of it reached the turn, and a server that takes `steer-unsent` hears so.
+					send({
+						type: "control-result",
+						request: message.request,
+						ok: false,
+						message: "The turn has ended.",
+						...(features.includes(WIRE.steerUnsent) ? { unsent: true as const } : {}),
+					});
+					return;
+				}
 				try {
-					if (
-						!options.handlers.steer || !running || running.ended
-						|| running.controller.signal.aborted
-					) {
-						throw new Error("The turn has ended.");
-					}
 					await options.handlers.steer(message);
 					send({ type: "control-result", request: message.request, ok: true });
 				} catch (error) {
+					// The handler had it: how much of it the turn read is unknown.
 					send({
 						type: "control-result",
 						request: message.request,
@@ -706,8 +949,8 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 				return;
 			case "destroy":
 				sessions.delete(message.session);
-				for (let [key, turn] of turns) {
-					if (key.startsWith(`${message.session}/`)) turn.controller.abort();
+				for (let turn of turns.values()) {
+					if (turn.session === message.session) stop(turn);
 				}
 				options.handlers.destroy?.(message);
 				return;
@@ -727,13 +970,38 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 					for (let request of requests) {
 						let ask = held?.asks.get(request);
 						if (!ask) continue;
-						ask.route = route;
+						ask.route = link;
 						asks.set(request, ask);
 						// Withdrawn while this link was being resumed, so its first cancel went nowhere.
 						if (ask.withdrawn) send({ type: "input-cancel", request });
 					}
 				}
 				cancelAsks([...held?.asks ?? []].filter(([request]) => !asks.has(request)));
+				let cursors = new Map(
+					(message.turns ?? []).map(item => [`${item.session}/${item.turn}`, item.after]),
+				);
+				for (let state of naming) {
+					let after = cursors.get(state.key);
+					if (after === undefined) abandon(state);
+					else if (state.handover?.abandoned) {
+						// Given up after this link named it: it ends where this process's cursor is.
+						send({
+							type: "turn-end",
+							session: state.session,
+							turn: state.turn,
+							status: "aborted",
+							seq: after + 1,
+						});
+					} else {
+						// Taken back: every frame after the server's cursor again, in order, then live.
+						clearTimeout(state.handover?.timer);
+						state.handover = undefined;
+						if (!features.includes(WIRE.turnReattach)) state.armed = undefined;
+						state.link = link;
+						turns.set(state.key, state);
+						for (let frame of keepAfter(state.frames!, after)) link.sendText(frame.text);
+					}
+				}
 				for (let session of held?.sessions ?? []) {
 					if (!returned.has(session)) options.handlers.destroy?.({ type: "destroy", session });
 				}
@@ -764,7 +1032,7 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 				});
 			if (signal?.aborted) return withdrawn("The question was withdrawn before it was asked.");
 			let answered = Promise.withResolvers<ServerMessageOf<"input-result">>();
-			let pending: PendingAsk = { session, settle: answered.resolve, route };
+			let pending: PendingAsk = { session, settle: answered.resolve, route: link };
 			asks.set(request, pending);
 			let sent: boolean;
 			try {
@@ -822,19 +1090,35 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 	function release(reported: LinkClosed): void {
 		if (released) return;
 		released = true;
-		let closed = restartWithin === undefined
-			? reported
-			: { ...reported, reconnectWithinMs: restartWithin };
+		let resuming = resumable && attached && !ended && features.includes(WIRE.resumableSessions);
+		let handed = new Map<string, TurnState>();
+		/** The longest an armed turn waits for a process to take it back. */
+		let armedWithin: number | undefined;
 		for (let turn of turns.values()) {
+			// Closed with no handover, as when the server was killed: an armed turn is handed over at
+			// the server's last `turn-applied` cursor, its kept frames being every one after it.
+			if (resuming && !turn.handover && turn.armed !== undefined && turn.frames?.kept) {
+				turn.handover = { withinMs: turn.armed };
+				armedWithin = Math.max(armedWithin ?? 0, turn.armed);
+			}
+			if (resuming && turn.handover) {
+				// It runs on, its calls open, for the process that takes it back in time.
+				handed.set(turn.key, turn);
+				turn.handover.timer ??= setTimeout(() => abandon(turn), turn.handover.withinMs);
+				continue;
+			}
 			settleCalls(turn, LINK_CLOSED);
 			turn.controller.abort();
 		}
 		turns.clear();
-		if (resumable && attached && !ended && features.includes(WIRE.resumableSessions)) {
+		let closed = restartWithin === undefined && armedWithin === undefined
+			? reported
+			: { ...reported, reconnectWithinMs: Math.max(restartWithin ?? 0, armedWithin ?? 0) };
+		if (resuming) {
 			// Unexpected: the questions stay pending for the next link to carry on. One withdrawn
 			// meanwhile ended with its caller's wait; the next link just does not name it.
 			cancelAsks([...asks].filter(([, ask]) => ask.withdrawn));
-			resumption.resolve({ sessions: new Set(sessions), asks: new Map(asks) });
+			resumption.resolve({ sessions: new Set(sessions), asks: new Map(asks), turns: handed });
 		} else {
 			cancelAsks(asks);
 			resumption.resolve(undefined);
@@ -852,7 +1136,7 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 			let closed = { code: WIRE.malformedClose, reason: "malformed-message" };
 			// A link that sends what cannot be read ends for good, whatever it kept.
 			ended = true;
-			if (!ready) cancelAsks(options.resume?.asks ?? []);
+			if (!ready) endResumption();
 			socket.close(closed.code, closed.reason);
 			release(closed);
 			return;
@@ -870,15 +1154,24 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 						if (ask.withdrawn) continue;
 						requests.set(ask.session, [...requests.get(ask.session) ?? [], request]);
 					}
+					// A server that cannot take a turn back (one rolled back) has it given up here.
+					for (let state of held?.turns.values() ?? []) {
+						if (!state.handover || state.handover.abandoned) continue;
+						if (features.includes(WIRE.turnHandover)) naming.push(state);
+						else abandon(state);
+					}
 					send({
 						type: "resume",
 						sessions: [...held?.sessions ?? []].map(session => ({
 							session,
 							requests: requests.get(session) ?? [],
 						})),
+						...(naming.length > 0
+							? { turns: naming.map(({ session, turn }) => ({ session, turn })) }
+							: {}),
 					});
 				} else {
-					cancelAsks(options.resume?.asks ?? []);
+					endResumption();
 					ready = true;
 					attaching.resolve(client);
 				}

@@ -49,6 +49,9 @@ class FakeGitHub implements GitHub {
 	async organizationMembership() {
 		return undefined;
 	}
+	async teamMembership() {
+		return undefined;
+	}
 	async installations(): Promise<InstallationPage> {
 		return { installations: [], nextPage: undefined };
 	}
@@ -112,8 +115,7 @@ async function setup(configured: AttachmentLimits | null = LIMITS) {
 		admission: new Admission(config, github, () => now.getTime()),
 		sessions,
 		clock: () => now,
-		machines: new Machines(storage, () => new Date(), { origin: ORIGIN, clientId: "test" }),
-		pairings: {},
+		machines: new Machines(storage, () => new Date(), {}),
 	};
 	let router = new Router();
 	let counter = 0;

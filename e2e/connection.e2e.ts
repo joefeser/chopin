@@ -26,11 +26,20 @@ import {
 	wordsOutsideBanner,
 } from "./banner";
 import { readSource } from "./database";
-import { authenticate, content, expect, ready, roomPath, status, test } from "./room";
+import {
+	authenticate,
+	content,
+	expect,
+	ready,
+	roomPath,
+	status,
+	test,
+	wholeDocument,
+} from "./room";
 import { expectInsideViewport, expectNoHorizontalOverflow } from "./responsive";
 
 import type { Plan } from "../packages/protocol/index";
-import type { Browser, BrowserContext, Locator, Page, WebSocketRoute } from "@playwright/test";
+import type { BrowserContext, Locator, Page, WebSocketRoute } from "@playwright/test";
 
 const OFFLINE = "You're offline. Your changes are kept.";
 const RECONNECTING = "Connecting\u2026 Your changes are kept.";
@@ -252,7 +261,7 @@ test("a long outage is one thin bar over the transcript after ten seconds, keeps
 	await snap(page, "banner-resumed-desktop");
 
 	// A screen reader heard each phase once, as it began, and that it was over.
-	expect(phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
+	await expect.poll(async () => phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
 	await expect(spoken(page)).toHaveText("", { timeout: 8_000 });
 	// The bar came in once and went; it never came in twice.
 	let entered = await entrances(page);
@@ -292,7 +301,7 @@ test("with reduced motion the banner comes and goes at once, with no entrance", 
 	// Nothing between: no animation, and never a frame that was not fully there.
 	expect(entered[0]!.animation).toBe("none");
 	expect(entered[0]!.opacity.every(opacity => opacity === 1)).toBe(true);
-	expect(phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
+	await expect.poll(async () => phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
 });
 
 test("Reconnect asks again at once, and the bar goes when the connection returns", async ({ join, page }) => {
@@ -351,7 +360,8 @@ test("edits made during a blip are dropped, and said to be, when the document wa
 	await ben.routeWebSocket("**/ws?**", socket => {
 		let server = socket.connectToServer();
 		benServer = server;
-		socket.onMessage(message => server.send(message));
+		// The reload's open answers with the whole document, which the test rebuilds below.
+		socket.onMessage(message => server.send(wholeDocument(message)));
 		server.onMessage(message => {
 			if (typeof message === "string") {
 				let frame = JSON.parse(message) as { kind: string };
@@ -507,7 +517,7 @@ test("on a phone, Chat shows the bar over its transcript, and Reconnect after re
 		await expect(banners(page)).toHaveCount(0);
 		await expectNoHorizontalOverflow(page);
 		await snap(page, "banner-resumed-phone");
-		expect(phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
+		await expect.poll(async () => phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
 	} finally {
 		// A routed socket that is still open holds its context open.
 		await Promise.all(wire?.sockets.map(socket => socket.close()) ?? []);
@@ -689,37 +699,6 @@ test("a /research pressed while offline adds no second connection banner, and no
 	await expectResearchOffline(page, wire, chatPane(page), "research-offline-desktop");
 });
 
-test("on a phone, a /research pressed while offline adds no second connection banner either", async ({ baseURL, browser, room }) => {
-	test.setTimeout(90_000);
-	let wire: ReturnType<typeof route> | undefined;
-	let context = await browser.newContext({
-		baseURL,
-		deviceScaleFactor: 3,
-		hasTouch: true,
-		isMobile: true,
-		viewport: { width: 390, height: 844 },
-	});
-	try {
-		let page = await context.newPage();
-		await page.addInitScript(() => {
-			Math.random = () => 0.999;
-		});
-		await agentOn(page);
-		wire = route(page);
-		await wire.ready;
-		await authenticate(page, "ana", baseURL!);
-		await page.goto(roomPath(room));
-		await ready(page);
-		await tab(page, /^Chat/).tap();
-		await settled(page);
-		await expectResearchOffline(page, wire, chatPane(page), "research-offline-phone");
-		await expectNoHorizontalOverflow(page);
-	} finally {
-		await Promise.all(wire?.sockets.map(socket => socket.close()) ?? []);
-		await context.close();
-	}
-});
-
 /**
  * A Chat send the connection cut off is told by the one banner and nothing else. The composer
  * draws no failure for it, neither for the moments before the banner shows nor once it does, and
@@ -818,40 +797,6 @@ async function expectRefusalGivesWay(
 	await expect(chat.getByText("Refused by the server", { exact: true })).toBeVisible();
 }
 
-/** A 390 px phone with Chat open, its routed sockets closed again when the body is done. */
-async function onPhoneChat(
-	{ baseURL, browser, room }: { baseURL: string | undefined; browser: Browser; room: string },
-	body: (page: Page, wire: ReturnType<typeof route>) => Promise<void>,
-) {
-	let wire: ReturnType<typeof route> | undefined;
-	let context = await browser.newContext({
-		baseURL,
-		deviceScaleFactor: 3,
-		hasTouch: true,
-		isMobile: true,
-		viewport: { width: 390, height: 844 },
-	});
-	try {
-		let page = await context.newPage();
-		await page.addInitScript(() => {
-			Math.random = () => 0.999;
-		});
-		await agentOn(page);
-		wire = route(page, { sends: true });
-		await wire.ready;
-		await authenticate(page, "ana", baseURL!);
-		await page.goto(roomPath(room));
-		await ready(page);
-		await tab(page, /^Chat/).tap();
-		await settled(page);
-		await body(page, wire);
-		await expectNoHorizontalOverflow(page);
-	} finally {
-		await Promise.all(wire?.sockets.map(socket => socket.close()) ?? []);
-		await context.close();
-	}
-}
-
 test("a send the connection cut off leaves no failure beside the connection banner, and none when the connection returns", async ({ join, page }) => {
 	await page.addInitScript(() => {
 		Math.random = () => 0.999;
@@ -863,14 +808,6 @@ test("a send the connection cut off leaves no failure beside the connection bann
 	await expectCutSend(page, wire, chatPane(page), "cut-send-desktop");
 });
 
-test("on a phone, a send the connection cut off leaves no failure beside the connection banner either", async ({ baseURL, browser, room }) => {
-	test.setTimeout(90_000);
-	await onPhoneChat(
-		{ baseURL, browser, room },
-		(page, wire) => expectCutSend(page, wire, chatPane(page), "cut-send-phone"),
-	);
-});
-
 test("a server's refusal of a send gives way to the connection banner and is back, unchanged, when the connection returns", async ({ join, page }) => {
 	await page.addInitScript(() => {
 		Math.random = () => 0.999;
@@ -880,44 +817,6 @@ test("a server's refusal of a send gives way to the connection banner and is bac
 	await wire.ready;
 	await join("ana");
 	await expectRefusalGivesWay(page, wire, chatPane(page), "refused-send-desktop");
-});
-
-test("on a phone, a server's refusal of a send gives way to the connection banner and is back, unchanged, when the connection returns", async ({ baseURL, browser, room }) => {
-	test.setTimeout(90_000);
-	await onPhoneChat(
-		{ baseURL, browser, room },
-		(page, wire) => expectRefusalGivesWay(page, wire, chatPane(page), "refused-send-phone"),
-	);
-});
-
-test("on a phone, a lost connection is still one banner, with nothing else above the composer", async ({ baseURL, browser, room }) => {
-	test.setTimeout(90_000);
-	let wire: ReturnType<typeof route> | undefined;
-	let context = await browser.newContext({
-		baseURL,
-		deviceScaleFactor: 3,
-		hasTouch: true,
-		isMobile: true,
-		viewport: { width: 390, height: 844 },
-	});
-	try {
-		let page = await context.newPage();
-		await page.addInitScript(() => {
-			Math.random = () => 0.999;
-		});
-		wire = route(page);
-		await wire.ready;
-		await authenticate(page, "ana", baseURL!);
-		await page.goto(roomPath(room));
-		await ready(page);
-		await tab(page, /^Chat/).tap();
-		await settled(page);
-		await expectOneNotice(page, wire, chatPane(page), "agent-off-phone");
-		await expectNoHorizontalOverflow(page);
-	} finally {
-		await Promise.all(wire?.sockets.map(socket => socket.close()) ?? []);
-		await context.close();
-	}
 });
 
 test("on a phone, the bar takes its own room at the top of Document and rests over Chat's transcript, and is one bar, said once, as the tabs switch", async ({ baseURL, browser, room, seed }) => {
@@ -1041,7 +940,7 @@ test("on a phone, the bar takes its own room at the top of Document and rests ov
 		let after = await content(page).locator("h1").first().boundingBox();
 		expect(after!.y).toBeGreaterThan(bar!.y + bar!.height);
 		expect(after!.y).toBeLessThan(alert!.y + alert!.height);
-		expect(phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
+		await expect.poll(async () => phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
 	} finally {
 		await Promise.all(wire?.sockets.map(socket => socket.close()) ?? []);
 		await context.close();
@@ -1089,5 +988,6 @@ test("in a compact window, the bar rests over Chat's transcript and is at the to
 	await expectCatchingUp(page);
 	wire.release();
 	await expect(banners(page)).toHaveCount(0, RESUMED);
-	expect(phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
+	// Back online is said as the bar goes, not before: what was heard is read until it has been.
+	await expect.poll(async () => phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
 });

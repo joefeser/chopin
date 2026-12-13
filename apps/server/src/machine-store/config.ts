@@ -1,5 +1,8 @@
 import { readFileSync } from "node:fs";
 
+import { POOL_STORE_BRIDGE } from "@chopin/protocol/machine-store";
+import { REPOSITORY_DATABASE } from "./names";
+
 export type MachineStoreConfig = {
 	url: string;
 	password?: string;
@@ -63,6 +66,13 @@ export function machineStoreConfig(
 	if (!url.hostname || !url.username) {
 		throw new Error("MACHINE_STORE_URL must name the server's host and its administrator role");
 	}
+	// The name a pool machine is told, which nothing logs in as or to (`POOL_STORE_BRIDGE`).
+	if (administratorDatabases(url, env).includes(POOL_STORE_BRIDGE)) {
+		throw new Error(
+			`MACHINE_STORE_URL can't name ${POOL_STORE_BRIDGE}, the user and database Chopin names to pool `
+				+ "machines and that nothing logs in as or to",
+		);
+	}
 	if (url.password || url.searchParams.has("password")) {
 		throw new Error(
 			"MACHINE_STORE_URL must not hold a password: set MACHINE_STORE_PASSWORD_FILE or "
@@ -91,10 +101,14 @@ export function machineStoreConfig(
 	let openDatabases = [...new Set(open?.split(",").map(name => name.trim()).filter(Boolean))];
 	let own = openDatabases.length ? administratorDatabases(url, env) : [];
 	for (let name of openDatabases) {
-		if (["postgres", "template1", ...own].includes(name) || MACHINE_DATABASE.test(name)) {
+		if (
+			["postgres", "template1", ...own].includes(name) || MACHINE_DATABASE.test(name)
+			|| REPOSITORY_DATABASE.test(name)
+		) {
 			throw new Error(
 				`MACHINE_STORE_OPEN_DATABASES can't name ${name}: only databases the service owns and `
-					+ "keeps open to every role, never postgres, template1, the administrator's own or a machine's",
+					+ "keeps open to every role, never postgres, template1, the administrator's own, a machine's or a "
+					+ "repository's",
 			);
 		}
 	}

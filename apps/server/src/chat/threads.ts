@@ -1,11 +1,12 @@
 import { summarizeThread } from "@chopin/protocol/threads";
 
 import { broadcast, fail, PASSING, reply, tell } from "../wire";
-import { appendEntries, snapshotSeq, takeOut } from "./chronology";
+import { appendEntries, restamp, snapshotSeq, takeOut } from "./chronology";
 import * as Chat from "./service";
 import { NOTE_SENT, threadNote, threadNotesContext } from "./thread-notes";
 
 import type { Chat as Wire, Frame, Outgoing, Request } from "@chopin/protocol";
+import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import type { Server } from "bun";
 import type { PlannerForkHooks } from "../harness/session";
 import type {
@@ -18,6 +19,7 @@ import type {
 	Lease,
 } from "../storage/model";
 import type { ChatThreadStore } from "../storage/port";
+import type { ChatQueueRow } from "../storage/model";
 import type { Socket, SocketData } from "../wire";
 import type { TellChat } from "./thread-notes";
 
@@ -38,17 +40,28 @@ type ManagedThread = {
 	copied: Set<string>;
 	/** The request ids of replies being sent with Also send to Chat, until the thread announces them. */
 	copyNext: Set<string>;
-	/** The reply to the Planner, also sent to Chat, whose turn's answer is copied into Chat. */
-	answering?: string;
 	saving?: Promise<void>;
 	/** Where the thread's session stood before the first turn for each message: a Retry goes back there. */
 	beforeTurn: Map<
 		string,
 		Pick<ChatThreadForkState, "atomicEntries" | "atomicLeafId" | "remoteFrom">
 	>;
+	/**
+	 * Its restore ended a turn a restart left running, and that isn't saved yet (`saveRepair`): until
+	 * it is, nothing of its line starts or lets go of a row, so a process that stops meanwhile leaves
+	 * the message running in storage with its row, for the next one to find so.
+	 */
+	unsaved?: true;
+	/** The save of that, while one runs. */
+	repairing?: Promise<boolean>;
 };
 
 type ChannelThreads = {
+	/**
+	 * The ids of messages being sent now, each with the transcript it is sent to (Chat's is ""), until
+	 * its send ends: what `takenElsewhere` also finds, before the message is in its transcript.
+	 */
+	sending: Map<string, { thread: string; sends: number }>;
 	loaded: boolean;
 	loading?: Promise<void>;
 	threads: Map<string, ManagedThread>;
@@ -64,6 +77,8 @@ type ChannelThreads = {
 	notedQuestions: Set<string>;
 	/** The notes the Chat's last turn was given, for a Retry of that turn to be given again. */
 	given?: { entryId: string; notes: ChatThreadNote[] };
+	/** The notes the turn under way took, given back should it be refused before a model reads them. */
+	taken?: ChatThreadNote[];
 	/** The session state's saves and the turns' taking of notes, one after another. */
 	sessionQueue: Promise<unknown>;
 };
@@ -81,6 +96,7 @@ function channelState(topChat: Chat.Chat): ChannelThreads {
 			staged: [],
 			notedQuestions: new Set(),
 			sessionQueue: Promise.resolve(),
+			sending: new Map(),
 		};
 		channels.set(topChat, found);
 	}
@@ -108,8 +124,82 @@ function nowSeconds(): number {
 	return Math.floor(Date.now() / 1000);
 }
 
-function buildManagedThread(topChat: Chat.Chat, record: ChatThreadRecord): ManagedThread {
-	let threadChat = Chat.restore(record.entries);
+/** What a thread's loading changed in Chat: its copies that went, and the entries it added. */
+type Reconciled = { removed: string[]; added: Wire.Entry[] };
+
+/**
+ * Whether a thread's saved entries say a turn was running when its process stopped, which its
+ * restore ended: a message marked running, a reply still being written or a call still running, or
+ * an entry the restore added (its notice).
+ */
+function leftRunning(saved: readonly Wire.Entry[], restored: readonly Wire.Entry[]): boolean {
+	return saved.length !== restored.length
+		|| saved.some(entry =>
+			"turnRunning" in entry || "turnWrote" in entry || entry.streaming === true
+			|| !!entry.tools?.some(tool => tool.status === "running")
+		);
+}
+
+/**
+ * Saves what a thread's restore made of a turn a restart left running (`unsaved`), once, whoever
+ * asks while it runs; says whether the thread's line may start or let go of rows now. One whose
+ * save fails stays unsaved, and is tried again by whatever next starts its line.
+ */
+function saveRepair(
+	context: Chat.Room,
+	managed: ManagedThread,
+	override?: ThreadPersistence,
+): Promise<boolean> {
+	if (!managed.unsaved) return Promise.resolve(true);
+	managed.repairing ??= saveThreadRecord(context, managed, override).then(
+		() => {
+			delete managed.unsaved;
+			return true;
+		},
+		err => {
+			console.error("[chat] could not save a thread a restart cut a reply in:", err);
+			return false;
+		},
+	).finally(() => {
+		managed.repairing = undefined;
+	});
+	return managed.repairing;
+}
+
+/**
+ * Whether a request that changes a thread's line may go ahead now, its restore's repair saved
+ * (`saveRepair`); one that may not is refused as passing, and its client sends it again.
+ */
+async function repairedOrRefused(
+	context: Chat.Room,
+	managed: ManagedThread,
+	ws: Socket,
+	rid: string,
+	override?: ThreadPersistence,
+): Promise<boolean> {
+	if (await saveRepair(context, managed, override)) return true;
+	fail(
+		ws,
+		rid,
+		"Chopin couldn't save this thread after its restart yet, so it didn't do this. It will try again in a moment.",
+		PASSING,
+	);
+	return false;
+}
+
+function buildManagedThread(
+	topChat: Chat.Chat,
+	record: ChatThreadRecord,
+	rows: readonly ChatQueueRow[] = [],
+	reconciled: Reconciled = { removed: [], added: [] },
+): ManagedThread {
+	let threadChat = Chat.restore(record.entries, false, rows, record.rootId);
+	// Its senders are its document's, kept with them (`sendersOf`): a message's id is the document's
+	// alone (`takenElsewhere`).
+	if (topChat.senders) {
+		for (let [entry, principal] of threadChat.senders ?? []) topChat.senders.set(entry, principal);
+		threadChat.senders = topChat.senders;
+	}
 	if (record.lastSeq !== undefined) {
 		threadChat.lastSeq = record.lastSeq;
 		// Chat holds copies of the thread's entries, stamped past both transcripts' last sequence.
@@ -123,14 +213,43 @@ function buildManagedThread(topChat: Chat.Chat, record: ChatThreadRecord): Manag
 	threadChat.composing = (turn, writing) =>
 		topChat.typists?.composing(record.rootId, turn, writing);
 	// What is in both transcripts is one object, so what streams into the thread streams into Chat.
+	// The thread says what became of its own entries: Chat's copy of one the thread doesn't have (the
+	// first words of a reply a restart cut off, saved in Chat but not in the thread) leaves Chat.
 	let copied = new Set<string>();
-	topChat.entries = topChat.entries.map(entry => {
-		if (entry.fromThread !== record.rootId) return entry;
+	let shown = snapshotSeq(topChat);
+	let removing = reconciled.removed.length;
+	topChat.entries = topChat.entries.flatMap(entry => {
+		if (entry.fromThread !== record.rootId) return [entry];
 		let own = threadChat.entries.find(value => value.id === entry.id);
-		if (!own) return entry;
-		copied.add(entry.id);
-		return own;
+		if (own) {
+			// Still the thread's in Chat, which leaves it to the thread after a restart: the thread may have
+			// saved it before it was copied, and so without saying so.
+			own.fromThread = record.rootId;
+			copied.add(entry.id);
+			return [own];
+		}
+		if (entry.author.kind === "member") return [entry];
+		reconciled.removed.push(entry.id);
+		return [];
 	});
+	// As a Retry's taking out does: a copy of Chat taken after this says it is newer than one with them.
+	if (reconciled.removed.length > removing) {
+		topChat.lastSeq = Math.max(snapshotSeq(topChat), shown) + 1;
+	}
+	// What the thread's restore says of a cut reply to a message also sent to Chat, its notice with
+	// Retry, Chat says too, as it would have heard it live.
+	for (let entry of threadChat.entries) {
+		let request = entry.turnFailure?.request;
+		if (request === undefined || !copied.has(request)) continue;
+		if (record.entries.some(value => value.id === entry.id)) continue;
+		// Past both transcripts, in time and sequence: whoever was shown Chat's history, which can be
+		// ahead of the thread's, reads it as newer than what they hold, and as the latest.
+		restamp(entry, topChat, threadChat);
+		entry.fromThread = record.rootId;
+		copied.add(entry.id);
+		appendEntries(topChat, entry);
+		reconciled.added.push(entry);
+	}
 	let managed: ManagedThread = {
 		record: structuredClone(record),
 		chat: threadChat,
@@ -151,8 +270,18 @@ function buildManagedThread(topChat: Chat.Chat, record: ChatThreadRecord): Manag
 function goesToChat(managed: ManagedThread, entry: Wire.Entry): boolean {
 	if (managed.copied.has(entry.id)) return true;
 	if (entry.author.kind === "member") return managed.copyNext.has(entry.id);
-	return entry.author.kind === "agent" && managed.answering !== undefined
+	return entry.author.kind === "agent" && answersCopied(managed)
 		|| entry.turnFailure?.request !== undefined && managed.copied.has(entry.turnFailure.request);
+}
+
+/**
+ * Whether the thread's turn running now answers a message also sent to Chat: the request it
+ * answers, whether it began now, on a Retry, or as a restart sent it back. Any other turn's answer,
+ * a reaction's say, stays in the thread.
+ */
+function answersCopied(managed: ManagedThread): boolean {
+	let request = managed.chat.activeRequest?.entryId;
+	return request !== undefined && managed.copied.has(request);
 }
 
 async function ensureLoaded(
@@ -167,9 +296,17 @@ async function ensureLoaded(
 		return state;
 	}
 	state.loading ??= (async () => {
-		let [sessionState, storedThreads] = await Promise.all([
+		let [sessionState, [storedThreads, rows]] = await Promise.all([
 			persistence.store.getSessionState(context.room),
-			persistence.store.listThreads(context.room),
+			persistence.store.listThreads(context.room).then(async threads => {
+				let needsQueue = threads.some(record => !state.threads.has(record.rootId));
+				// What each thread's waiting messages need, kept apart from their entries; skip when no
+				// unloaded threads exist, and overlap with getSessionState when any do.
+				let queueRows = needsQueue
+					? await (context.auth?.storage?.chatQueue?.list(context.room) ?? Promise.resolve([]))
+					: [];
+				return [threads, queueRows] as const;
+			}),
 		]);
 		if (sessionState) {
 			state.entryForks = structuredClone(sessionState.entryForks);
@@ -188,12 +325,45 @@ async function ensureLoaded(
 				context.chat.contextWindow = sessionState.usage.contextWindow;
 			}
 		}
+		let opened: ManagedThread[] = [];
+		let reconciled: Reconciled = { removed: [], added: [] };
 		for (let record of storedThreads) {
 			if (!state.threads.has(record.rootId)) {
-				state.threads.set(record.rootId, buildManagedThread(context.chat, record));
+				let managed = buildManagedThread(context.chat, record, rows, reconciled);
+				// What its restore made of a turn a restart left running is saved before anything of its
+				// line starts or lets go of a row (`saveRepair`).
+				if (leftRunning(record.entries, managed.chat.entries)) managed.unsaved = true;
+				state.threads.set(record.rootId, managed);
+				opened.push(managed);
 			}
 		}
+		// Whoever was shown Chat's history before its threads loaded is told what that changed.
+		if (reconciled.removed.length) {
+			broadcast(context.server, context.room, {
+				kind: "chat:removed",
+				ts: 0,
+				ids: reconciled.removed,
+			});
+		}
+		for (let entry of reconciled.added) {
+			broadcast(context.server, context.room, {
+				kind: "chat:message",
+				ts: 0,
+				entry: Chat.publicEntry(entry),
+			});
+		}
+		// Saved first, as Chat's restore is: a later restart finds the reply cut, not running still.
+		// Whoever asks for the threads meanwhile waits for it, as they wait for the loading.
+		await Promise.all(opened.map(managed => saveRepair(context, managed, override)));
 		state.loaded = true;
+		// Messages a thread kept waiting in line, through a restart, start once it is loaded again,
+		// and rows a thread no longer needs go: only once what its restore did is saved.
+		for (let managed of opened) {
+			if (managed.unsaved) continue;
+			if (managed.chat.queue.length > 0 || managed.chat.staleRows?.length) {
+				Chat.resume(buildThreadRoom(context, managed, override));
+			}
+		}
 	})();
 	try {
 		await state.loading;
@@ -369,9 +539,7 @@ function copyToChat(
 		case "chat:message": {
 			let entry = (frame as Wire.Message).entry;
 			if (!goesToChat(managed, entry)) return undefined;
-			if (entry.author.kind === "member" && managed.copyNext.delete(entry.id)) {
-				if (entry.to === "planner") managed.answering = entry.id;
-			}
+			if (entry.author.kind === "member") managed.copyNext.delete(entry.id);
 			entry.fromThread = rootId;
 			let own = shared(entry.id);
 			if (own) own.fromThread = rootId;
@@ -409,7 +577,6 @@ function copyToChat(
 			return { ...(frame as Wire.Removed), ids };
 		}
 		case "chat:state":
-			if (!(frame as Wire.State).busy) managed.answering = undefined;
 			return undefined;
 		case "chat:reactions": {
 			// The message is one object in both transcripts: Chat saves and shows its reactions too.
@@ -558,7 +725,18 @@ export function bindTopLevel(
 					if (!notes.length) return undefined;
 					state.notes = [];
 					state.given = currentEntryId ? { entryId: currentEntryId, notes } : undefined;
+					state.taken = notes;
 					return threadNotesContext(notes);
+				});
+			},
+			returnNotes() {
+				return inSessionQueue(state, async () => {
+					let taken = state.taken;
+					state.taken = undefined;
+					if (!taken?.length) return;
+					// Back where the next turn takes them, and not given again by a Retry as well.
+					state.notes = [...taken, ...state.notes];
+					state.given = undefined;
 				});
 			},
 			async finishTurn(requestEntryId, turnEntries) {
@@ -646,6 +824,7 @@ function buildThreadRoom(
 		decide: topContext.decide,
 		auth: topContext.auth,
 		claimantSessionId: topContext.claimantSessionId,
+		...(topContext.person ? { person: topContext.person } : {}),
 		repository: topContext.repository,
 		plannerNotAttached: topContext.plannerNotAttached,
 		aiAccount: topContext.aiAccount,
@@ -653,6 +832,12 @@ function buildThreadRoom(
 		// A reply in a thread is the document's conversation too: alone, it goes to the Planner.
 		people: topContext.people,
 		steers: topContext.steers,
+		// A thread's turn runs on its own payer's accounts, and takes no one else's message mid-run.
+		perPerson: topContext.perPerson,
+		...(topContext.plannerRefusal ? { plannerRefusal: topContext.plannerRefusal } : {}),
+		// A thread's waiting message is its sender's request as much as one in Chat is.
+		writes: topContext.writes,
+		signedIn: topContext.signedIn,
 		activeOwner: topContext.activeOwner,
 		openPlannerSession: topContext.openPlannerSession,
 		modelChoice: topContext.modelChoice,
@@ -671,6 +856,7 @@ function buildThreadRoom(
 			await saveThreadRecord(topContext, managed, override, next?.().entries);
 		},
 		threadRoot: managed.record.rootId,
+		...(topContext.tellAccount ? { tellAccount: topContext.tellAccount } : {}),
 		tellChat: tellChat(topContext, managed, override),
 		threadAsked: ids => {
 			let asked = new Set(managed.record.askedQuestions ?? []);
@@ -878,6 +1064,7 @@ export async function openThread(
 		root: result.root,
 		forkedAt: managed?.record.forkedAt ?? nowSeconds(),
 		entries: managed ? managed.chat.entries.map(Chat.publicEntry) : [],
+		yours: managed ? Chat.yoursOf(managed.chat, ws) : [],
 		...(managed ? { seq: snapshotSeq(managed.chat) } : {}),
 		busy: managed?.chat.busy ?? false,
 		...(managed?.chat.turn ? { turn: managed.chat.turn } : {}),
@@ -917,16 +1104,142 @@ export async function retryMessage(
 		fail(ws, msg.rid, "thread was not found");
 		return;
 	}
-	// The answer streams into Chat again, as the failed one did.
-	let answering = managed.copied.has(msg.message) && !managed.chat.busy;
-	if (answering) managed.answering = msg.message;
+	// Not before what the thread's restore made of a turn a restart left running is saved: until
+	// then, storage says its message's turn runs, and that message keeps its row. Its client asks again.
+	if (!await repairedOrRefused(boundTop, managed, ws, msg.rid, override)) return;
+	// The answer streams into Chat again, as the failed one did: its turn answers a copied message.
 	await Chat.retry(buildThreadRoom(boundTop, managed, override), ws, msg);
-	if (answering && !managed.chat.busy && managed.answering === msg.message) {
-		managed.answering = undefined;
+}
+
+/**
+ * Loads the document's threads, which starts the messages any of them kept waiting in line, as a
+ * starting process does for every document with one.
+ */
+export async function loadLines(
+	topContext: Chat.Room,
+	override?: ThreadPersistence,
+): Promise<void> {
+	await ensureLoaded(bindTopLevel(topContext, override), override);
+}
+
+/**
+ * Ends the messages that wait for the document's machine (`Chat.endWaitingForMachine`), in its Chat
+ * and in each of its threads, its threads loaded first. Answers how many ended.
+ */
+export async function endWaitingForMachine(
+	topContext: Chat.Room,
+	why: (handle: string) => ClassifiedReason,
+	ends?: (entry: Wire.Entry) => boolean,
+	override?: ThreadPersistence,
+): Promise<number> {
+	let boundTop = bindTopLevel(topContext, override);
+	let state = await ensureLoaded(boundTop, override);
+	let ended = await Chat.endWaitingForMachine(boundTop, why, ends);
+	for (let managed of state.threads.values()) {
+		if (managed.chat.queue.length === 0) continue;
+		if (!await saveRepair(boundTop, managed, override)) continue;
+		ended += await Chat.endWaitingForMachine(
+			buildThreadRoom(boundTop, managed, override),
+			why,
+			ends,
+		);
+	}
+	return ended;
+}
+
+/**
+ * Starts the lines of a document's Chat and its threads, as each stands (`Chat.resume`): its
+ * threads loaded first.
+ */
+export async function resumeLines(topContext: Chat.Room, override?: ThreadPersistence) {
+	let boundTop = bindTopLevel(topContext, override);
+	let state = await ensureLoaded(boundTop, override);
+	Chat.resume(boundTop);
+	for (let managed of state.threads.values()) {
+		if (!managed.chat.queue.length) continue;
+		// Not before what its restore made of a turn a restart left running is saved.
+		if (!await saveRepair(boundTop, managed, override)) continue;
+		Chat.resume(buildThreadRoom(boundTop, managed, override));
 	}
 }
 
+export function waitingMessage(topChat: Chat.Chat) {
+	for (let thread of channelState(topChat).threads.values()) {
+		if (thread.chat.queue[0]) return thread.chat.queue[0];
+	}
+	return undefined;
+}
+
+/**
+ * Route a change to one's own message waiting in line (`chat:edit-queued`, `chat:cancel-queued`)
+ * to the Chat it waits in: the top-level Chat, or the thread `thread` names.
+ */
+export async function changeQueued(
+	topContext: Chat.Room,
+	ws: Socket,
+	msg: Request<Wire.EditQueued> | Request<Wire.CancelQueued>,
+	override?: ThreadPersistence,
+): Promise<void> {
+	let boundTop = bindTopLevel(topContext, override);
+	let thread = (msg as { thread?: unknown }).thread;
+	if (thread === undefined) return Chat.editQueued(boundTop, ws, msg);
+	if (typeof thread !== "string" || !thread || thread.length > 128) {
+		return fail(ws, msg.rid, "invalid thread root id");
+	}
+	let state = await ensureLoaded(boundTop, override);
+	let managed = state.threads.get(thread);
+	if (!managed) return fail(ws, msg.rid, "thread was not found");
+	if (!await repairedOrRefused(boundTop, managed, ws, msg.rid, override)) return;
+	return Chat.editQueued(buildThreadRoom(boundTop, managed, override), ws, msg);
+}
+
 /** Route `chat:send` to either top-level Chat or a forked thread, handling `alsoToChat`. */
+/**
+ * Whether `requestId` already names a message in another of the document's transcripts than
+ * `thread` (Chat's is ""). Who sent each message is kept for the whole document by its id
+ * (`Chat.sendersOf`), so no message takes an id another transcript has; a thread message's copy in
+ * Chat is that same message.
+ */
+function takenElsewhere(
+	top: Chat.Chat,
+	state: ChannelThreads,
+	thread: string,
+	requestId: unknown,
+): boolean {
+	if (typeof requestId !== "string") return false;
+	let sent = state.sending.get(requestId);
+	if (sent !== undefined && sent.thread !== thread) return true;
+	if (thread && top.entries.some(entry => entry.id === requestId && entry.fromThread !== thread)) {
+		return true;
+	}
+	for (let [root, managed] of state.threads) {
+		if (root !== thread && managed.chat.entries.some(entry => entry.id === requestId)) return true;
+	}
+	return false;
+}
+
+/**
+ * Sends to `thread`'s transcript (Chat's is "") under `requestId`, which no other transcript's send
+ * can take until the sends to this one under it end: by then its message is in its transcript, or
+ * was refused. Called right after `takenElsewhere`, with nothing awaited between them.
+ */
+async function sendClaimed(
+	state: ChannelThreads,
+	thread: string,
+	requestId: unknown,
+	send: () => Promise<void>,
+): Promise<void> {
+	if (typeof requestId !== "string") return await send();
+	let claim = state.sending.get(requestId) ?? { thread, sends: 0 };
+	claim.sends++;
+	state.sending.set(requestId, claim);
+	try {
+		await send();
+	} finally {
+		if (--claim.sends === 0) state.sending.delete(requestId);
+	}
+}
+
 export async function sendMessage(
 	topContext: Chat.Room,
 	ws: Socket,
@@ -934,9 +1247,14 @@ export async function sendMessage(
 	override?: ThreadPersistence,
 ): Promise<void> {
 	let boundTop = bindTopLevel(topContext, override);
+	let requestId = (msg as { requestId?: unknown }).requestId;
 	if (msg.thread === undefined) {
-		await ensureLoaded(boundTop, override);
-		await Chat.send(boundTop, ws, msg);
+		let state = await ensureLoaded(boundTop, override);
+		if (takenElsewhere(boundTop.chat, state, "", requestId)) {
+			fail(ws, msg.rid, "chat request id conflicts with existing state");
+			return;
+		}
+		await sendClaimed(state, "", requestId, () => Chat.send(boundTop, ws, msg));
 		return;
 	}
 	if (typeof msg.thread !== "string" || !msg.thread || msg.thread.length > 128) {
@@ -960,16 +1278,24 @@ export async function sendMessage(
 		fail(ws, msg.rid, "thread root message was not found");
 		return;
 	}
-	let requestId = (msg as { requestId?: unknown }).requestId;
+	// Before its id is checked and claimed, which nothing may come between, as another transcript
+	// could take the id meanwhile.
+	if (!await repairedOrRefused(boundTop, managed, ws, msg.rid, override)) return;
+	if (takenElsewhere(boundTop.chat, state, msg.thread, requestId)) {
+		fail(ws, msg.rid, "chat request id conflicts with existing state");
+		return;
+	}
 	let also = msg.alsoToChat === true && typeof requestId === "string"
 		&& !managed.copied.has(requestId);
 	if (also) managed.copyNext.add(requestId as string);
 	let tRoom = buildThreadRoom(boundTop, managed, override);
-	try {
-		await Chat.send(tRoom, ws, msg);
-	} finally {
-		if (also) managed.copyNext.delete(requestId as string);
-	}
+	await sendClaimed(state, msg.thread, requestId, async () => {
+		try {
+			await Chat.send(tRoom, ws, msg);
+		} finally {
+			if (also) managed.copyNext.delete(requestId as string);
+		}
+	});
 	let copy = also
 		? boundTop.chat.entries.find(entry => entry.id === requestId && entry.fromThread === msg.thread)
 		: undefined;
@@ -1020,5 +1346,10 @@ export async function threadRoomFor(
 	let boundTop = bindTopLevel(topContext, override);
 	let state = await ensureLoaded(boundTop, override);
 	let { managed } = await ensureThreadForRoot(boundTop, state, rootId, handle, create, override);
+	// Nothing is done in a thread before what its restore made of a turn a restart left running is
+	// saved: one that can't be yet fails as a passing error, which its caller says as such.
+	if (managed && !await saveRepair(boundTop, managed, override)) {
+		throw new Error("Chopin couldn't save this thread after its restart yet.");
+	}
 	return managed && buildThreadRoom(boundTop, managed, override);
 }

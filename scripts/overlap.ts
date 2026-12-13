@@ -226,7 +226,9 @@ export async function handOver(
 		await Bun.sleep(timing.settleMs);
 		let samples = await probe.stop();
 		let cut = (await slots.log(from)).split("\n").filter(line =>
-			/readiness check|cut finished|closing .* without an answer/.test(line)
+			/readiness check|cut finished|closing .* without an answer|experiment_sweep_drain_ms=/.test(
+				line,
+			)
 		);
 		return { from, to, exit, report: measureHandover(samples, releasedAt), cut };
 	} finally {
@@ -387,7 +389,6 @@ export function composeSlots(options: Options, extraFiles: string[] = []): {
 				if (result.code !== 0) throw new Error(`could not start chopin-${slot}:\n${result.out}`);
 			},
 			stop: async slot => {
-				// Uses the service's stop_grace_period, which the file sets to 30 s.
 				let result = await command("stop", `chopin-${slot}`);
 				if (result.code !== 0) throw new Error(`could not stop chopin-${slot}:\n${result.out}`);
 				let inspected = await run("docker", [
@@ -452,7 +453,7 @@ function serverEnvironment(options: Options, port: number): Record<string, strin
 		AGENT: "off",
 		BACKGROUND_JOBS: "off",
 		HANDOVER: "wait",
-		HANDOVER_UNREADY_MS: "300",
+		HANDOVER_UNREADY_MS: "150",
 		JEV_API_KEY: "overlap-run-only",
 		APP_ORIGIN: `http://127.0.0.1:${options.port}`,
 		DATABASE_URL: options.database!,

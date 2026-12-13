@@ -41,7 +41,8 @@ async function* answering(prompt: string): AsyncGenerator<never> {
 
 /** A room whose Planner answers each prompt as `parts` does, and whose frames are kept. */
 async function world(parts: Parts = answering, destroy: () => Promise<void> = async () => {}) {
-	let { auth, storage, channel, logins } = await linkAuth();
+	let { auth, storage, channel, logins, signIn } = await linkAuth();
+	await signIn("ana", "bo", "cy");
 	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
 	let broadcasts: Wire.Outgoing[] = [];
 	let publisher = {
@@ -139,7 +140,7 @@ async function world(parts: Parts = answering, destroy: () => Promise<void> = as
 			emoji,
 			on: true,
 		});
-	return { broadcasts, context, plan, prompts, react, reactInChatAs, send, socket, storage };
+	return { broadcasts, context, lease, plan, prompts, react, reactInChatAs, send, socket, storage };
 }
 
 function plannerRoot(w: Awaited<ReturnType<typeof world>>, id = "planner-root") {
@@ -294,6 +295,32 @@ test("❓ on the Planner's reply in a thread is answered in that thread, by its 
 			&& frame.frame.entry.id === reply.id
 		),
 	).toBe(true);
+});
+
+test("a reaction's answer in a thread stays out of Chat while a message also sent to Chat waits behind it, whose own answer goes there", async () => {
+	let reading = Promise.withResolvers<void>();
+	let held = false;
+	let w = await world(async function*(prompt) {
+		if (prompt.includes("reacted")) {
+			held = true;
+			await reading.promise;
+		}
+		yield* answering(prompt);
+	});
+	let ana = w.socket("ana");
+	let root = await w.send(ana.ws, "Root: use expand-only tables.");
+	await w.send(ana.ws, "@chopin which index?", { thread: root });
+	let thread = w.plan.chat.childChats!.get(root)!;
+	await until(() => agents(thread).length === 1 && !thread.busy);
+	await w.react(ana.ws, root, agents(thread)[0]!.id, "\u2753");
+	await until(() => held && thread.busy);
+	await w.send(ana.ws, "@chopin and the other one?", { thread: root, alsoToChat: true });
+	reading.resolve();
+	await until(() => agents(thread).length === 3 && !thread.busy);
+	let [, reaction, other] = agents(thread);
+	let inChat = new Set(w.plan.chat.entries.map(entry => entry.id));
+	expect(inChat.has(reaction!.id)).toBe(false);
+	expect(inChat.has(other!.id)).toBe(true);
 });
 
 test("❓ on a Planner's root in its thread is answered in the thread, started for it if nobody had", async () => {
@@ -462,6 +489,90 @@ test("❓ on a Chat message whose thread exists adds the answer to that thread",
 	expect(stored[0]!.forkedAt).toBe(forkedAt);
 });
 
+/** A clock whose timers run only when the test runs them (`tick`). */
+function steppedClock() {
+	let timers = new Map<number, () => void>();
+	let last = 0;
+	return {
+		now: () => Date.now(),
+		set(callback: () => void) {
+			timers.set(++last, callback);
+			return last;
+		},
+		clear(timer: unknown) {
+			timers.delete(timer as number);
+		},
+		/** Runs every timer set so far. */
+		tick() {
+			let due = [...timers.values()];
+			timers.clear();
+			for (let run of due) run();
+		},
+	};
+}
+
+test("❓ on a Chat message whose thread a restart cut a reply in is answered there only once the thread's repair is saved", async () => {
+	let w = await world();
+	let ana = w.socket("ana");
+	let root = plannerRoot(w);
+	await w.send(ana.ws, "Which router?", { thread: root });
+	await w.context.persist();
+	// The next process finds the thread's message still marked running: a restart cut its reply.
+	let record = (await w.storage.chatThreads.listThreads(w.context.room))[0]!;
+	record.entries = record.entries.map(entry =>
+		entry.text === "Which router?"
+			? { ...entry, turnRunning: new Date().toISOString() } as never
+			: entry
+	);
+	await w.storage.chatThreads.putThread(w.lease, record);
+	let failing = true;
+	let failures = 0;
+	let put = w.storage.chatThreads.putThread.bind(w.storage.chatThreads);
+	w.storage.chatThreads.putThread = async (...args) => {
+		if (failing) {
+			failures++;
+			throw new Error("the thread transcript could not be saved");
+		}
+		return put(...args);
+	};
+	let clock = steppedClock();
+	let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, []);
+	fresh.reactions = createResponder({ clock, delayMs: 1 });
+	cleanups.push(() => Chat.close(fresh));
+	let reopened = Threads.bindTopLevel({ ...w.context, chat: fresh });
+	await Threads.loadLines(reopened);
+	let thread = fresh.childChats!.get(root)!;
+	let asked = w.prompts.length;
+	let ask = (who: string) =>
+		reactInChat(reopened, w.socket(who).ws, {
+			kind: "chat:react",
+			rid: crypto.randomUUID(),
+			ts: 0,
+			id: root,
+			emoji: "\u2753",
+			on: true,
+		});
+
+	let tried = failures;
+	await ask("ana");
+	// Its answer is tried, and the thread's repair can't be saved yet: nothing runs.
+	await until(() => {
+		clock.tick();
+		return failures > tried;
+	});
+	expect(w.prompts).toHaveLength(asked);
+	expect(agents(thread)).toEqual([]);
+
+	failing = false;
+	await ask("bo");
+	await until(() => {
+		clock.tick();
+		return agents(thread).length === 1 && !thread.busy;
+	});
+	expect(w.prompts).toHaveLength(asked + 1);
+	expect(sessionContextOf(w.prompts.at(-1)!.prompt).turn).toContain('from "bo"');
+});
+
 test("a Chat reaction nobody may have answered starts no thread", async () => {
 	let w = await world();
 	let ana = w.socket("ana");
@@ -486,7 +597,10 @@ for (let initiative of [true, false]) {
 		let root = plannerRoot(w);
 		let asked = w.prompts.length;
 		w.context.initiativeAuthorize = async () => initiative;
-		w.context.plannerNotAttached = async () => "chopin's machine is away.";
+		w.context.plannerNotAttached = async () => ({
+			reason: "no-machine",
+			message: "chopin's machine is away.",
+		});
 		let before = w.broadcasts.length;
 
 		await w.reactInChatAs(ana.ws, root, "\u2753");

@@ -1,4 +1,5 @@
 import { missing } from "../errors";
+import { recordedAuthors } from "../version-authors";
 
 import type {
 	DocumentVersion,
@@ -9,9 +10,20 @@ import type {
 } from "../model";
 import type { DocumentVersionStore } from "../port";
 
-type Row = Omit<StoredDocumentVersion, "authorLogin" | "authorAvatarUrl" | "summary"> & {
-	summary?: { text: string; sourceHash: string };
-};
+type Row =
+	& Omit<StoredDocumentVersion, "authorLogin" | "authorAvatarUrl" | "authors" | "summary">
+	& {
+		authorIds: string[];
+		summary?: { text: string; sourceHash: string };
+	};
+
+/** Sessions by the document's revision, newest first, as PostgreSQL orders them. */
+function newestFirst(rows: Row[]): Row[] {
+	return rows.toSorted((a, b) =>
+		b.revision - a.revision || b.updatedAt.getTime() - a.updatedAt.getTime()
+		|| (a.id < b.id ? 1 : a.id > b.id ? -1 : 0)
+	);
+}
 
 export class MemoryDocumentVersionStore implements DocumentVersionStore {
 	#versions = new Map<string, Row[]>();
@@ -22,13 +34,19 @@ export class MemoryDocumentVersionStore implements DocumentVersionStore {
 		},
 	) {}
 	#public(row: Row): DocumentVersion {
-		let { source: _source, summary, ...value } = row;
+		let { source: _source, summary, authorIds, ...value } = row;
 		let author = row.authorId ? this.options.user(row.authorId) : undefined;
 		return {
 			...value,
 			...(summary?.sourceHash === row.sourceHash ? { summary: summary.text } : {}),
 			...(author?.login ? { authorLogin: author.login } : {}),
 			...(author?.avatarUrl ? { authorAvatarUrl: author.avatarUrl } : {}),
+			authors: authorIds.flatMap(id => {
+				let user = this.options.user(id);
+				return user
+					? [{ id, login: user.login, ...(user.avatarUrl ? { avatarUrl: user.avatarUrl } : {}) }]
+					: [];
+			}),
 			startedAt: new Date(row.startedAt),
 			updatedAt: new Date(row.updatedAt),
 		};
@@ -37,41 +55,64 @@ export class MemoryDocumentVersionStore implements DocumentVersionStore {
 		if (!this.options.channelExists(input.channelId)) {
 			throw missing(`channel ${input.channelId} does not exist`);
 		}
-		if (input.authorId && !this.options.user(input.authorId)) {
-			throw missing(`user ${input.authorId} does not exist`);
+		let authors = recordedAuthors(input);
+		for (let id of authors) {
+			if (!this.options.user(id)) throw missing(`user ${id} does not exist`);
 		}
 		let rows = this.#versions.get(input.channelId) ?? [];
-		let latest = rows.at(-1);
-		if (latest?.sourceHash === input.sourceHash) return undefined;
+		let latest = newestFirst(rows)[0];
+		if (latest && latest.revision > input.revision) return undefined;
+		let now = input.now.getTime();
 		let continued = latest
 				&& !input.newSession
-				&& latest.authorId === input.authorId
-				&& input.now.getTime() - latest.updatedAt.getTime() <= input.idleMs
+				&& (latest.authorId === undefined) === (authors.length === 0)
+				&& now - latest.updatedAt.getTime() <= input.idleMs
+				&& (input.spanMs === undefined || now - latest.startedAt.getTime() < input.spanMs)
 			? latest
 			: undefined;
+		if (latest?.sourceHash === input.sourceHash) {
+			let moved: Row = {
+				...latest,
+				revision: Math.max(latest.revision, input.revision),
+				...(continued
+					? {
+						authorIds: [...new Set([...latest.authorIds, ...authors])],
+						updatedAt: new Date(Math.max(latest.updatedAt.getTime(), now)),
+					}
+					: {}),
+			};
+			this.#versions.set(input.channelId, rows.map(item => item === latest ? moved : item));
+			return undefined;
+		}
+		let startedAt = input.startedAt && input.startedAt < input.now ? input.startedAt : input.now;
 		let row: Row = continued
 			? {
 				...continued,
+				authorIds: [...new Set([...continued.authorIds, ...authors])],
 				revision: input.revision,
 				source: input.source,
 				sourceHash: input.sourceHash,
-				updatedAt: new Date(Math.max(continued.updatedAt.getTime(), input.now.getTime())),
+				updatedAt: new Date(Math.max(continued.updatedAt.getTime(), now)),
 			}
 			: {
 				id: crypto.randomUUID(),
 				channelId: input.channelId,
-				...(input.authorId ? { authorId: input.authorId } : {}),
+				...(authors[0] ? { authorId: authors[0] } : {}),
+				authorIds: authors,
 				revision: input.revision,
 				source: input.source,
 				sourceHash: input.sourceHash,
-				startedAt: new Date(input.now),
+				startedAt: new Date(startedAt),
 				updatedAt: new Date(input.now),
 			};
-		this.#versions.set(input.channelId, continued ? [...rows.slice(0, -1), row] : [...rows, row]);
+		this.#versions.set(
+			input.channelId,
+			continued ? rows.map(item => item === continued ? row : item) : [...rows, row],
+		);
 		return this.#public(row);
 	}
 	async list(channelId: string, limit: number) {
-		return (this.#versions.get(channelId) ?? []).slice(-limit).toReversed().map(row =>
+		return newestFirst(this.#versions.get(channelId) ?? []).slice(0, limit).map(row =>
 			this.#public(row)
 		);
 	}
@@ -80,9 +121,9 @@ export class MemoryDocumentVersionStore implements DocumentVersionStore {
 		return row && { ...this.#public(row), source: row.source };
 	}
 	async previous(channelId: string, id: string) {
-		let rows = this.#versions.get(channelId) ?? [];
+		let rows = newestFirst(this.#versions.get(channelId) ?? []);
 		let index = rows.findIndex(item => item.id === id);
-		let row = index > 0 ? rows[index - 1] : undefined;
+		let row = index >= 0 ? rows[index + 1] : undefined;
 		return row && { ...this.#public(row), source: row.source };
 	}
 	async summarize(input: SummarizeDocumentVersion) {

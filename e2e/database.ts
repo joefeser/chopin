@@ -2,14 +2,19 @@ import { createHash } from "node:crypto";
 import { SQL } from "bun";
 import { e2ePort } from "./ports";
 import { ulid, withDocumentTitle } from "../packages/dialect/src/index";
-import { storedDocument, storedLegacyCallout } from "../apps/server/src/testing/plan";
+import { restoreProjected } from "../apps/server/src/plan/room";
+import {
+	storedDocument,
+	storedLegacyCallout,
+	storedScattered,
+} from "../apps/server/src/testing/plan";
 
 import type { SeedState } from "../apps/server/src/testing/plan";
 
 const DEFAULT_DATABASES: Record<number, string> = {
-	[e2ePort(8788)]: "postgresql://chopin:chopin@127.0.0.1:5433/chopin?sslmode=disable",
-	[e2ePort(8789)]: "postgresql://chopin:chopin@127.0.0.1:5434/chopin?sslmode=disable",
-	[e2ePort(8792)]: "postgresql://chopin:chopin@127.0.0.1:5435/chopin?sslmode=disable",
+	[e2ePort("plain")]: "postgresql://chopin:chopin@127.0.0.1:5433/chopin?sslmode=disable",
+	[e2ePort("fixtures")]: "postgresql://chopin:chopin@127.0.0.1:5434/chopin?sslmode=disable",
+	[e2ePort("harness")]: "postgresql://chopin:chopin@127.0.0.1:5435/chopin?sslmode=disable",
 };
 
 export function testChannelSlug(id: string): string {
@@ -20,6 +25,31 @@ export function testChannelPath(id: string): string {
 	return `/documents/octo-org/score/${testChannelSlug(id)}`;
 }
 
+/** Where a test channel of `repository` opens. */
+export function documentPath(repository: TestRepository, id: string): string {
+	return `/documents/${repository.owner}/${repository.name}/${testChannelSlug(id)}`;
+}
+
+/**
+ * A project this test has to itself, unlike octo-org/score, which every test shares: a private
+ * repository the fake GitHub shows only to the handles `writer` and `reader` make, beside what
+ * everyone sees (e2e/github.ts).
+ * A test that reads or counts a whole project's documents uses one, so another test, or another run
+ * of the same one, never changes what it counts.
+ */
+export function ownProject(): {
+	repository: TestRepository;
+	writer: (name: string) => string;
+	reader: (name: string) => string;
+} {
+	let key = crypto.randomUUID().slice(0, 8);
+	return {
+		repository: { id: `R_own-${key}`, owner: "octo-org", name: `own-${key}` },
+		writer: name => `own-${key}-${name}`,
+		reader: name => `own-${key}-reader-${name}`,
+	};
+}
+
 let ownDatabases = new Map<number, string>();
 
 /** Points the helpers here at the database of a server a test file starts itself. */
@@ -27,15 +57,16 @@ export function registerTestDatabase(port: number, databaseUrl: string): void {
 	ownDatabases.set(port, databaseUrl);
 }
 
-function url(port: number): string {
+/** The database of the server on `port`. */
+export function databaseUrl(port: number): string {
 	let own = ownDatabases.get(port);
 	if (own) return own;
-	let index = port === e2ePort(8792) ? 2 : port === e2ePort(8789) ? 1 : 0;
+	let index = port === e2ePort("harness") ? 2 : port === e2ePort("fixtures") ? 1 : 0;
 	return process.env[`E2E_DATABASE_URL_${index}`] || DEFAULT_DATABASES[port]!;
 }
 
 async function sql<T>(port: number, action: (database: SQL) => Promise<T>): Promise<T> {
-	let database = new SQL(url(port));
+	let database = new SQL(databaseUrl(port));
 	try {
 		return await action(database);
 	} finally {
@@ -111,7 +142,13 @@ export async function seedChildChannel(
 	source: string,
 	state: SeedState = {},
 ): Promise<{ id: string; path: string; slug: string }> {
-	await createChannel(port, id);
+	// A child is in its parent's repository.
+	let [repository] = await sql(port, database =>
+		database<TestRepository[]>`
+			SELECT repository_id AS id, repository_owner AS owner, repository_name AS name
+			FROM channels WHERE id = ${parentId}
+		`);
+	await createChannel(port, id, repository);
 	let slug = `child-${id.slice(0, 8)}`;
 	await sql(port, async database => {
 		await database.begin(async transaction => {
@@ -201,6 +238,28 @@ export async function seedChannel(
 	return seed(port, id, source, state, storedDocument);
 }
 
+/**
+ * A session of Chopin's in the document's history, holding `source`, that ended `minutes` ago:
+ * long enough before, people's next edits start a session of their own.
+ */
+export async function seedEarlierVersion(
+	port: number,
+	id: string,
+	source: string,
+	minutes: number,
+): Promise<void> {
+	let at = new Date(Date.now() - minutes * 60_000);
+	await sql(port, database =>
+		database`
+			INSERT INTO document_versions (
+				id, channel_id, revision, source, source_hash, started_at, updated_at
+			) VALUES (
+				${crypto.randomUUID()}, ${id}, 0, ${source},
+				${`sha256:${createHash("sha256").update(source).digest("hex")}`}, ${at}, ${at}
+			)
+		`);
+}
+
 /** Store an image as this channel's own upload, as `upload_image` would, by an e2e account. */
 export async function seedChannelImage(
 	port: number,
@@ -245,6 +304,11 @@ export async function seedChannelDescription(
 	});
 }
 
+/** Seed the channel with a paragraph that reads `kept`, each letter its own item (`storedScattered`). */
+export async function seedScatteredChannel(port: number, id: string, kept: string): Promise<void> {
+	return seed(port, id, "", {}, () => storedScattered(kept));
+}
+
 export async function seedLegacyCalloutChannel(
 	port: number,
 	id: string,
@@ -273,6 +337,7 @@ async function seed(
 		...(state.builds ? { builds: state.builds } : {}),
 		...(state.execution ? { execution: state.execution } : {}),
 		...(state.lifecycle ? { lifecycle: state.lifecycle } : {}),
+		...(state.planState ? { planState: state.planState } : {}),
 	};
 	await sql(port, async database => {
 		await database`
@@ -297,13 +362,44 @@ export async function readPlannerOwner(port: number, id: string): Promise<string
 	});
 }
 
+/**
+ * The document as storage holds it: its checkpoint and every update after it, as an opening
+ * restores it. A document being edited is checkpointed only once edits pause, so the checkpoint
+ * alone can be behind what was acknowledged.
+ */
 export async function readSource(port: number, id: string): Promise<string> {
-	return sql(port, async database => {
-		let [row] = await database<{ source: string }[]>`
-			SELECT source FROM channel_snapshots WHERE channel_id = ${id}
+	// One statement, so a checkpoint written meanwhile can't take updates out from under it.
+	let row = await sql(port, async database => {
+		let [row] = await database<
+			{ epoch: string; source: string; document: Uint8Array; updates: string }[]
+		>`
+			SELECT s.epoch, s.source, s.document, (
+				SELECT coalesce(
+					json_agg(json_build_object('epoch', u.epoch, 'update', encode(u.update, 'base64'))
+						ORDER BY u.sequence),
+					'[]'
+				)::text
+				FROM channel_updates u
+				WHERE u.channel_id = s.channel_id AND u.sequence > s.through_sequence
+			) AS updates
+			FROM channel_snapshots s WHERE s.channel_id = ${id}
 		`;
-		return row?.source ?? "";
+		return row;
 	});
+	if (!row) return "";
+	let updates = JSON.parse(row.updates) as Array<{ epoch: string; update: string }>;
+	if (updates.length === 0) return row.source;
+	let restored = await restoreProjected(
+		row.epoch,
+		new Uint8Array(row.document),
+		row.source,
+		updates.map(item => ({
+			epoch: item.epoch,
+			update: new Uint8Array(Buffer.from(item.update, "base64")),
+		})),
+	);
+	restored.document.doc.destroy();
+	return restored.source;
 }
 
 function researchAnswerFixture(question: string) {

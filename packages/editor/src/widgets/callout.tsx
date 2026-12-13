@@ -7,7 +7,7 @@
  * callouts already carry an id, so nothing here needs the server.
  */
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
 	CheckIcon,
@@ -23,30 +23,30 @@ import { useCellValue } from "@mdxeditor/gurx";
 import * as Select from "@radix-ui/react-select";
 import {
 	$getNodeByKey,
-	$getRoot,
 	$getSelection,
 	$getState,
-	$isElementNode,
 	$isRangeSelection,
+	$setSelection,
+	COMMAND_PRIORITY_EDITOR,
 	setDOMUnmanaged,
 } from "lexical";
 import { $isCalloutNode, CALLOUT_TYPES, calloutFoldState, limits } from "@chopin/dialect";
 
-import { foldOf } from "./callout-fold";
+import { useElements, useNodeList } from "../node-list";
+import { CLOSE_CALLOUT_COMMAND, foldOf } from "./callout-fold";
+import { pastePlainTitle, plainTitle } from "./plain-title";
 import { registerCalloutNormalization } from "./callout-shape";
 
 import type { CalloutType } from "@chopin/dialect";
 import type { IconSize } from "@chopin/icons";
-import type { ElementNode, LexicalEditor } from "lexical";
+import type { LexicalEditor, LexicalNode, NodeKey } from "lexical";
 
 type Callout = {
 	key: string;
 	type: CalloutType;
 	title: string;
-	fold: number;
+	fold: number | null;
 	blocks: number;
-	/** Index of the body block holding the caret, when it is inside this callout. */
-	caret?: number;
 };
 
 const LABELS: Record<CalloutType, string> = {
@@ -73,100 +73,39 @@ function TypeIcon({ type, size = 14 }: { type: CalloutType; size?: IconSize }) {
 	}
 }
 
-function collect(editor: LexicalEditor): Callout[] {
-	let out: Callout[] = [];
-
-	editor.getEditorState().read(() => {
-		let selection = $getSelection();
-		let anchor = $isRangeSelection(selection) ? selection.anchor.getNode() : undefined;
-		let walk = (node: ElementNode) => {
-			for (let child of node.getChildren()) {
-				if ($isCalloutNode(child)) {
-					let fold = $getState(child, calloutFoldState);
-					let caret: number | undefined;
-					if (fold && anchor) {
-						let block = anchor.getParents().find(parent => parent.getParent()?.is(child))
-							?? (anchor.getParent()?.is(child) ? anchor : undefined);
-						if (block) caret = block.getIndexWithinParent();
-					}
-					out.push({
-						key: child.getKey(),
-						type: child.getCalloutType(),
-						title: child.getTitle(),
-						fold,
-						blocks: child.getChildrenSize(),
-						...(caret === undefined ? {} : { caret }),
-					});
-				}
-				if ($isElementNode(child)) walk(child);
-			}
-		};
-		walk($getRoot());
-	});
-
-	return out;
-}
-
-type TitleSelection = { anchor: number; focus: number };
-
-function titleSelection(element: HTMLElement): TitleSelection | undefined {
-	let selection = window.getSelection();
-	if (!selection?.anchorNode || !selection.focusNode) return;
-	if (!element.contains(selection.anchorNode) || !element.contains(selection.focusNode)) return;
-
-	let offset = (node: Node, at: number) => {
-		let range = document.createRange();
-		range.selectNodeContents(element);
-		range.setEnd(node, at);
-		return range.toString().length;
-	};
+function $callout(node: LexicalNode): Callout | undefined {
+	if (!$isCalloutNode(node)) return undefined;
 	return {
-		anchor: offset(selection.anchorNode, selection.anchorOffset),
-		focus: offset(selection.focusNode, selection.focusOffset),
+		key: node.getKey(),
+		type: node.getCalloutType(),
+		title: node.getTitle(),
+		fold: $getState(node, calloutFoldState),
+		blocks: node.getChildrenSize(),
 	};
 }
 
-function restoreTitleSelection(element: HTMLElement, saved?: TitleSelection) {
-	if (!saved) return;
-	let text = element.firstChild ?? element.appendChild(document.createTextNode(""));
-	let length = text.textContent?.length ?? 0;
-	window.getSelection()?.setBaseAndExtent(
-		text,
-		Math.min(saved.anchor, length),
-		text,
-		Math.min(saved.focus, length),
-	);
-}
+const NO_CARETS: ReadonlyMap<NodeKey, number> = new Map();
 
-function plainTitle(element: HTMLElement): string {
-	let raw = element.textContent ?? "";
-	let title = raw.replace(/[\r\n]+/g, " ").slice(0, limits.MAX_CALLOUT_TITLE);
-	if (raw === title && element.childElementCount === 0) return title;
-
-	let selection = titleSelection(element);
-	element.textContent = title;
-	restoreTitleSelection(element, selection);
-	return title;
-}
-
-function pastePlainTitle(element: HTMLElement, value: string): string {
-	let selection = window.getSelection();
-	let range = selection?.rangeCount ? selection.getRangeAt(0) : undefined;
-	if (!selection || !range || !element.contains(range.commonAncestorContainer)) {
-		element.append(value.replace(/[\r\n]+/g, " "));
-		return plainTitle(element);
+/**
+ * For each folding callout the caret is in, the index of the body block holding it. Read from the
+ * caret up, so it costs the depth of the caret, not the length of the document.
+ */
+function $carets(): ReadonlyMap<NodeKey, number> {
+	let selection = $getSelection();
+	if (!$isRangeSelection(selection)) return NO_CARETS;
+	let carets = new Map<NodeKey, number>();
+	for (let at: LexicalNode = selection.anchor.getNode(), parent = at.getParent(); parent;) {
+		if ($isCalloutNode(parent) && $getState(parent, calloutFoldState) !== null) {
+			carets.set(parent.getKey(), at.getIndexWithinParent());
+		}
+		at = parent;
+		parent = at.getParent();
 	}
+	return carets.size ? carets : NO_CARETS;
+}
 
-	let plain = value.replace(/[\r\n]+/g, " ");
-
-	range.deleteContents();
-	let pasted = document.createTextNode(plain);
-	range.insertNode(pasted);
-	range.setStart(pasted, plain.length);
-	range.collapse(true);
-	selection.removeAllRanges();
-	selection.addRange(range);
-	return plainTitle(element);
+function sameCarets(a: ReadonlyMap<NodeKey, number>, b: ReadonlyMap<NodeKey, number>): boolean {
+	return a.size === b.size && [...a].every(([key, index]) => b.get(key) === index);
 }
 
 function CalloutTitle(
@@ -202,7 +141,7 @@ function CalloutTitle(
 
 	useLayoutEffect(sync, [sync]);
 
-	let commit = (element: HTMLElement) => setTitle(plainTitle(element));
+	let commit = (element: HTMLElement) => setTitle(plainTitle(element, limits.MAX_CALLOUT_TITLE));
 
 	return (
 		<span
@@ -228,7 +167,15 @@ function CalloutTitle(
 			}}
 			onPaste={event => {
 				event.preventDefault();
-				setTitle(pastePlainTitle(event.currentTarget, event.clipboardData.getData("text/plain")));
+				// A paste can reach a locked title, which takes nothing: not even into what it shows.
+				if (disabledRef.current) return;
+				setTitle(
+					pastePlainTitle(
+						event.currentTarget,
+						event.clipboardData.getData("text/plain"),
+						limits.MAX_CALLOUT_TITLE,
+					),
+				);
 			}}
 			ref={elementRef}
 			role={disabled ? undefined : "textbox"}
@@ -238,7 +185,12 @@ function CalloutTitle(
 	);
 }
 
-function Heading(
+/**
+ * A callout's type picker and title. Rendered again only when its callout's value changes (the
+ * same object while it says the same thing, `node-list.ts`) or the document locks or unlocks: the
+ * picker is a whole Radix Select, whose list renders even while it is closed.
+ */
+const Heading = memo(function Heading(
 	{ callout, editor, disabled }: {
 		callout: Callout;
 		editor: LexicalEditor;
@@ -336,7 +288,7 @@ function Heading(
 			<CalloutTitle callout={callout} disabled={disabled} editor={editor} elementRef={title} />
 		</div>
 	);
-}
+});
 
 /**
  * Where a folded callout's disclosure renders: after the body, outside the slot Lexical
@@ -381,17 +333,22 @@ function FoldToggle(
 export function CalloutPlugin() {
 	let [editor] = useLexicalComposerContext();
 	let disabled = useCellValue(readOnly$);
-	let [callouts, setCallouts] = useState<Callout[]>([]);
+	let callouts = useNodeList(editor, $callout);
+	let elements = useElements(
+		editor,
+		useMemo(() => callouts.map(callout => callout.key), [callouts]),
+	);
+	let [carets, setCarets] = useState(NO_CARETS);
 	let [opened, setOpened] = useState<ReadonlySet<string>>(() => new Set());
 	let folds = new Map(callouts.map(callout => [
 		callout.key,
-		foldOf({ ...callout, opened: opened.has(callout.key) }),
+		foldOf({ ...callout, opened: opened.has(callout.key), caret: carets.get(callout.key) }),
 	]));
 
 	// Mirrored onto the callout's own element; Lexical leaves attributes it does not own alone.
 	useLayoutEffect(() => {
 		for (let callout of callouts) {
-			let element = editor.getElementByKey(callout.key);
+			let element = elements.get(callout.key);
 			if (!element) continue;
 			let fold = folds.get(callout.key) ?? "none";
 			let lead = fold === "none" ? undefined : String(callout.fold);
@@ -430,18 +387,40 @@ export function CalloutPlugin() {
 		);
 	});
 
-	let toggle = (key: string) =>
+	let toggle = (callout: Callout, open: boolean) => {
 		setOpened(previous => {
 			let next = new Set(previous);
-			if (next.has(key)) next.delete(key);
-			else next.add(key);
+			if (open) next.delete(callout.key);
+			else next.add(callout.key);
 			return next;
 		});
+		// A caret in the folded blocks holds them open, so folding them takes the caret out of them.
+		if (open) {
+			editor.update(() => {
+				let at = $carets().get(callout.key);
+				if (at !== undefined && callout.fold !== null && at >= callout.fold) $setSelection(null);
+			});
+		}
+	};
 
 	useEffect(() => registerCalloutNormalization(editor), [editor]);
+	useEffect(() =>
+		editor.registerCommand(CLOSE_CALLOUT_COMMAND, key => {
+			setOpened(previous => {
+				if (!previous.has(key)) return previous;
+				let next = new Set(previous);
+				next.delete(key);
+				return next;
+			});
+			return true;
+		}, COMMAND_PRIORITY_EDITOR), [editor]);
 
+	// The caret is the one thing a fold reads from outside its callout, so it is followed on its own.
 	useEffect(() => {
-		let update = () => setCallouts(collect(editor));
+		let update = () => {
+			let next = editor.getEditorState().read($carets);
+			setCarets(previous => sameCarets(previous, next) ? previous : next);
+		};
 		update();
 		return editor.registerUpdateListener(update);
 	}, [editor]);
@@ -449,7 +428,7 @@ export function CalloutPlugin() {
 	return (
 		<>
 			{callouts.map(callout => {
-				let host = editor.getElementByKey(callout.key)
+				let host = elements.get(callout.key)
 					?.querySelector<HTMLElement>("[data-plan-chrome='callout']");
 				if (!host) return null;
 				let fold = folds.get(callout.key);
@@ -464,7 +443,7 @@ export function CalloutPlugin() {
 						<FoldToggle
 							controls={foldTarget(callout.key)}
 							open={fold === "open"}
-							onToggle={() => toggle(callout.key)}
+							onToggle={() => toggle(callout, fold === "open")}
 						/>,
 						foldHost,
 						`${callout.key}-fold`,

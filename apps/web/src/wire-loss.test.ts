@@ -3,6 +3,8 @@ import { describe, expect, it } from "bun:test";
 import { RESTART_QUIET_MS } from "@chopin/protocol/restart";
 
 import {
+	HANDOVER_FALLBACK_MS,
+	handoverFallbackDelay,
 	lossOf,
 	quietLeft,
 	readsConnected,
@@ -39,6 +41,21 @@ describe("restartDelay", () => {
 		expect(restartDelay(0.999999)).toBeLessThan(RESTART_JITTER_MS);
 		expect(RESTART_JITTER_MS).toBe(1000);
 	});
+
+	it("is spread over what the restart's notice says, none at all for 0", () => {
+		expect(restartDelay(0.5, 0)).toBe(0);
+		expect(restartDelay(0.999999, 0)).toBe(0);
+		expect(restartDelay(0.5, 200)).toBe(100);
+		expect(restartDelay(0.5, 1000)).toBe(500);
+	});
+
+	it("keeps its own spread when the notice says nothing it can use, and is never spread longer", () => {
+		for (let said of [undefined, null, "0", Number.NaN, -1, Number.POSITIVE_INFINITY]) {
+			expect(restartDelay(0.5, said)).toBe(500);
+		}
+		expect(restartDelay(0.5, 5000)).toBe(500);
+		expect(restartDelay(0.999999, 5000)).toBeLessThan(RESTART_JITTER_MS);
+	});
 });
 
 describe("restartRetryDelay", () => {
@@ -46,6 +63,19 @@ describe("restartRetryDelay", () => {
 		expect(restartRetryDelay(0)).toBe(250);
 		expect(restartRetryDelay(0.5)).toBe(625);
 		expect(restartRetryDelay(0.999999)).toBeLessThan(1000);
+	});
+});
+
+describe("handoverFallbackDelay", () => {
+	it("bounds positive server hints by HANDOVER_FALLBACK_MS and falls back on unusable values", () => {
+		expect(HANDOVER_FALLBACK_MS).toBe(1200);
+		expect(handoverFallbackDelay(25)).toBe(25);
+		expect(handoverFallbackDelay(0.5)).toBe(1);
+		expect(handoverFallbackDelay(1200)).toBe(1200);
+		expect(handoverFallbackDelay(5000)).toBe(1200);
+		for (let said of [undefined, null, "25", 0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+			expect(handoverFallbackDelay(said)).toBe(HANDOVER_FALLBACK_MS);
+		}
 	});
 });
 

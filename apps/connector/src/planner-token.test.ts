@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { plannerTokenFile } from "./planner-token";
+import { memoryPlannerToken, plannerTokenFile } from "./planner-token";
+import { busyRemoving } from "./testing/busy-files";
 
 const MINUTE = 60_000;
 let cleanups: Array<() => unknown> = [];
@@ -228,4 +229,181 @@ test("keeps the credential file private even when a temporary file of the same n
 	expect(((await stat(file)).mode & 0o777).toString(8)).toBe("600");
 	expect(await read(file)).toBe(token(0));
 	await tokens!.stop();
+});
+
+test("a guest Planner's credential renewed as anyone else's launch is never handed to it: the file goes and the backend stops", async () => {
+	// Chopin answers the renewal without `guest`, as for the owner's own Planner.
+	let remote = await chopin();
+	let tokens = await plannerTokenFile({
+		url: remote.url,
+		machine: "machine-token",
+		document: "D_1",
+		file: remote.file,
+		first: { token: token(0), expiresAt: Date.now() + 15 * MINUTE, guest: true },
+		renewBeforeMs: 15 * MINUTE - 20,
+		floorMs: 0,
+	});
+	cleanups.push(() => tokens?.stop());
+	await until(() => tokens!.ended.aborted);
+	expect(remote.asked).toHaveLength(1);
+	expect(await Bun.file(remote.file).exists()).toBe(false);
+	expect(tokens!.secrets()).toEqual([token(0)]);
+	expect((tokens!.ended.reason as Error).message).toContain("for whoever it started for");
+});
+
+test("an owner's Planner's credential renewed as a guest's stops it too, and a guest's refused for good stops it", async () => {
+	let guest = await chopin(() =>
+		Response.json({
+			token: token(9),
+			expiresAt: Date.now() + 15 * MINUTE,
+			document: { id: "D_1", repository: "octo-org/score" },
+			guest: true,
+		})
+	);
+	let owner = await plannerTokenFile({
+		url: guest.url,
+		machine: "machine-token",
+		document: "D_1",
+		file: guest.file,
+		first: { token: token(0), expiresAt: Date.now() + 15 * MINUTE },
+		renewBeforeMs: 15 * MINUTE - 20,
+		floorMs: 0,
+	});
+	cleanups.push(() => owner?.stop());
+	await until(() => owner!.ended.aborted);
+	expect(owner!.secrets()).toEqual([token(0)]);
+	let refusing = await chopin(() => Response.json({ error: "run-unknown" }, { status: 409 }));
+	let refused = await plannerTokenFile({
+		url: refusing.url,
+		machine: "machine-token",
+		document: "D_1",
+		file: refusing.file,
+		first: { token: token(0), expiresAt: Date.now() + 15 * MINUTE, guest: true },
+		renewBeforeMs: 15 * MINUTE - 20,
+		floorMs: 0,
+	});
+	cleanups.push(() => refused?.stop());
+	await until(() => refused!.ended.aborted);
+	expect(await Bun.file(refusing.file).exists()).toBe(false);
+	// It says what Chopin refused it with, so a refusal that isn't the Planner leaving is seen.
+	expect((refused!.ended.reason as Error).message).toBe(
+		"Chopin refused this Planner's new credential (run-unknown), so it stopped.",
+	);
+});
+
+test("a Planner's credential file that can't be removed as Chopin refuses it, or hands it to another, is said and left, and its backend still stops", async () => {
+	let guest = await chopin(() =>
+		Response.json({
+			token: token(9),
+			expiresAt: Date.now() + 15 * MINUTE,
+			document: { id: "D_1", repository: "octo-org/score" },
+			guest: true,
+		})
+	);
+	let refusing = await chopin(() => Response.json({ error: "run-unknown" }, { status: 409 }));
+	let busy = busyRemoving(guest.file, refusing.file);
+	cleanups.push(() => busy.restore());
+	let owner = await plannerTokenFile({
+		url: guest.url,
+		machine: "machine-token",
+		document: "D_1",
+		file: guest.file,
+		first: { token: token(0), expiresAt: Date.now() + 15 * MINUTE },
+		renewBeforeMs: 15 * MINUTE - 20,
+		floorMs: 0,
+	});
+	let refused = await plannerTokenFile({
+		url: refusing.url,
+		machine: "machine-token",
+		document: "D_1",
+		file: refusing.file,
+		first: { token: token(0), expiresAt: Date.now() + 15 * MINUTE, guest: true },
+		renewBeforeMs: 15 * MINUTE - 20,
+		floorMs: 0,
+	});
+	await until(() => owner!.ended.aborted && refused!.ended.aborted);
+	for (let file of [guest.file, refusing.file]) {
+		expect(busy.said).toContain(
+			`chopin couldn't remove ${file} (EBUSY: resource busy or locked, rm '${file}'), and left it.`,
+		);
+	}
+	busy.restore();
+	await owner!.stop();
+	await refused!.stop();
+});
+
+test("memoryPlannerToken keeps real Planner credentials only in memory, writes only the stand-in file, renews in memory, and stops on guest flip", async () => {
+	let renewedWith: string[] = [];
+	let flipGuest = false;
+	let remote = await chopin(n =>
+		Response.json({
+			token: token(n),
+			expiresAt: Date.now() + 15 * MINUTE,
+			document: { id: "D_1", repository: "octo-org/score" },
+			...(flipGuest ? {} : { guest: true }),
+		})
+	);
+	let standInBody =
+		'{"url":"http://127.0.0.1:9/abcdefghijklmnop/planner","token":"chopin_relay_planner_standin"}\n';
+	let endedCallbacks = 0;
+	let tokens = await memoryPlannerToken({
+		url: remote.url,
+		machine: "machine-token",
+		document: "D_1",
+		first: { token: token(0), expiresAt: Date.now() + 15 * MINUTE, guest: true },
+		standIn: { file: remote.file, contents: standInBody },
+		renewed: async next => {
+			renewedWith.push(next);
+		},
+		onEnded: () => {
+			endedCallbacks++;
+		},
+		renewBeforeMs: 15 * MINUTE - 25,
+		floorMs: 10,
+	});
+	cleanups.push(() => tokens.stop());
+	expect(tokens.current()).toBe(token(0));
+	expect(await Bun.file(remote.file).text()).toBe(standInBody);
+	expect(await Bun.file(remote.file).text()).not.toContain(token(0));
+
+	// Scheduled renewal updates memory and fires renewed callback, never writes real token to disk
+	await until(() => tokens.current() === token(1));
+	expect(tokens.current()).toBe(token(1));
+	expect(renewedWith).toContain(token(1));
+	expect(await Bun.file(remote.file).text()).toBe(standInBody);
+	expect(await Bun.file(remote.file).text()).not.toContain(token(1));
+
+	// Guest flip on refresh fails closed, clears current(), deletes stand-in file, aborts ended
+	flipGuest = true;
+	let afterFlip = await tokens.refresh();
+	expect(afterFlip).toBeUndefined();
+	expect(tokens.ended.aborted).toBe(true);
+	expect(tokens.current()).toBeUndefined();
+	expect(endedCallbacks).toBeGreaterThanOrEqual(1);
+	expect(await Bun.file(remote.file).exists()).toBe(false);
+	await tokens.stop();
+});
+
+test("memoryPlannerToken cleans up sidecar temp file when sidecar rename fails", async () => {
+	let folder = await mkdtemp(join(tmpdir(), "chopin-planner-sidecar-err-"));
+	cleanups.push(() => rm(folder, { recursive: true, force: true }));
+	let file = join(folder, "planner");
+	await mkdir(`${file}.proxy`);
+	await expect(
+		memoryPlannerToken({
+			url: "http://127.0.0.1:9",
+			machine: "chopin_m_1",
+			document: "D_1",
+			first: { token: token(0), expiresAt: Date.now() + 15 * MINUTE },
+			standIn: {
+				file,
+				contents:
+					'{"url":"http://host.chopin.internal:9/abcdefghijklmnop/planner","token":"chopin_relay_planner_standin"}\n',
+				proxy: "http://10.0.2.2:41343",
+			},
+		}),
+	).rejects.toThrow();
+	expect(await Bun.file(file).exists()).toBe(false);
+	let leftover = (await readdir(folder)).filter(name => name.endsWith(".tmp"));
+	expect(leftover).toEqual([]);
 });

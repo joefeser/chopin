@@ -11,6 +11,7 @@ import { $getRoot } from "lexical";
 import { exportLexicalTreeToMdast, importMdastTreeToLexical } from "@mdxeditor/editor";
 
 import { parse } from "./parse";
+import { ejectFromDetails } from "./nodes/details";
 import { normalizeMarks } from "./nodes/underline";
 import { registry as buildRegistry } from "./registry";
 import { serialize } from "./serialize";
@@ -119,6 +120,38 @@ export function $exportPlanTree(options: ConvertOptions = {}): Root {
 		addImportStatements: false,
 	});
 
+	ejectFromDetails(tree);
+	normalizeMarks(tree);
+	dropEmptyParagraphs(tree);
+	return tree;
+}
+
+/**
+ * Project one top-level block of the current editor content as `$exportPlanTree` projects it
+ * within the whole document: a root holding only that block's part. Must run inside a read or
+ * update.
+ */
+export function $exportPlanBlock(block: LexicalNode, options: ConvertOptions = {}): Root {
+	let reg = options.registry ?? buildRegistry();
+	// Stands for the root the export starts from; only the first visitor is shown it.
+	let start = {} as RootNode;
+	let first: LexicalExportVisitor<LexicalNode, Nodes> = {
+		priority: Number.MAX_SAFE_INTEGER,
+		testLexicalNode: (node): node is LexicalNode => node === start,
+		visitLexicalNode: ({ actions }) => {
+			// The first node appended with no parent becomes the tree's root.
+			let root = actions.appendToParent(null as never, { type: "root", children: [] } as never);
+			actions.visit(block, root as Root);
+		},
+	};
+	let tree = exportLexicalTreeToMdast({
+		root: start,
+		visitors: [first, ...reg.exportVisitors],
+		jsxComponentDescriptors: reg.jsxComponentDescriptors,
+		jsxIsAvailable: reg.jsxIsAvailable,
+		addImportStatements: false,
+	});
+	ejectFromDetails(tree);
 	normalizeMarks(tree);
 	dropEmptyParagraphs(tree);
 	return tree;

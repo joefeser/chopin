@@ -6,6 +6,7 @@ import {
 	MAX_WATCH_FRAME_REPOSITORIES,
 	MAX_WATCHED_DOCUMENTS,
 	MAX_WATCHED_REPOSITORIES,
+	newlyWatched,
 	planDecisionWatch,
 	requestResync,
 	RESYNC_INTERVAL_MS,
@@ -13,6 +14,7 @@ import {
 	retryDelay,
 	settleDecisionWatch,
 	takeResyncs,
+	unwatchedDecisionWatch,
 } from "./sidebar-decision-watch";
 
 import type { Sidebar } from "@chopin/protocol";
@@ -187,6 +189,26 @@ describe("sidebar decision watch plans", () => {
 	});
 });
 
+describe("sidebar decision watch, dropped by the server", () => {
+	it("keeps a repository the access recheck dropped refused, so it is not watched again", () => {
+		let plan = planDecisionWatch(new Map(), [repository("one"), repository("two")]);
+		let ledger = settleAll(plan, frame => watched(frame.map(value => value.repositoryId)));
+		ledger = unwatchedDecisionWatch(ledger, ["R_one", "R_unknown"]);
+		expect(ledger.get("R_one")?.status).toBe("refused");
+		expect(ledger.get("R_two")?.status).toBe("watched");
+		expect(ledger.has("R_unknown")).toBe(false);
+		let again = planDecisionWatch(ledger, [repository("one", ["new"]), repository("two")]);
+		expect(again.frames).toEqual([]);
+		// Shown again after it left the sidebar, it is checked afresh.
+		let shown = planDecisionWatch(planDecisionWatch(ledger, [repository("two")]).ledger, [
+			repository("one"),
+			repository("two"),
+		]);
+		expect(shown.frames.flatMap(frame => frame.repositories.map(value => value.repositoryId)))
+			.toEqual(["R_one"]);
+	});
+});
+
 describe("sidebar decision resynchronization", () => {
 	let desired = [repository("score", ["a", "b"]), repository("other"), repository("denied")];
 	let plan = planDecisionWatch(new Map(), desired);
@@ -228,5 +250,37 @@ describe("sidebar decision resynchronization", () => {
 		expect(takeResyncs(queue, requested, desired, 10_000).frames).toEqual([
 			[repository("score")],
 		]);
+	});
+});
+
+describe("sidebar decision watch, read again once watched", () => {
+	it("names each repository the first time this connection's server watches it", () => {
+		let plan = planDecisionWatch(new Map(), [repository("score", ["a"]), repository("denied")]);
+		let reply = watched(["R_score"], ["R_denied"]);
+		let ledger = settleDecisionWatch(plan.ledger, plan.frames[0]!, reply);
+		expect(newlyWatched(ledger, new Set(), reply)).toEqual(["R_score"]);
+
+		// A later watch of the same repository, for a document loaded since, is not a new start.
+		let more = planDecisionWatch(ledger, [repository("score", ["a", "b"]), repository("denied")]);
+		let again = settleDecisionWatch(more.ledger, more.frames[0]!, watched(["R_score"]));
+		expect(newlyWatched(again, new Set(["R_score"]), watched(["R_score"]))).toEqual([]);
+	});
+
+	it("leaves out a repository the connection stopped watching before the reply came", () => {
+		let plan = planDecisionWatch(new Map(), [repository("score"), repository("other")]);
+		let dropped = planDecisionWatch(plan.ledger, [repository("other")]).ledger;
+		let reply = watched(["R_score", "R_other"]);
+		let ledger = settleDecisionWatch(dropped, plan.frames[0]!, reply);
+		expect(newlyWatched(ledger, new Set(), reply)).toEqual(["R_other"]);
+	});
+
+	it("leaves out a repository whose newer watch is still unanswered", () => {
+		let plan = planDecisionWatch(new Map(), [repository("score", ["a"])]);
+		let newer = planDecisionWatch(plan.ledger, [repository("score", ["a", "b"])]);
+		let reply = watched(["R_score"]);
+		let ledger = settleDecisionWatch(newer.ledger, plan.frames[0]!, reply);
+		expect(newlyWatched(ledger, new Set(), reply)).toEqual([]);
+		let answered = settleDecisionWatch(ledger, newer.frames[0]!, reply);
+		expect(newlyWatched(answered, new Set(), reply)).toEqual(["R_score"]);
 	});
 });

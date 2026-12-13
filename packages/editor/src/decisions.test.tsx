@@ -128,3 +128,72 @@ test("two open decisions render as a desktop deck above resolved history", () =>
 test("one open decision renders without a deck", () => {
 	expect(markup(undefined, [openEntry("a", "Storage")])).not.toContain("data-deck");
 });
+
+function collapsedMarkup(entries: QuestionnaireEntry[], kept: string): string {
+	let values = new Map([["chopin:decisions:collapsed:", kept]]);
+	Object.defineProperty(globalThis, "localStorage", {
+		configurable: true,
+		value: {
+			getItem: (key: string) => values.get(key) ?? null,
+			setItem: (key: string, value: string) => values.set(key, value),
+		},
+	});
+	let store = new QuestionnaireStore();
+	store.set({ entries, hasPlanContent: true, runs: [] });
+	let motion: MotionDisclosureContract = {
+		className: "motion-collapse",
+		closeDuration: 250,
+		contentClassName: "motion-collapse-content",
+	};
+	return renderToStaticMarkup(createElement(Decisions, { motion, store }));
+}
+
+function text(html: string): string {
+	return html.replace(/<[^>]+>/g, " ").replaceAll("&#x27;", "'").replace(/\s+/g, " ").trim();
+}
+
+test("every card can collapse on its own, and Collapse all is offered above them", () => {
+	let html = collapsedMarkup([openEntry("a", "Storage"), openEntry("b", "Scope"), RESOLVED], "off");
+	expect(text(html)).toMatch(/^Decisions Collapse all/);
+	expect(html.match(/aria-label="Collapse decision"/g)).toHaveLength(3);
+	expect(html).toMatch(/aria-expanded="true"[^>]*aria-label="Collapse decision"/);
+	expect(html).not.toContain("data-decision-summary");
+	expect(html).toContain('aria-roledescription="carousel"');
+});
+
+test("collapsed for the person, every card shows its questions and the answer chosen", () => {
+	let html = collapsedMarkup([openEntry("a", "Storage"), RESOLVED], "on");
+	expect(text(html)).toMatch(/^Decisions Expand all/);
+	expect(html.match(/data-decision-summary=""/g)).toHaveLength(2);
+	// Each collapsed card is the button that opens it, named by what it shows.
+	expect(text(html)).toContain("Storage? Unanswered");
+	expect(text(html)).toContain("What did the room decide? Done");
+	expect(html).toMatch(/<button aria-expanded="false" class="decision-summary"/);
+	// Nothing to answer or save is drawn, and collapsed cards are listed, never stacked.
+	expect(html).not.toContain('type="radio"');
+	expect(html).not.toContain("data-deck");
+	expect(html).toContain("1 resolved");
+});
+
+test("every kind of card has its own Collapse decision, whatever became of it", () => {
+	let discarded = openEntry("discarded", "Tone");
+	discarded.value.status = "discarded";
+	let expired = openEntry("expired", "Shortcuts");
+	expired.value.status = "expired";
+	let pending = { ...RESOLVED, id: "pending", value: { ...RESOLVED.value, id: "pending" } };
+	pending.value.status = "decided";
+	pending.value.questions = [{ ...RESOLVED.value.questions[0]!, answer: undefined }];
+	let html = collapsedMarkup(
+		[openEntry("open", "Storage"), RESOLVED, discarded, expired, pending],
+		"off",
+	);
+	for (let id of ["open", "questionnaire", "discarded", "expired", "pending"]) {
+		let card = html.split(`data-plan-sidecar-questionnaire="${id}"`)[1]!.split(
+			"data-plan-sidecar-questionnaire=",
+		)[0]!;
+		expect({ id, toggles: card.match(/aria-label="Collapse decision"/g)?.length }).toEqual({
+			id,
+			toggles: 1,
+		});
+	}
+});

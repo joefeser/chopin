@@ -14,6 +14,8 @@ import type { Server, ServerWebSocket } from "bun";
 import type { Frame, Outgoing, Session } from "@chopin/protocol";
 import type { DemoActor } from "./demo/roster";
 import type { DecisionWatch } from "./socket/decision-watch";
+import type { SocketOpenChannel } from "./socket/open-channel";
+import type { TwoClockMoment } from "./two-clocks";
 
 export type Identity = {
 	/** Verified GitHub login. */
@@ -48,10 +50,34 @@ export type SocketData = Identity & {
 	repositoryOwner: string;
 	repositoryName: string;
 	repositoryDefaultBranch: string;
-	accessCheckedAt: number;
+	/**
+	 * When this socket last asked GitHub what its person may do in the repository, the answer it
+	 * relies on while `accessHolds` (`socket/access.ts`), by both the wall and the monotonic clock.
+	 */
+	accessChecked: TwoClockMoment;
 	authorizationTimer?: ReturnType<typeof setTimeout>;
 	authorizationRefresh?: Promise<AuthorizationResult>;
+	/** Settles once the last frame this socket sent has started being handled (`receive`). */
+	intake?: Promise<void>;
 	closed?: boolean;
+	/** The browser asked for Chat's history in pages (`chatPages=1`): it is greeted with the newest. */
+	chatPages?: true;
+	/** The build of the page that opened this socket (`build`), which tells one tab from it reloaded. */
+	build?: string;
+	/** The page load that opened this socket (`page`), which tells one tab from it reloaded. */
+	page?: string;
+	/**
+	 * When this socket's page last said its document was in view with focus (`session:focus`), on the
+	 * monotonic clock (`viewNow`).
+	 */
+	focusedAt?: number;
+	/** When such a report last kept the document's runner awake (`focusTaken` paces it). */
+	focusTakenAt?: number;
+	/**
+	 * Per-socket one-shot snapshot of the channel row read at `/ws` admission (`admit`), consumed on
+	 * this socket's open validation and first `plan:open` only while its mutation epoch holds.
+	 */
+	openChannel?: SocketOpenChannel;
 };
 
 export type Socket = ServerWebSocket<SocketData>;
@@ -116,8 +142,18 @@ export function fail(
 	rid: string,
 	message: string,
 	code?: Session.Failure["code"],
+	reason?: Session.Failure["reason"],
 ): void {
-	ws.send(stamp({ kind: "session:error", ts: 0, message, ...(code ? { code } : {}) }, { rid }));
+	ws.send(stamp(
+		{
+			kind: "session:error",
+			ts: 0,
+			message,
+			...(code ? { code } : {}),
+			...(reason ? { reason } : {}),
+		},
+		{ rid },
+	));
 }
 
 /** Tell one socket something it did not ask for. */

@@ -150,6 +150,26 @@ describe("the MCP update protocol", () => {
 		});
 	});
 
+	it("returns the fence issue the host refused a rewrite with", async () => {
+		let issue = {
+			code: "invalid-wireframe",
+			message:
+				'Invalid wireframe (lines count from inside the fence): line 2: Unknown kind "slider".',
+			path: "root > code[0]",
+		};
+		let mcp = handler({
+			caller: () => "octocat",
+			documents: reader(),
+			update: {
+				async update() {
+					return { kind: "invalid" as const, issues: [issue] };
+				},
+			},
+		});
+		let result = await json(await mcp(call(5, update)));
+		expect(result.result).toMatchObject({ isError: true, structuredContent: { issues: [issue] } });
+	});
+
 	it("rejects malformed update arguments before consulting the host", async () => {
 		let called = false;
 		let mcp = handler({
@@ -195,6 +215,24 @@ describe("the MCP update protocol", () => {
 		}
 		expect(first.input.plan).toMatch(/<Callout id="[A-Z0-9]{26}"/);
 		expect(first.input.fingerprint).toBe(second.input.fingerprint);
+	});
+
+	it("takes a callout folded to its title, and refuses a fold past 3 with what fold takes", () => {
+		let card =
+			'<Callout type="note" title="Invariant: only an editor can publish a page" fold="0">\n'
+			+ '<Details summary="Scenario: a viewer gets 403">\n\n```gherkin\nScenario: x\n```\n\n</Details>\n'
+			+ "</Callout>\n";
+		let prepared = prepareUpdate({ ...update, plan: card });
+		if (!prepared || !("input" in prepared)) throw new Error(JSON.stringify(prepared));
+		expect(prepared.input.plan).toMatch(
+			/^<Callout id="[A-Z0-9]{26}" type="note" title="Invariant: only an editor can publish a page" fold="0">\n/,
+		);
+		expect(prepareUpdate({ ...update, plan: card.replace('fold="0"', 'fold="4"') })).toEqual({
+			issues: [expect.objectContaining({
+				code: "bad-attribute-value",
+				message: "`Callout.fold` must be an integer from 0 to 3",
+			})],
+		});
 	});
 
 	/**

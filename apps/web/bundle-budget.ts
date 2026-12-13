@@ -47,9 +47,33 @@ export type StylesheetBudget = { gzip: number; raw: number };
 // Reaching the browser's storage only through its one guard, so a browser that refuses storage
 // still renders the app, measures 260,727 B raw and 83,654 B gzip in the container build (260,731 B
 // raw and 82,823 B gzip locally); allow about 400 B raw and 200 B gzip above that.
+// The sidebar's Projects and Decisions switch, its mode kept in this browser with its shortcut, and
+// the inbox's address, with the inbox's list, rows and page loaded after first paint, measure
+// 264,059 B raw and 84,800 B gzip in the container build (264,025 B raw and 83,931 B gzip locally);
+// allow about 400 B raw and 200 B gzip above the container build.
+// Asking for a document as its page starts, from a chunk only a document's page loads, measures
+// 264,674 B raw and 84,121 B gzip locally; allow about 400 B raw above the container build.
+// Signing out clearing the documents kept in the browser before the session ends, and the session
+// telling the page's early open whose copy to read, measure 264,876 B raw and 85,065 B gzip in the
+// container build (264,880 B raw and 84,221 B gzip locally); allow about 200 B gzip above that.
+// Starting a reopened document's first screen at once, beside the session request (its code loads
+// apart), with the early open, measures 265,228 B raw and 84,349 B gzip locally; allow about 400 B
+// raw and 200 B gzip above the container build, whose gzip runs about 870 B above the local one.
+// Signing out that waits out a writer's takeover, once at a time, saying so with the menu and the
+// drawer closed, measures 265,771 B raw and 84,559 B gzip locally; allow about 330 B raw and 200 B
+// gzip above the container build, whose gzip runs about 870 B above the local one.
+// Connected apps in the account menu and its address, a first visit's project picker waiting for
+// the new-app notice, and a sign-out naming the apps it disconnects, with the page, the notice and
+// the sign-out's question loaded after first paint, measure 267,354 B raw and 85,109 B gzip
+// locally; allow about 400 B raw and 200 B gzip above the container build, whose gzip runs about
+// 870 B above the local one.
+// Sign out everywhere in the account menu, sharing the one sign-out at a time, with its question
+// loaded after first paint, measures 268,468 B raw and 85,478 B gzip locally (main 267,460 B raw and
+// 85,130 B gzip); allow about 400 B raw and 200 B gzip above the container build, whose gzip runs
+// about 870 B above the local one.
 export const INITIAL_JAVASCRIPT_BUDGET: JavaScriptBudget = {
-	gzip: 83_850,
-	raw: 261_130,
+	gzip: 86_550,
+	raw: 268_870,
 };
 
 // With copied assistant-ui elements' utilities, geometry layer and animations split into their own
@@ -59,9 +83,11 @@ export const INITIAL_JAVASCRIPT_BUDGET: JavaScriptBudget = {
 // The dark theme's tokens (4.3 KB raw of them: the page draws the chosen theme before it runs any of
 // its own code, so they cannot load later), the account menu's Theme row and the dark theme's few
 // written-out values measure 192,327 B raw and 34,116 B gzip locally; allow the same margin above that.
+// The sidebar's Projects and Decisions switch, which the loading sidebar draws too so nothing moves
+// when the sidebar arrives, measures 193,599 B raw and 34,289 B gzip locally; the same margin again.
 export const INITIAL_STYLESHEET_BUDGET: StylesheetBudget = {
-	gzip: 34_490,
-	raw: 193_130,
+	gzip: 34_665,
+	raw: 194_400,
 };
 
 export function enforceInitialJavaScript(

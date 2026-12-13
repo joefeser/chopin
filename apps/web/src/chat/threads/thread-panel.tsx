@@ -8,9 +8,11 @@ import { formatForkedClock, isReplyEntry, replyCountLabel } from "@chopin/protoc
 import { WireLost, WireRefusal } from "../../wire";
 import { asksChopinKey, withChopinMention } from "../ask-chopin";
 import { ErrorState } from "../error-state";
+import { useNowUntil } from "../../now-until";
 import {
 	AI_ACCOUNTS_LINK,
 	failureBanner,
+	failureWait,
 	refusedRetryView,
 	retryRefusal,
 	sendFailureView,
@@ -55,6 +57,7 @@ import {
 	sendFailure,
 } from "../references";
 import { ThreadRoot, Transcript } from "../transcript";
+import { queuedActions } from "../queued-actions";
 import { offersStop, progressOf, shownWork } from "../transcript-state";
 import { ThreadComposerBoundary } from "./composer-boundary";
 import { useThreadReactions } from "./thread-reactions";
@@ -69,6 +72,7 @@ import type { PointerOption } from "../mention-sources";
 import type { MentionCandidate } from "../mentions";
 import type { ComposerDraft, ReferenceTarget, SendFailure } from "../references";
 import type { RetryRefusal } from "../failure";
+import type { PlannerPlace } from "../model-picker-state";
 import type { TranscriptDecisions } from "../transcript";
 import type { ComposerModel } from "../use-model-choice";
 import type { ThreadViewState } from "./thread-model";
@@ -84,6 +88,13 @@ export type ThreadPanelProps = {
 	alone?: boolean;
 	offline: boolean;
 	connected: boolean;
+	/**
+	 * Where the document's Planner is, as the room last said: once it is attached again, a reply its
+	 * machine's dropped connection cut off may be asked again.
+	 */
+	plannerPlace?: PlannerPlace;
+	/** The failed replies' messages this browser's account sent, as the server tells it (`failureBanner`). */
+	yours?: ReadonlySet<string>;
 	readonly: boolean;
 	archived: boolean;
 	handle: string;
@@ -98,6 +109,8 @@ export type ThreadPanelProps = {
 	decisions?: TranscriptDecisions;
 	onAlsoToChatChange: (checked: boolean) => void;
 	onClose: (options?: { restoreFocus?: boolean }) => void;
+	/** Stops the thread's turn: Chat draws what arrived first, then sends it. */
+	onStop: () => void;
 	/** Who else is writing in this thread (`typingWords`), under its composer. */
 	typing?: string;
 	wire?: Socket;
@@ -113,6 +126,8 @@ export function ThreadPanel(
 		alone,
 		offline,
 		connected,
+		plannerPlace,
+		yours,
 		readonly,
 		archived,
 		handle,
@@ -127,6 +142,7 @@ export function ThreadPanel(
 		decisions,
 		onAlsoToChatChange,
 		onClose,
+		onStop,
 		typing,
 		wire,
 	}: ThreadPanelProps,
@@ -439,16 +455,39 @@ export function ThreadPanel(
 		[view.transcript, live],
 	);
 	let completedWork = useMemo(
-		() => shownWork(view.transcript.completedWork, settledWork),
-		[view.transcript.completedWork, settledWork],
+		() => shownWork(view.transcript, settledWork),
+		[view.transcript.completedWork, view.transcript.entries, settledWork],
 	);
 	let replyCount = Math.max(
 		summaryCount ?? 0,
 		view.transcript.entries.filter(isReplyEntry).length,
 	);
 	let clocked = formatForkedClock(view.forkedAt);
-	// A failed reply in the thread is told, and run again, as in Chat: by its sender's Retry.
-	let failed = failureBanner(view.transcript.entries, view.transcript.turn, handle);
+	// A failed reply in the thread is told, and run again, as in Chat: by its sender's Retry, held
+	// while the wait its model's provider asked for lasts and free as that wait ends.
+	let now = useNowUntil(failureWait(view.transcript.entries));
+	let failed = failureBanner(
+		view.transcript.entries,
+		view.transcript.turn,
+		handle,
+		now,
+		plannerPlace,
+		yours,
+	);
+	// One's own message waiting in this thread's line: changed or taken out in the thread, and one
+	// that may not have been read sent again as a new reply to Chopin.
+	let queue = useMemo(() =>
+		wire
+			? queuedActions(wire, text => {
+				void wire.ask<Wire.Sent>("chat:send", {
+					requestId: crypto.randomUUID(),
+					text,
+					to: "planner",
+					references: [],
+					thread: view.rootId,
+				}).catch(() => {});
+			}, view.rootId)
+			: undefined, [wire, view.rootId]);
 	let retryTurn = failed?.retry && failed.request && wire
 		? () => {
 			let entry = failed.entry;
@@ -475,7 +514,7 @@ export function ThreadPanel(
 				kind={failedView.kind}
 				link={failedView.link}
 				onRetry={retryTurn}
-				retryDisabled={!composerReady}
+				retryDisabled={!composerReady || failedView.retryAt !== undefined}
 				retrying={retried?.entry === failedView.entry && retried.refusal === undefined}
 				title={failedView.title}
 			/>
@@ -581,6 +620,7 @@ export function ThreadPanel(
 
 			<ImagePlace.Provider value={place}>
 				<Transcript
+					label="Thread messages"
 					active
 					canEdit={composerReady}
 					compacting={view.compacting}
@@ -593,6 +633,7 @@ export function ThreadPanel(
 					live={connected && view.loaded}
 					note={noteRow}
 					onReact={reactions.react}
+					queue={queue}
 					reactionIntents={reactions.intents}
 					room={room}
 					suspendedWork={suspendedWork}
@@ -795,7 +836,7 @@ export function ThreadPanel(
 					? {
 						action: "stop",
 						disabled: !composerReady,
-						onClick: () => wire?.send("chat:abort", { thread: view.rootId }),
+						onClick: onStop,
 					}
 					: undefined}
 				sendDisabled={!draftable || submitting || !draft.text.trim() || !composerReady}

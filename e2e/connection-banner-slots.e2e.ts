@@ -12,6 +12,7 @@ import { SQL } from "bun";
 import { connectAgent } from "../packages/agent-link/src/client";
 import { instruction } from "../packages/protocol/address";
 import { finishTurn } from "../apps/server/src/testing/agent-link";
+import { isSafeProcessGroupId, signalProcessGroup } from "../scripts/process-group";
 import { allBanners, connectionBanner, failureBanner, phaseVoice, watchBanners } from "./banner";
 import { chatInput, fillChat } from "./chat-input";
 import { createChannel, registerTestDatabase, seedChannel } from "./database";
@@ -23,14 +24,16 @@ import type { Page, WebSocketRoute } from "@playwright/test";
 import type { Chat } from "../packages/protocol/index";
 import type { AgentClient, AgentHandlers } from "../packages/agent-link/src/client";
 
-const PORT = e2ePort(8800);
+const PORT = e2ePort("connection-banner-slots");
 const ORIGIN = `http://${HOST}:${PORT}`;
 const DATABASE = e2eDatabaseName("chopin_connection_slots");
 const HANDLE = "mona";
 const RATE_LIMITED = "The model service answered 429: too many requests.";
+/** What the failure says of the machine's words: their kind in Chopin's words, never the words. */
+const RATE_LIMITED_SAID = "The AI provider's rate limit was reached.";
 const PLANNER_HELD =
-	/^@mona's machine stepped away\. Your work is kept until \d{1,2}:\d{2}[^.]*\.$/;
-const NO_MACHINE = "No machine is connected.";
+	/^This session's machine stepped away\. Your work is kept until \d{1,2}:\d{2}[^.]*\.$/;
+const NO_MACHINE = "No machine is running this session yet.";
 
 const ENV = {
 	SERVER_HOST: HOST,
@@ -128,9 +131,9 @@ async function remoteServer(): Promise<string> {
 
 test.afterEach(async () => {
 	for (let child of processes.splice(0)) {
-		if (child.exitCode !== null || child.pid === undefined) continue;
+		if (child.exitCode !== null || !isSafeProcessGroupId(child.pid)) continue;
 		let exit = new Promise<void>(resolve => child.once("close", () => resolve()));
-		process.kill(-child.pid, "SIGTERM");
+		signalProcessGroup(child.pid, "SIGTERM");
 		await exit;
 	}
 });
@@ -260,7 +263,7 @@ test("a failed reply keeps its banner and Retry when the machine drops after it,
 		let failure = failureBanner(page);
 		await expect(failure).toHaveAttribute("data-kind", "error");
 		await expect(failure).toContainText("Couldn't finish the reply.");
-		await expect(failure.locator(".composer-notice-line")).toHaveText(RATE_LIMITED);
+		await expect(failure.locator(".composer-notice-line")).toHaveText(RATE_LIMITED_SAID);
 		await expect(failure.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
 		await expect(connectionBanner(page)).toHaveCount(0);
 		await expect(allBanners(page)).toHaveCount(1);
@@ -280,7 +283,7 @@ test("a failed reply keeps its banner and Retry when the machine drops after it,
 		await expect(phaseVoice(page)).toHaveText(PLANNER_HELD);
 		await expect(bar).toHaveCount(0);
 		await expect(failure).toHaveAttribute("data-kind", "error");
-		await expect(failure.locator(".composer-notice-line")).toHaveText(RATE_LIMITED);
+		await expect(failure.locator(".composer-notice-line")).toHaveText(RATE_LIMITED_SAID);
 		await expect(failure.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
 		await expect(allBanners(page)).toHaveCount(1);
 
@@ -294,7 +297,7 @@ test("a failed reply keeps its banner and Retry when the machine drops after it,
 		// It comes back: the bar goes, and the failure that remains is told again.
 		await socket.back();
 		await expect(bar).toHaveCount(0, { timeout: 30_000 });
-		await expect(failure.locator(".composer-notice-line")).toHaveText(RATE_LIMITED);
+		await expect(failure.locator(".composer-notice-line")).toHaveText(RATE_LIMITED_SAID);
 		await expect(failure.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
 		await expect(allBanners(page)).toHaveCount(1);
 

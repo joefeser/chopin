@@ -1,33 +1,33 @@
-import { afterAll, expect, mock, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { HOST_SANDBOX, hostSandbox } from "./testing/host-sandbox";
+import { awaitingStart, NoRoom, type Sandbox, type Spawned } from "./sandbox";
+import { roomRefusal } from "@chopin/protocol/agent-failure";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { answerTokens, BOT, STARTER } from "./testing/github-grant";
-import { githubRefusal } from "./github-token";
+import { githubRefusal } from "./told-chopin";
+import { userHome } from "./home";
 import { existsSync } from "node:fs";
-import { forgettablePlanners, machineFile } from "./machine";
 import { createOutput } from "./output";
 import {
+	baseMoved,
 	commandWords,
 	dispatchedPlanners,
-	servePlanners,
+	restoredLaunch,
 	startFailureReason,
 	stopBackend,
 } from "./planner";
 import type { ServiceHost } from "./service";
 import { collectStatus, formatStatus } from "./status";
-import {
-	git,
-	lockWorkspace,
-	plannerDisk,
-	plannerServer,
-	plannerSlot,
-	startFailures,
-} from "./workspace";
-import { sweepPlannerDisks } from "./planner-disks";
-import { checkouts } from "./checkouts";
+import { git, lockWorkspace, plannerDisk, startFailures } from "./workspace";
+import { guestPlannerSlot } from "./guests";
+import { localCheckouts } from "./testing/local-checkouts";
+import { AgentStore } from "./machine-store";
 import { CONNECTOR_PROTOCOL } from "./version";
+import { forgetExchanges } from "./machine";
 
 /**
  * A fake Chopin, as `Bun.serve` makes one, that also answers a launch's asking for its GitHub token
@@ -52,15 +52,52 @@ function serve(options: {
 let scratch = await mkdtemp(join(tmpdir(), "chopin-planner-"));
 afterAll(() => rm(scratch, { recursive: true, force: true }));
 
+// What a Chopin's metadata said of token exchange is kept by its URL, and these tests' Chopins, which answer any route,
+// can be given the port of one in another file that took exchange: each test starts and ends with nothing learned.
+beforeEach(() => forgetExchanges());
+afterEach(() => forgetExchanges());
+
 const MACHINE = `chopin_m_${"M".repeat(43)}`;
 /**
- * These connectors start every Planner cold, as a command from before spare mode is: a spare (see
- * planner-spare.test.ts) would be one more launch of the backend they count.
+ * Serves the Planners of `documents` as a Chopin asking this machine for them does, until `signal`
+ * stops them: each by its id (an address stands for its own id), and one whose backend exited by
+ * itself is still asked for, so it starts again.
  */
-const COLD = { CHOPIN_PLANNER_SPARE: "0" };
+async function servePlanners(
+	options: Parameters<typeof dispatchedPlanners>[0] & {
+		documents: Array<string | { id: string; url: string }>;
+	},
+) {
+	let { documents: given, ...rest } = options;
+	let documents = given.map(item => typeof item === "string" ? { id: item, url: item } : item);
+	let ids = documents.map(item => item.id);
+	let planners = dispatchedPlanners(rest);
+	planners.assign(documents);
+	let stopped = new Promise<void>(resolve => {
+		if (rest.signal.aborted) resolve();
+		else rest.signal.addEventListener("abort", () => resolve(), { once: true });
+	});
+	while (!rest.signal.aborted) {
+		let changed = planners.changed();
+		await Promise.race([
+			stopped,
+			new Promise<void>(resolve =>
+				changed.addEventListener("abort", () => resolve(), { once: true })
+			),
+		]);
+		if (!rest.signal.aborted) planners.unchanged(ids);
+	}
+	await planners.stop();
+}
 
 async function checkout() {
 	let root = await mkdtemp(join(scratch, "checkout-"));
+	await fixture(root);
+	return root;
+}
+
+/** Makes `root` a checkout of octo-org/score with one commit, of sample.txt. */
+async function fixture(root: string) {
 	git(root, "init");
 	git(root, "config", "user.name", "Fixture");
 	git(root, "config", "user.email", "fixture@example.test");
@@ -68,10 +105,24 @@ async function checkout() {
 	await writeFile(join(root, "sample.txt"), "sample");
 	git(root, "add", ".");
 	git(root, "commit", "-m", "fixture");
-	return root;
 }
 
-/** Makes `path` a git checkout of octo-org/score with one commit, as a registered checkout is. */
+/**
+ * A folder of repositories as GitHub has them, which a spawned connector's launches clone from
+ * (`CHOPIN_TEST_REPOSITORIES`): octo-org/score, at `root`.
+ */
+async function upstream() {
+	let folder = await mkdtemp(join(scratch, "repositories-"));
+	let root = join(folder, "octo-org", "score");
+	await mkdir(root, { recursive: true });
+	await fixture(root);
+	return { folder, root };
+}
+
+/** An operator's pool pairing key, which a spawned connector pairs with. */
+const POOL_KEY = `chopin_pk_${"K".repeat(43)}`;
+
+/** Makes `path` a repository of octo-org/score with one commit, which launches clone. */
 function repository(path: string) {
 	git(path, "init", "-q");
 	git(path, "config", "user.name", "Fixture");
@@ -113,8 +164,8 @@ async function until(condition: () => Promise<boolean>, withinMs: number) {
 	throw new Error("timed out");
 }
 
-test(
-	"connect --planner starts the backend with a fresh credential in its environment, restarts it and stops it on Ctrl-C",
+test.skipIf(process.platform === "win32")(
+	"a Planner's backend starts with a fresh credential in its environment and its launch's own clone, starts again when it exits, and its files go when it stops",
 	async () => {
 		let issued: string[] = [];
 		let asked: Array<{ authorization: string | null; body: unknown }> = [];
@@ -122,17 +173,7 @@ test(
 			hostname: "127.0.0.1",
 			port: 0,
 			async fetch(request): Promise<Response> {
-				let path = new URL(request.url).pathname;
-				if (path === "/api/connector/pairings") {
-					return Response.json({ id: "pairing", secret: "secret", url: "http://x", code: "AB" });
-				}
-				if (path === "/api/connector/pairings/pairing/claim") {
-					return Response.json({ token: MACHINE });
-				}
-				if (path === "/api/connector/connections") {
-					return Response.json({ token: "connection-token" });
-				}
-				if (path === "/api/connector/planner") {
+				if (new URL(request.url).pathname === "/api/connector/planner") {
 					asked.push({
 						authorization: request.headers.get("authorization"),
 						body: await request.json(),
@@ -142,121 +183,97 @@ test(
 					return Response.json({
 						token,
 						expiresAt: Date.now() + 15 * 60_000,
-						document: {
-							id: "D_1",
-							repository: "octo-org/score",
-							url: `${origin}/octo-org/score/plan`,
-						},
+						document: { id: "D_1", repository: "octo-org/score", url: document },
 					});
 				}
 				// Chopin is out of reach for the build channel; the Planner keeps going regardless.
 				return new Response(null, { status: 503 });
 			},
 		});
-		let origin: string = `http://127.0.0.1:${chopin.port}`;
-		let directory = await mkdtemp(join(scratch, "backend-"));
-		let script = join(directory, "backend.ts");
-		let log = join(directory, "launches.jsonl");
+		let origin = `http://127.0.0.1:${chopin.port}`;
+		let document = `${origin}/octo-org/score/plan`;
+		let state = await realpath(await mkdtemp(join(scratch, "state-")));
+		let script = join(state, "backend.ts");
+		let log = join(state, "launches.jsonl");
 		await writeFile(script, BACKEND);
 		let root = await checkout();
-		let document = `${origin}/octo-org/score/plan`;
-		let state = await mkdtemp(join(scratch, "state-"));
-		// The Planner's folder: stable per document, under the base dir. Beside it are its tokens and
-		// the disk its microVM keeps its own clone on.
-		let worktree = join(state, "planners", "octo-org", "score", "D_1");
-		// Its repository, as its microVM has it (the stand-in's guests keep theirs in `work`).
-		let clone = join(state, "work", "score");
-		let connector = Bun.spawn([
-			process.execPath,
-			"--no-env-file",
-			join(import.meta.dir, "testing", "chopin-on-host.ts"),
-			"connect",
-			root,
-			"--planner",
-			document,
-			"--planner-command",
-			`${process.execPath} ${script} ${log}`,
-			"--env",
-			"SOME_FLAG=1",
-			"--",
-			process.execPath,
-		], {
-			env: {
-				...process.env,
-				CHOPIN_URL: origin,
-				CHOPIN_CONNECTOR_STATE_DIR: state,
-				...COLD,
+		let sandbox = hostSandbox();
+		let printed = "";
+		let terminal = {
+			write: (text: string) => {
+				printed += text;
+				return true;
 			},
-			stdout: "pipe",
-			stderr: "pipe",
+		};
+		let abort = new AbortController();
+		let serving = servePlanners({
+			url: origin,
+			machine: MACHINE,
+			documents: [{ id: "D_1", url: document }],
+			command: [process.execPath, script, log],
+			checkouts: localCheckouts({ "octo-org/score": root }),
+			directory: state,
+			output: createOutput(terminal, terminal, {}),
+			signal: abort.signal,
+			sandbox,
+			env: { SOME_FLAG: "1" },
 		});
-		let output = Promise.all([
-			new Response(connector.stdout).text(),
-			new Response(connector.stderr).text(),
-		]);
+		let guests = join(state, "guests");
+		let tokenFile = "";
+		let running = 0;
 		try {
 			await until(async () => (await entries(log)).filter(entry => entry.argv).length >= 2, 15_000);
 			let launches = (await entries(log)).filter(entry => entry.argv);
-			let checkoutRoot = await realpath(root);
-			expect(launches.map(launch => launch.env)).toEqual([
-				{
+			expect(launches.map(launch => launch.argv.slice(1))).toEqual([[script, log], [script, log]]);
+			for (let [index, launch] of launches.entries()) {
+				expect(launch.env).toMatchObject({
 					CHOPIN_URL: origin,
 					CHOPIN_DOCUMENT: document,
-					CHOPIN_PLANNER_TOKEN: issued[0],
-					CHOPIN_PLANNER_TOKEN_FILE: join(`${worktree}.tokens`, "planner"),
-					CHOPIN_CHECKOUT: checkoutRoot,
-					CHOPIN_WORKTREE: clone,
+					CHOPIN_PLANNER_TOKEN: issued[index],
+					// Its repository, as its sandbox has it (the stand-in's guests keep theirs in `work`).
+					CHOPIN_WORKTREE: join(sandbox.work, "score"),
 					SOME_FLAG: "1",
-				},
-				{
-					CHOPIN_URL: origin,
-					CHOPIN_DOCUMENT: document,
-					CHOPIN_PLANNER_TOKEN: issued[1],
-					CHOPIN_PLANNER_TOKEN_FILE: join(`${worktree}.tokens`, "planner"),
-					CHOPIN_CHECKOUT: checkoutRoot,
-					CHOPIN_WORKTREE: clone,
-					SOME_FLAG: "1",
-				},
+				});
+				// Its checkout and its tokens are its launch's own, in a folder of its own.
+				let folder = dirname(launch.env.CHOPIN_CHECKOUT);
+				expect(dirname(folder)).toBe(guests);
+				expect(launch.env.CHOPIN_CHECKOUT).toBe(join(folder, "repo"));
+				expect(launch.env.CHOPIN_PLANNER_TOKEN_FILE).toBe(join(folder, "launch.tokens", "planner"));
+			}
+			// Each launch is a new one, with folders of its own.
+			expect(launches[0].env.CHOPIN_CHECKOUT).not.toBe(launches[1].env.CHOPIN_CHECKOUT);
+			// Asked for by the id Chopin named, with the machine's token.
+			expect(asked.slice(0, 2)).toEqual([
+				{ authorization: `Bearer ${MACHINE}`, body: { document: "D_1" } },
+				{ authorization: `Bearer ${MACHINE}`, body: { document: "D_1" } },
 			]);
-			// The connector makes the folders above it private, and the Planner's disk beside them; no
-			// worktree of the checkout is made on the host.
-			for (let folder of [join(state, "planners"), dirname(dirname(worktree)), dirname(worktree)]) {
+			// The folders above its own are private, and its disk is beside them while it runs here.
+			for (let folder of [guests, join(guests, "planners")]) {
 				expect(((await stat(folder)).mode & 0o777).toString(8)).toBe("700");
 			}
-			expect(await stat(worktree).catch(() => "missing")).toBe("missing");
-			expect(existsSync(`${worktree}.disk`)).toBe(true);
+			expect(existsSync(join(guests, "planners", "D_1.disk"))).toBe(true);
 			expect(
 				git(root, "worktree", "list", "--porcelain").split("\n")
 					.filter(line => line.startsWith("worktree ")),
 			).toHaveLength(1);
-			expect(launches.map(launch => launch.argv.slice(1))).toEqual([[script, log], [script, log]]);
-			expect(asked).toEqual([
-				{ authorization: `Bearer ${MACHINE}`, body: { document } },
-				{ authorization: `Bearer ${MACHINE}`, body: { document } },
-			]);
-
 			// The running backend can read its current credential, privately, whenever its link needs one.
-			let tokenFile = join(`${worktree}.tokens`, "planner");
+			tokenFile = launches[1].env.CHOPIN_PLANNER_TOKEN_FILE;
 			expect(((await stat(tokenFile)).mode & 0o777).toString(8)).toBe("600");
 			expect((await readFile(tokenFile, "utf8")).trim()).toBe(issued[1]);
-
-			connector.kill("SIGINT");
-			expect(await Promise.race([connector.exited, Bun.sleep(10_000).then(() => "timed out")]))
-				.toBe(0);
-			expect(await stat(tokenFile).catch(() => "missing")).toBe("missing");
-			let running = launches[1].pid as number;
-			expect((await entries(log)).filter(entry => entry.stopped)).toEqual([{ stopped: running }]);
-			expect(() => process.kill(running, 0)).toThrow();
-			let [stdout, stderr] = await output;
-			for (let token of issued) {
-				expect(stdout).not.toContain(token);
-				expect(stderr).not.toContain(token);
-			}
-			expect(stdout).toContain("Planner for");
+			running = launches[1].pid as number;
 		} finally {
-			connector.kill("SIGKILL");
+			abort.abort();
+			await serving;
 			await chopin.stop(true);
 		}
+		expect(await stat(tokenFile).catch(() => "missing")).toBe("missing");
+		expect((await entries(log)).filter(entry => entry.stopped)).toEqual([{ stopped: running }]);
+		expect(() => process.kill(running, 0)).toThrow();
+		// It left the machine: nothing of its launches or its disk is here.
+		expect(await readdir(join(guests, "planners"))).toEqual([]);
+		expect((await readdir(guests)).filter(name => name !== "planners")).toEqual([]);
+		for (let token of issued) expect(printed).not.toContain(token);
+		expect(printed).toContain("Planner for D_1");
 	},
 	30_000,
 );
@@ -272,108 +289,6 @@ process.on("SIGTERM", () => {
 });
 setInterval(() => {}, 1000);
 `;
-
-test(
-	"on a terminal, a machine paired again after its token was revoked stops the old Planner backend and starts one with a credential from its new token",
-	async () => {
-		const REVOKED = `chopin_m_${"R".repeat(43)}`;
-		let directory = await mkdtemp(join(scratch, "repair-"));
-		let script = join(directory, "backend.ts");
-		let log = join(directory, "launches.jsonl");
-		await writeFile(script, STAYING_BACKEND);
-		let issued: Array<{ machine: string; token: string }> = [];
-		let chopin = serve({
-			hostname: "127.0.0.1",
-			port: 0,
-			async fetch(request): Promise<Response> {
-				let path = new URL(request.url).pathname;
-				let bearer = request.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
-				if (path === "/api/connector/pairings") {
-					return Response.json({ id: "pairing", secret: "secret", url: "http://x", code: "AB" });
-				}
-				if (path === "/api/connector/pairings/pairing/claim") {
-					return Response.json({ token: MACHINE });
-				}
-				if (path === "/api/connector/connections") {
-					if (bearer === MACHINE) return Response.json({ token: "connection-token" });
-					// The machine is revoked once its Planner backend is already running.
-					await until(async () => (await entries(log)).length >= 1, 15_000);
-					return Response.json({ error: "machine-revoked" }, { status: 401 });
-				}
-				if (path === "/api/connector/planner") {
-					let token = `chopin_p_${String(issued.length).padStart(43, "P")}`;
-					issued.push({ machine: bearer, token });
-					return Response.json({
-						token,
-						expiresAt: Date.now() + 15 * 60_000,
-						document: { id: "D_1", repository: "octo-org/score", url: document },
-					});
-				}
-				// Chopin is out of reach for the build channel; the Planner keeps going regardless.
-				return new Response(null, { status: 503 });
-			},
-		});
-		let origin = `http://127.0.0.1:${chopin.port}`;
-		let document = `${origin}/octo-org/score/plan`;
-		let home = await mkdtemp(join(scratch, "home-"));
-		await writeFile(
-			machineFile(home),
-			JSON.stringify({ servers: { [origin]: { token: REVOKED, label: "box" } } }),
-			{ mode: 0o600 },
-		);
-		let root = await checkout();
-		let output = "";
-		let connector = Bun.spawn([
-			process.execPath,
-			"--no-env-file",
-			join(import.meta.dir, "testing", "chopin-on-host.ts"),
-			"connect",
-			root,
-			"--planner",
-			document,
-			"--planner-command",
-			`${process.execPath} ${script} ${log}`,
-			"--",
-			process.execPath,
-		], {
-			env: {
-				...process.env,
-				CHOPIN_URL: origin,
-				CHOPIN_HOME: home,
-				CHOPIN_CONNECTOR_STATE_DIR: "",
-				...COLD,
-			},
-			terminal: {
-				cols: 200,
-				rows: 24,
-				data(_terminal, data) {
-					output += new TextDecoder().decode(data);
-				},
-			},
-		});
-		try {
-			await until(async () => (await entries(log)).filter(entry => entry.pid).length >= 2, 20_000);
-			let [first, stopped, second] = await entries(log);
-			expect(output).toContain("needs pairing with Chopin again");
-			expect(issued.map(credential => credential.machine)).toEqual([REVOKED, MACHINE]);
-			// The old backend stopped before the new one started, which holds the new token's credential.
-			expect(stopped).toEqual({ stopped: first.pid });
-			expect(first.token).toBe(issued[0]!.token);
-			expect(second.token).toBe(issued[1]!.token);
-			expect(alive(first.pid)).toBe(false);
-
-			connector.kill("SIGINT");
-			expect(await Promise.race([connector.exited, Bun.sleep(10_000).then(() => "timed out")]))
-				.toBe(0);
-			expect((await entries(log)).at(-1)).toEqual({ stopped: second.pid });
-		} finally {
-			connector.kill("SIGKILL");
-			connector.terminal?.close();
-			await chopin.stop(true);
-		}
-	},
-	40_000,
-);
 
 /**
  * A backend that forks a helper which ignores SIGTERM, as a shell wrapper or a language server
@@ -403,7 +318,7 @@ function alive(pid: number) {
 }
 
 test.skipIf(process.platform === "win32")(
-	"a backend works in a clone of its own, made before it starts with the checkout's objects copied, kept between its starts, and adds nothing to the person's repository",
+	"a backend works in a clone of its own, made before it starts with its repository's objects copied, and adds nothing to the repository it came from",
 	async () => {
 		let chopin = serve({
 			hostname: "127.0.0.1",
@@ -431,7 +346,7 @@ test.skipIf(process.platform === "win32")(
 				machine: MACHINE,
 				documents: ["D_1"],
 				command: [process.execPath, script, log],
-				checkouts: checkouts({ directory: state, registered: { "octo-org/score": root } }),
+				checkouts: localCheckouts({ "octo-org/score": root }),
 				directory: state,
 				output: createOutput(quiet, quiet, {}),
 				signal: abort.signal,
@@ -450,17 +365,12 @@ test.skipIf(process.platform === "win32")(
 			expect(await realpath(first.cwd)).toBe(await realpath(clone));
 			expect(await readFile(join(clone, "sample.txt"), "utf8")).toBe("sample");
 			expect(git(clone, "rev-parse", "HEAD")).toBe(git(root, "rev-parse", "HEAD"));
-			// Its objects are its own: it reads nothing of the person's once it is made.
+			// Its objects are its own: it reads nothing of where it came from once it is made.
 			expect(existsSync(join(clone, ".git", "objects", "info", "alternates"))).toBe(false);
 			expect(
 				git(root, "worktree", "list", "--porcelain").split("\n")
 					.filter(line => line.startsWith("worktree ")),
 			).toHaveLength(1);
-			// What it keeps on its disk is there at its next start, however the checkout moved since.
-			await writeFile(join(clone, "notes.md"), "kept");
-			git(root, "commit", "-q", "--allow-empty", "-m", "moved on");
-			await started();
-			expect(await readFile(join(clone, "notes.md"), "utf8")).toBe("kept");
 		} finally {
 			await chopin.stop(true);
 		}
@@ -469,14 +379,13 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
-	"a backend's credential files and its disk are made while Chopin mints its GitHub token",
+	"a backend's credential files are made while Chopin mints its GitHub token, which its clone waits for",
 	async () => {
 		let state = await mkdtemp(join(scratch, "overlap-state-"));
-		let disk = join(state, "planners", "octo-org", "score", "D_1.disk");
 		let sandbox = hostSandbox();
 		let mcpAsked = Promise.withResolvers<void>();
 		/** What the launch had made by the time Chopin answered for its GitHub token. */
-		let made: { mcp: boolean; disk: boolean } | undefined;
+		let made: { mcp: boolean } | undefined;
 		let chopin = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
@@ -485,16 +394,12 @@ test.skipIf(process.platform === "win32")(
 				if (path === "/api/connector/mcp-token") mcpAsked.resolve();
 				if (path === "/api/connector/github-token") {
 					// GitHub is slow to mint it: the launch goes on meanwhile, or waits out the five seconds.
-					let ready = async () => {
-						await mcpAsked.promise;
-						await until(async () => existsSync(disk), 5_000);
-					};
-					await Promise.race([ready(), Bun.sleep(5_000)]).catch(() => {});
+					await Promise.race([mcpAsked.promise, Bun.sleep(5_000)]);
 					let mcp = await Promise.race([
 						mcpAsked.promise.then(() => true),
 						Bun.sleep(0).then(() => false),
 					]);
-					made ??= { mcp, disk: existsSync(disk) };
+					made ??= { mcp };
 				}
 				return await answerTokens(request) ?? Response.json({
 					token: `chopin_p_${"P".repeat(43)}`,
@@ -514,7 +419,7 @@ test.skipIf(process.platform === "win32")(
 			machine: MACHINE,
 			documents: ["D_1"],
 			command: [process.execPath, script, log],
-			checkouts: checkouts({ directory: state, registered: { "octo-org/score": root } }),
+			checkouts: localCheckouts({ "octo-org/score": root }),
 			directory: state,
 			output: createOutput(quiet, quiet, {}),
 			signal: abort.signal,
@@ -522,7 +427,7 @@ test.skipIf(process.platform === "win32")(
 		});
 		try {
 			await until(async () => (await entries(log)).length >= 1, 20_000);
-			expect(made).toEqual({ mcp: true, disk: true });
+			expect(made).toEqual({ mcp: true });
 			// It still starts only once all of it is there, in its repository.
 			let [launched] = await entries(log);
 			expect(launched.worktree).toBe(join(sandbox.work, "score"));
@@ -537,13 +442,104 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
+	"a Planner on people's AI accounts keeps its sessions in a login of its own to its repository's database, ended as it stops",
+	async () => {
+		let state = await mkdtemp(join(scratch, "repository-store-"));
+		let adapter = join(state, "adapter");
+		await mkdir(adapter, { recursive: true });
+		await writeFile(join(adapter, "postgres.js"), "export default {};\n");
+		let database = `r_${"d".repeat(40)}`;
+		let login = `${database}_00000000000000bb`;
+		let credential = `chopin_p_${"P".repeat(43)}`;
+		let asked: unknown[] = [];
+		let ended: unknown[] = [];
+		let chopin = serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				let path = new URL(request.url).pathname;
+				if (path === "/api/connector/repository-store") {
+					asked.push(await request.json());
+					return Response.json({
+						url: `postgresql://${login}@db.example.com:5432/${database}?sslmode=verify-full`,
+						password: "the-planner-database-password",
+						login,
+						expiresAt: Date.now() + 1_800_000,
+						validMs: 1_800_000,
+					});
+				}
+				if (path === "/api/connector/repository-store/end") {
+					ended.push(await request.json());
+					return Response.json({ ended: true });
+				}
+				return Response.json({
+					token: credential,
+					expiresAt: Date.now() + 15 * 60_000,
+					ai: "chopin",
+					document: { id: "D_1", repository: "octo-org/score", url: "http://x" },
+				});
+			},
+		});
+		let root = await checkout();
+		let script = join(state, "backend.ts");
+		let log = join(state, "launches.jsonl");
+		await writeFile(
+			script,
+			`import { appendFileSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+let atomic = process.env.ATOMIC_CODING_AGENT_DIR;
+let settings = JSON.parse(readFileSync(join(atomic, "settings.json"), "utf8"));
+appendFileSync(process.argv[2], JSON.stringify({
+	url: settings.storage.options.url,
+	password: readFileSync(settings.storage.secrets.password.file, "utf8"),
+}) + "\\n");
+setInterval(() => {}, 1000);
+`,
+		);
+		let abort = new AbortController();
+		let quiet = { write: () => true };
+		let serving = servePlanners({
+			url: `http://127.0.0.1:${chopin.port}`,
+			machine: MACHINE,
+			documents: ["D_1"],
+			command: [process.execPath, script, log],
+			checkouts: localCheckouts({ "octo-org/score": root }),
+			directory: state,
+			output: createOutput(quiet, quiet, {}),
+			signal: abort.signal,
+			sandbox: hostSandbox(),
+			agentStore: new AgentStore(
+				"postgresql://db.example.com:5432/m_1",
+				adapter,
+				{ url: `http://127.0.0.1:${chopin.port}`, machine: MACHINE },
+			),
+		});
+		try {
+			await until(async () => (await entries(log)).length >= 1, 20_000);
+			expect(await entries(log)).toEqual([{
+				url: `postgresql://${login}@db.example.com:5432/${database}?sslmode=verify-full`,
+				password: "the-planner-database-password",
+			}]);
+			expect(asked).toEqual([{ planner: credential }]);
+			expect(ended).toEqual([]);
+		} finally {
+			abort.abort();
+			await serving;
+			await chopin.stop(true);
+		}
+		expect(ended).toEqual([{ login }]);
+	},
+	30_000,
+);
+
+test.skipIf(process.platform === "win32")(
 	"a Planner a writer reset in Chopin since its disk was made starts on a new disk, which records that reset",
 	async () => {
 		let state = await mkdtemp(join(scratch, "reset-state-"));
-		let folder = join(state, "planners", "octo-org", "score");
-		await mkdir(join(folder, "D_1.agent"), { recursive: true });
+		// Its disk while it runs here, from a start before the reset.
+		let folder = join(state, "guests", "planners");
+		await mkdir(folder, { recursive: true, mode: 0o700 });
 		await writeFile(join(folder, "D_1.disk"), "made before the reset");
-		await writeFile(join(folder, "D_1.agent", "session.json"), "{}");
 		await writeFile(join(folder, "D_1.reset"), "1000\n");
 		let chopin = Bun.serve({
 			hostname: "127.0.0.1",
@@ -568,7 +564,7 @@ test.skipIf(process.platform === "win32")(
 			machine: MACHINE,
 			documents: ["D_1"],
 			command: [process.execPath, script, log],
-			checkouts: checkouts({ directory: state, registered: { "octo-org/score": root } }),
+			checkouts: localCheckouts({ "octo-org/score": root }),
 			directory: state,
 			output: createOutput({ write: (text: string) => (said += text, true) }, quiet, {}),
 			signal: abort.signal,
@@ -577,7 +573,6 @@ test.skipIf(process.platform === "win32")(
 		try {
 			await until(async () => (await entries(log)).length >= 1, 20_000);
 			expect(await readFile(join(folder, "D_1.disk"), "utf8")).toBe("");
-			expect(existsSync(join(folder, "D_1.agent", "session.json"))).toBe(false);
 			expect((await readFile(join(folder, "D_1.reset"), "utf8")).trim()).toBe("2000");
 			expect(said).toContain(
 				"Removed the disk of D_1's Planner (octo-org/score): its Planner was "
@@ -606,7 +601,7 @@ test.skipIf(process.platform === "win32")(
 				}),
 		});
 		let directory = await mkdtemp(join(scratch, "forking-"));
-		// Its checkout too, as a registered one is: a git checkout.
+		// The repository its launches clone, as GitHub has it.
 		repository(directory);
 		let script = join(directory, "backend.ts");
 		let log = join(directory, "launches.jsonl");
@@ -619,7 +614,7 @@ test.skipIf(process.platform === "win32")(
 			machine: MACHINE,
 			documents: ["D_1"],
 			command: [process.execPath, script, log],
-			checkouts: checkouts({ directory, registered: { "octo-org/score": directory } }),
+			checkouts: localCheckouts({ "octo-org/score": directory }),
 			directory,
 			output: createOutput(quiet, quiet, {}),
 			signal: abort.signal,
@@ -646,7 +641,10 @@ test.skipIf(process.platform === "win32")(
 	40_000,
 );
 
-/** A backend whose first launch can't find its interpreter, as `#!/usr/bin/env node` can't. */
+/**
+ * A backend whose first launch can't find its interpreter, as `#!/usr/bin/env node` can't, and then
+ * says more on its standard output, as a backend's log is.
+ */
 const FAILING_BACKEND = `
 import { appendFileSync, readFileSync } from "node:fs";
 let log = process.argv[2];
@@ -656,15 +654,19 @@ appendFileSync(log, process.pid + "\\n");
 if (launches === 0) {
 	process.stderr.write("\\n/usr/bin/env: 'node': No such file or directory (ghp_${
 	"A".repeat(20)
-})\\nmore\\n");
-	process.exit(127);
+})\\n");
+	setTimeout(() => {
+		process.stdout.write("more\\n");
+		process.exit(127);
+	}, 100);
+} else {
+	process.on("SIGTERM", () => process.exit(0));
+	setInterval(() => {}, 1000);
 }
-process.on("SIGTERM", () => process.exit(0));
-setInterval(() => {}, 1000);
 `;
 
 test.skipIf(process.platform === "win32")(
-	"chopin status shows a Planner backend that exits early until one stays up",
+	"chopin status shows a Planner backend that exits early, by how it ended and the last lines it printed on either stream, scrubbed, until one stays up",
 	async () => {
 		let chopin = serve({
 			hostname: "127.0.0.1",
@@ -677,17 +679,16 @@ test.skipIf(process.platform === "win32")(
 				}),
 		});
 		let directory = await mkdtemp(join(scratch, "failing-"));
-		// Its checkout too, as a registered one is: a git checkout.
+		// The repository its launches clone, as GitHub has it.
 		repository(directory);
 		let script = join(directory, "backend.ts");
 		let log = join(directory, "launches.log");
 		await writeFile(script, FAILING_BACKEND);
-		let release = await lockWorkspace(directory, directory, { planners: ["D_1"] });
+		let release = await lockWorkspace(directory, directory, { plannerCommand: true });
 		let host: ServiceHost = {
 			platform: "linux",
 			home: directory,
 			user: "ada",
-			uid: 501,
 			env: {},
 			run: async () => ({ code: 1, stdout: "", stderr: "" }),
 		};
@@ -701,7 +702,7 @@ test.skipIf(process.platform === "win32")(
 			machine: MACHINE,
 			documents: ["D_1"],
 			command: [process.execPath, script, log],
-			checkouts: checkouts({ directory, registered: { "octo-org/score": directory } }),
+			checkouts: localCheckouts({ "octo-org/score": directory }),
 			directory,
 			output: createOutput(quiet, quiet, {}),
 			signal: abort.signal,
@@ -716,17 +717,24 @@ test.skipIf(process.platform === "win32")(
 				kind: "planner",
 				document: "D_1",
 				how: "exit 127",
-				stderr: "/usr/bin/env: 'node': No such file or directory ([redacted])",
+				lines: [
+					{
+						source: "backend",
+						text: "/usr/bin/env: 'node': No such file or directory ([redacted])",
+					},
+					{ source: "backend", text: "more" },
+				],
 				at: expect.any(String),
 				retryAt: expect.any(String),
 			});
 			expect(formatStatus(report, Date.parse(failure!.retryAt!) - 22_000)).toContain(
-				"              Planner for D_1: failing (exit 127: /usr/bin/env: 'node': No such file or "
-					+ "directory ([redacted])), retrying in 22s",
+				"              Planner for D_1: failing (exit 127: more), retrying in 22s",
 			);
+			// Never a credential it printed.
+			expect(JSON.stringify(report)).not.toContain("ghp_");
 			// The next launch stays up, so the failure goes.
 			await until(async () => !(await status()).connectors[0]?.failures, 10_000);
-			expect(formatStatus(await status())).toContain("              Planner for D_1");
+			expect(formatStatus(await status()).join("\n")).not.toContain("Planner for D_1");
 		} finally {
 			abort.abort();
 			await serving;
@@ -753,7 +761,7 @@ test.skipIf(process.platform === "win32")(
 				}),
 		});
 		let directory = await mkdtemp(join(scratch, "leaking-"));
-		// Its checkout too, as a registered one is: a git checkout.
+		// The repository its launches clone, as GitHub has it.
 		repository(directory);
 		let script = join(directory, "backend.ts");
 		await writeFile(
@@ -761,12 +769,11 @@ test.skipIf(process.platform === "win32")(
 			"process.stderr.write(`CHOPIN_PLANNER_TOKEN=${process.env.CHOPIN_PLANNER_TOKEN} "
 				+ "OPAQUE_API_KEY=${process.env.OPAQUE_API_KEY}\\n`);\nprocess.exit(127);\n",
 		);
-		let release = await lockWorkspace(directory, directory, { planners: ["D_1"] });
+		let release = await lockWorkspace(directory, directory, { plannerCommand: true });
 		let host: ServiceHost = {
 			platform: "linux",
 			home: directory,
 			user: "ada",
-			uid: 501,
 			env: {},
 			run: async () => ({ code: 1, stdout: "", stderr: "" }),
 		};
@@ -789,7 +796,7 @@ test.skipIf(process.platform === "win32")(
 			machine: MACHINE,
 			documents: ["D_1"],
 			command: [process.execPath, script],
-			checkouts: checkouts({ directory, registered: { "octo-org/score": directory } }),
+			checkouts: localCheckouts({ "octo-org/score": directory }),
 			directory,
 			output: createOutput(capture, capture, {}),
 			signal: abort.signal,
@@ -801,9 +808,10 @@ test.skipIf(process.platform === "win32")(
 			abort.abort();
 			await serving;
 			let report = await status();
-			expect(report.connectors[0]!.failures![0]!.stderr).toBe(
-				"CHOPIN_PLANNER_TOKEN=[redacted] OPAQUE_API_KEY=[redacted]",
-			);
+			// What it printed is kept, with neither in it.
+			expect(report.connectors[0]!.failures![0]!.lines).toEqual([
+				{ source: "backend", text: "CHOPIN_PLANNER_TOKEN=[redacted] OPAQUE_API_KEY=[redacted]" },
+			]);
 			let failures = await readFile(
 				join(
 					directory,
@@ -821,112 +829,9 @@ test.skipIf(process.platform === "win32")(
 				expect({ where, token: text.includes(token), secret: text.includes(secret) })
 					.toEqual({ where, token: false, secret: false });
 			}
+			// This terminal says how it ended, and nothing it printed; Chopin hears only its kind.
 			expect(written).toContain("Planner for D_1 exited (exit 127)");
-		} finally {
-			process.stderr.write = stderr;
-			abort.abort();
-			await serving;
-			await release();
-			await chopin.stop(true);
-		}
-	},
-	30_000,
-);
-
-test.skipIf(process.platform === "win32")(
-	"a Planner stderr line too long to mask is dropped whole, so a credential split across it leaks nowhere",
-	async () => {
-		let token = `chopin_p_${"Kq4Zt9Wm".repeat(6).slice(0, 43)}`;
-		let marker = "[chopin: dropped a stderr line longer than 65536 characters]";
-		let chopin = serve({
-			hostname: "127.0.0.1",
-			port: 0,
-			fetch: () =>
-				Response.json({
-					token,
-					expiresAt: Date.now() + 15 * 60_000,
-					document: { id: "D_1", repository: "octo-org/score" },
-				}),
-		});
-		let directory = await mkdtemp(join(scratch, "long-line-"));
-		// Its checkout too, as a registered one is: a git checkout.
-		repository(directory);
-		let script = join(directory, "backend.ts");
-		// The first 8 characters of the credential end a 65,545-character piece without a newline;
-		// the rest comes after a pause, then a normal line. Only the first start prints it: the
-		// Planner starts again on a backoff that may be a few milliseconds, and a second start
-		// printing the line before the test stops it would be a second, legitimate drop.
-		await writeFile(
-			script,
-			[
-				"import { existsSync, writeFileSync } from 'node:fs';",
-				`let ran = ${JSON.stringify(join(directory, "ran"))};`,
-				"if (existsSync(ran)) setInterval(() => {}, 1000);",
-				"else {",
-				"writeFileSync(ran, '');",
-				"let token = process.env.CHOPIN_PLANNER_TOKEN;",
-				"process.stderr.write(`${'x'.repeat(65536)} ${token.slice(0, 8)}`, () => setTimeout(() => {",
-				"\tprocess.stderr.write(`${token.slice(8)}\\nnext CHOPIN_PLANNER_TOKEN=${token}\\n`,",
-				"\t\t() => process.exit(127));",
-				"}, 300));",
-				"}",
-				"",
-			].join("\n"),
-		);
-		let release = await lockWorkspace(directory, directory, { planners: ["D_1"] });
-		let host: ServiceHost = {
-			platform: "linux",
-			home: directory,
-			user: "ada",
-			uid: 501,
-			env: {},
-			run: async () => ({ code: 1, stdout: "", stderr: "" }),
-		};
-		let status = () =>
-			collectStatus({ directory, server: "https://chopin.example", source: "config", host });
-		let written = "";
-		let capture = {
-			write: (chunk: string | Uint8Array) => {
-				written += String(chunk);
-				return true;
-			},
-		};
-		let stderr = process.stderr.write;
-		process.stderr.write = capture.write as typeof process.stderr.write;
-		let abort = new AbortController();
-		let serving = servePlanners({
-			sandbox: HOST_SANDBOX,
-			url: `http://127.0.0.1:${chopin.port}`,
-			machine: MACHINE,
-			documents: ["D_1"],
-			command: [process.execPath, script],
-			checkouts: checkouts({ directory, registered: { "octo-org/score": directory } }),
-			directory,
-			output: createOutput(capture, capture, {}),
-			signal: abort.signal,
-			failures: startFailures(directory, directory),
-		});
-		try {
-			await until(async () => !!(await status()).connectors[0]?.failures, 10_000);
-			abort.abort();
-			await serving;
-			let report = await status();
-			let failures = await readFile(
-				join(
-					directory,
-					`${new Bun.CryptoHasher("sha256").update(directory).digest("hex")}.failures.json`,
-				),
-				"utf8",
-			);
-			let pieces = Array.from({ length: token.length - 7 }, (_, at) => token.slice(at, at + 8));
-			let shown = { failures, status: formatStatus(report).join("\n"), written };
-			for (let [where, text] of Object.entries(shown)) {
-				expect({ where, leaked: pieces.filter(piece => text.includes(piece)) })
-					.toEqual({ where, leaked: [] });
-			}
-			expect(written.split(marker).length - 1).toBe(1);
-			expect(written).toContain(`${marker}\nnext CHOPIN_PLANNER_TOKEN=[redacted]\n`);
-			expect(report.connectors[0]!.failures![0]!.stderr).toBe(marker);
+			expect(written).not.toContain("CHOPIN_PLANNER_TOKEN=");
 		} finally {
 			process.stderr.write = stderr;
 			abort.abort();
@@ -960,65 +865,159 @@ process.on("SIGTERM", () => process.exit(0));
 setInterval(() => {}, 1000);
 `;
 
+for (let takesLines of [false, true]) {
+	test.skipIf(process.platform === "win32")(
+		takesLines
+			? "a Planner backend that keeps exiting early reports to a Chopin that takes them how it ended, the kind of failure and the last lines it printed, scrubbed, and clears it once one stays up"
+			: "a Planner backend that keeps exiting early reports to an older Chopin how it ended and the kind of failure, never the lines it printed, and clears it once one stays up",
+		async () => {
+			let reports: Array<{ authorization: string | null; body: any }> = [];
+			let chopin = serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				async fetch(request): Promise<Response> {
+					if (new URL(request.url).pathname === "/api/connector/planner/failure") {
+						reports.push({
+							authorization: request.headers.get("authorization"),
+							body: await request.json(),
+						});
+						return Response.json({ recorded: true });
+					}
+					return Response.json({
+						token: `chopin_p_${"P".repeat(43)}`,
+						expiresAt: Date.now() + 15 * 60_000,
+						document: { id: "D_1", repository: "octo-org/score", url: "http://x" },
+						...takesLines ? { takesLines: true } : {},
+					});
+				},
+			});
+			let directory = await mkdtemp(join(scratch, "reported-"));
+			// The repository its launches clone, as GitHub has it.
+			repository(directory);
+			let script = join(directory, "backend.ts");
+			await writeFile(script, REFUSING_BACKEND);
+			let release = await lockWorkspace(directory, directory, { plannerCommand: true });
+			let abort = new AbortController();
+			let quiet = { write: () => true };
+			let serving = servePlanners({
+				sandbox: HOST_SANDBOX,
+				url: `http://127.0.0.1:${chopin.port}`,
+				machine: MACHINE,
+				// Started by its address, as Chopin tells a connector; its reports name it by id.
+				documents: ["https://chopin.example/octo-org/score/plan"],
+				command: [process.execPath, script, join(directory, "launches.log"), userHome()],
+				checkouts: localCheckouts({ "octo-org/score": directory }),
+				directory,
+				output: createOutput(quiet, quiet, {}),
+				signal: abort.signal,
+				healthyMs: 1000,
+			});
+			try {
+				await until(async () => reports.length >= 3, 15_000);
+				let [first, second, cleared] = reports;
+				// How it ended and the kind of failure its last line tells; and, where Chopin takes them,
+				// the last lines it printed, scrubbed of what can be a credential.
+				let failure = (attempts: number) => ({
+					attempts,
+					how: "exit 1",
+					reason: "other",
+					...takesLines
+						? {
+							lines: [
+								"2026-11-04T02:05:16.714Z Attaching the document.",
+								`2026-11-04T02:05:16.715Z Stopped attaching: unsafe-checkout: ${userHome()}/src/score has a credential helper ([redacted])`,
+								"2026-11-04T02:05:16.716Z Exiting with code 1; starting again with a fresh credential.",
+							].map(text => ({ source: "backend", text })),
+						}
+						: {},
+					at: expect.any(Number),
+				});
+				expect(first!.authorization).toBe(`Bearer ${MACHINE}`);
+				expect(first!.body).toEqual({ document: "D_1", failure: failure(1) });
+				expect(second!.body).toEqual({ document: "D_1", failure: failure(2) });
+				// The third launch stays up, so what was reported goes.
+				expect(cleared!.body).toEqual({ document: "D_1" });
+				expect(JSON.stringify(reports)).not.toContain("ghp_");
+			} finally {
+				abort.abort();
+				await serving;
+				await release();
+				await chopin.stop(true);
+			}
+		},
+		30_000,
+	);
+}
+
 test.skipIf(process.platform === "win32")(
-	"a Planner backend that keeps exiting early reports to Chopin why, without credentials or the home directory, and clears it once one stays up",
+	"a Planner the machine's pool had no room for tells neither Chopin nor the machine's records of the other launches the connector named",
 	async () => {
-		let reports: Array<{ authorization: string | null; body: any }> = [];
+		let reports: unknown[] = [];
 		let chopin = serve({
 			hostname: "127.0.0.1",
 			port: 0,
 			async fetch(request): Promise<Response> {
 				if (new URL(request.url).pathname === "/api/connector/planner/failure") {
-					reports.push({
-						authorization: request.headers.get("authorization"),
-						body: await request.json(),
-					});
+					reports.push(await request.json());
 					return Response.json({ recorded: true });
 				}
 				return Response.json({
 					token: `chopin_p_${"P".repeat(43)}`,
 					expiresAt: Date.now() + 15 * 60_000,
 					document: { id: "D_1", repository: "octo-org/score", url: "http://x" },
+					takesLines: true,
 				});
 			},
 		});
-		let directory = await mkdtemp(join(scratch, "reported-"));
-		// Its checkout too, as a registered one is: a git checkout.
+		let directory = await mkdtemp(join(scratch, "no-room-"));
 		repository(directory);
-		let script = join(directory, "backend.ts");
-		await writeFile(script, REFUSING_BACKEND);
-		let release = await lockWorkspace(directory, directory, { planners: ["D_1"] });
+		let release = await lockWorkspace(directory, directory, { plannerCommand: true });
+		// Two other launches hold the machine; the connector's refusal names them.
+		let others = ["the build run-of-another", "the Planner of another-document"];
+		let full = hostSandbox({
+			spawn: () =>
+				awaitingStart("ignore", async () => {
+					throw new NoRoom(
+						roomRefusal(10, `2 agents (${others.join(", ")}) use 8 GiB of its 8 GiB memory limit`),
+					);
+				}),
+		});
 		let abort = new AbortController();
 		let quiet = { write: () => true };
+		let failures = startFailures(directory, directory);
 		let serving = servePlanners({
-			sandbox: HOST_SANDBOX,
+			sandbox: full,
 			url: `http://127.0.0.1:${chopin.port}`,
 			machine: MACHINE,
-			// Started by its address, as Chopin tells a connector; its reports name it by id.
-			documents: ["https://chopin.example/octo-org/score/plan"],
-			command: [process.execPath, script, join(directory, "launches.log"), homedir()],
-			checkouts: checkouts({ directory, registered: { "octo-org/score": directory } }),
+			documents: ["D_1"],
+			command: [process.execPath, "--version"],
+			checkouts: localCheckouts({ "octo-org/score": directory }),
 			directory,
 			output: createOutput(quiet, quiet, {}),
 			signal: abort.signal,
+			failures,
 			healthyMs: 1000,
 		});
 		try {
-			await until(async () => reports.length >= 3, 15_000);
-			let [first, second, cleared] = reports;
-			let failure = (attempts: number) => ({
-				attempts,
-				how: "exit 1",
-				reason:
-					"Stopped attaching: unsafe-checkout: ~/src/score has a credential helper ([redacted])",
-				at: expect.any(Number),
-			});
-			expect(first!.authorization).toBe(`Bearer ${MACHINE}`);
-			expect(first!.body).toEqual({ document: "D_1", failure: failure(1) });
-			expect(second!.body).toEqual({ document: "D_1", failure: failure(2) });
-			// The third launch stays up, so what was reported goes.
-			expect(cleared!.body).toEqual({ document: "D_1" });
-			expect(JSON.stringify(reports)).not.toContain("ghp_");
+			await until(async () => reports.length >= 1, 15_000);
+			let kept = await readFile(
+				join(
+					directory,
+					`${new Bun.CryptoHasher("sha256").update(directory).digest("hex")}.failures.json`,
+				),
+				"utf8",
+			);
+			for (let [where, text] of Object.entries({ reports: JSON.stringify(reports), kept })) {
+				for (let other of ["run-of-another", "another-document", "no room"]) {
+					expect({ where, other, told: text.includes(other) }).toEqual({
+						where,
+						other,
+						told: false,
+					});
+				}
+			}
+			expect(reports[0]).toMatchObject({ document: "D_1", failure: { attempts: 1 } });
+			expect((reports[0] as { failure: object }).failure).not.toHaveProperty("lines");
 		} finally {
 			abort.abort();
 			await serving;
@@ -1064,11 +1063,11 @@ test.skipIf(process.platform === "win32")(
 			},
 		});
 		let directory = await mkdtemp(join(scratch, "unknown-report-"));
-		// Its checkout too, as a registered one is: a git checkout.
+		// The repository its launches clone, as GitHub has it.
 		repository(directory);
 		let script = join(directory, "backend.ts");
 		await writeFile(script, "process.exit(1);\n");
-		let release = await lockWorkspace(directory, directory, { planners: ["D_1"] });
+		let release = await lockWorkspace(directory, directory, { plannerCommand: true });
 		let abort = new AbortController();
 		let quiet = { write: () => true };
 		let serving = servePlanners({
@@ -1077,7 +1076,7 @@ test.skipIf(process.platform === "win32")(
 			machine: MACHINE,
 			documents: ["D_1"],
 			command: [process.execPath, script],
-			checkouts: checkouts({ directory, registered: { "octo-org/score": directory } }),
+			checkouts: localCheckouts({ "octo-org/score": directory }),
 			directory,
 			output: createOutput(quiet, quiet, {}),
 			signal: abort.signal,
@@ -1107,43 +1106,45 @@ test.skipIf(process.platform === "win32")(
 			fetch: () =>
 				asked++
 					? Response.json({}, { status: 404 })
-					: Response.json({ token: `chopin_p_${"P".repeat(43)}`, expiresAt: Date.now() + 60_000 }),
+					: Response.json({
+						token: `chopin_p_${"P".repeat(43)}`,
+						expiresAt: Date.now() + 60_000,
+						document: { id: "D_1", repository: "octo-org/score" },
+					}),
 		});
 		let directory = await mkdtemp(join(scratch, "refused-"));
-		// Its checkout too, as a registered one is: a git checkout.
+		// The repository its launches clone, as GitHub has it.
 		repository(directory);
 		let script = join(directory, "backend.ts");
 		await writeFile(script, "process.stderr.write('node: not found\\n');\nprocess.exit(127);\n");
-		let release = await lockWorkspace(directory, directory, { planners: ["D_1"] });
+		let release = await lockWorkspace(directory, directory, { plannerCommand: true });
 		let host: ServiceHost = {
 			platform: "linux",
 			home: directory,
 			user: "ada",
-			uid: 501,
 			env: {},
 			run: async () => ({ code: 1, stdout: "", stderr: "" }),
 		};
 		let quiet = { write: () => true };
+		let abort = new AbortController();
+		// The backend exits 127, then Chopin refuses the next credential, which ends the Planner.
+		let serving = servePlanners({
+			sandbox: HOST_SANDBOX,
+			url: `http://127.0.0.1:${chopin.port}`,
+			machine: MACHINE,
+			documents: ["D_1"],
+			command: [process.execPath, script],
+			checkouts: localCheckouts({ "octo-org/score": directory }),
+			directory,
+			output: createOutput(quiet, quiet, {}),
+			signal: abort.signal,
+			failures: startFailures(directory, directory),
+		});
+		let status = () =>
+			collectStatus({ directory, server: "https://chopin.example", source: "config", host });
 		try {
-			// The backend exits 127, then Chopin refuses the next credential, which ends the Planner.
-			await servePlanners({
-				sandbox: HOST_SANDBOX,
-				url: `http://127.0.0.1:${chopin.port}`,
-				machine: MACHINE,
-				documents: ["D_1"],
-				command: [process.execPath, script],
-				checkouts: checkouts({ directory, registered: { "octo-org/score": directory } }),
-				directory,
-				output: createOutput(quiet, quiet, {}),
-				signal: new AbortController().signal,
-				failures: startFailures(directory, directory),
-			});
-			let report = await collectStatus({
-				directory,
-				server: "https://chopin.example",
-				source: "config",
-				host,
-			});
+			await until(async () => !!(await status()).connectors[0]?.failures?.[0]?.stopped, 20_000);
+			let report = await status();
 			expect(report.connectors[0]!.failures).toEqual([{
 				kind: "planner",
 				document: "D_1",
@@ -1155,6 +1156,8 @@ test.skipIf(process.platform === "win32")(
 				"              Planner for D_1: stopped: Chopin refused the request (http-404).",
 			);
 		} finally {
+			abort.abort();
+			await serving;
 			await release();
 			await chopin.stop(true);
 		}
@@ -1172,6 +1175,116 @@ test("on Windows a stopped backend's process tree is ended with taskkill", async
 	// Where taskkill cannot end it, the backend itself still is.
 	await stopBackend(backend, { platform: "win32", run: async () => 1, graceMs: 5_000 });
 	expect(backend.kill).toHaveBeenCalledTimes(1);
+});
+
+test("stopBackend awaits stopSession for a session launch without invoking taskkill", async () => {
+	let stopped: number[] = [];
+	let backend = {
+		pid: 4321,
+		kill: mock(() => true),
+		stopSession: async (graceMs: number) => {
+			stopped.push(graceMs);
+		},
+	};
+	let run = mock(async (_command: string[]) => 0);
+	await stopBackend(backend, { platform: "win32", run, graceMs: 5_000 });
+	await stopBackend(backend, { platform: "linux", run, graceMs: 2_500 });
+	expect(stopped).toEqual([5_000, 2_500]);
+	expect(run).not.toHaveBeenCalled();
+	expect(backend.kill).not.toHaveBeenCalled();
+});
+
+test("a session Planner that exits on its own still awaits stopSession before dispatchedPlanners.stop returns", async () => {
+	let root = await checkout();
+	let directory = await mkdtemp(join(scratch, "planner-stop-session-"));
+	let chopin = serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch() {
+			return Response.json({
+				token: `chopin_p_${"P".repeat(43)}`,
+				expiresAt: Date.now() + 60_000,
+				document: { id: "doc-self-exit", repository: "octo-org/score" },
+			});
+		},
+	});
+	let releaseStopSession = Promise.withResolvers<void>();
+	let stopSessionCalled = Promise.withResolvers<void>();
+	let stopSessionDone = false;
+	let exitedSelf = Promise.withResolvers<void>();
+	let sessionSandbox: Sandbox = {
+		report: { engine: "windows" },
+		work: process.cwd(),
+		bridge: { command: process.execPath, args: [] },
+		spawn() {
+			let child = Object.assign(new EventEmitter(), {
+				stdin: null,
+				stdout: new PassThrough(),
+				stderr: new PassThrough(),
+				pid: 9_999_992,
+				exitCode: null as number | null,
+				signalCode: null as NodeJS.Signals | null,
+				kill: () => true,
+				stopSession: async () => {
+					stopSessionCalled.resolve();
+					await releaseStopSession.promise;
+					stopSessionDone = true;
+				},
+			});
+			setTimeout(() => {
+				child.emit("workload");
+				child.exitCode = 0;
+				child.emit("exit", 0, null);
+				child.stdout.end();
+				child.stderr.end();
+				child.emit("close", 0, null);
+				exitedSelf.resolve();
+			}, 10);
+			return child as unknown as Spawned;
+		},
+		close: async () => {},
+	};
+	let abort = new AbortController();
+	let planners = dispatchedPlanners({
+		url: chopin.url.origin,
+		machine: MACHINE,
+		command: ["planner-backend"],
+		checkouts: localCheckouts({ "octo-org/score": root }),
+		directory,
+		output: createOutput(),
+		signal: abort.signal,
+		sandbox: sessionSandbox,
+	});
+	try {
+		planners.assign([{
+			id: "doc-self-exit",
+			url: `${chopin.url.origin}/documents/octo-org/score/self`,
+		}]);
+		await exitedSelf.promise;
+		abort.abort();
+		let stopped = false;
+		let stopping = planners.stop().then(() => {
+			stopped = true;
+		});
+		await Promise.race([
+			stopSessionCalled.promise,
+			Bun.sleep(1_000).then(() => {
+				throw new Error("stopSession was not called after self-exit");
+			}),
+		]);
+		await Bun.sleep(40);
+		expect(stopped).toBe(false);
+		expect(stopSessionDone).toBe(false);
+		releaseStopSession.resolve();
+		await stopping;
+		expect(stopped).toBe(true);
+		expect(stopSessionDone).toBe(true);
+	} finally {
+		releaseStopSession.resolve();
+		abort.abort();
+		await planners.stop().catch(() => {});
+		await chopin.stop(true);
+	}
 });
 
 test("--planner-command splits into words as a shell would, quotes and escapes included", () => {
@@ -1206,12 +1319,7 @@ test.skipIf(process.platform === "win32")(
 			port: 0,
 			async fetch(request): Promise<Response> {
 				let path = new URL(request.url).pathname;
-				if (path === "/api/connector/pairings") {
-					return Response.json({ id: "pairing", secret: "secret", url: "http://x", code: "AB" });
-				}
-				if (path === "/api/connector/pairings/pairing/claim") {
-					return Response.json({ token: MACHINE });
-				}
+				if (path === "/api/connector/pairings") return Response.json({ token: MACHINE });
 				if (path === "/api/connector/connections") {
 					registered.push({
 						protocol: request.headers.get("chopin-connector-protocol"),
@@ -1242,15 +1350,12 @@ test.skipIf(process.platform === "win32")(
 						if (polls.length === 1) {
 							value = { kind: "planners", planners: [{ id: "D_1", url: document }] };
 						} else if (polls.length === 2) {
-							// Its owner chooses another machine for the document, and Chopin says why.
+							// Chopin places the document elsewhere, and says why.
 							await release.promise;
 							value = {
 								kind: "planners",
 								planners: [],
-								stopped: {
-									D_1:
-										"octocat chose studio for this document, so build-box stopped running its Planner.",
-								},
+								stopped: { D_1: "Chopin moved this Planner to another pool machine." },
 							};
 						} else await new Promise(() => {});
 					} else if (call.params.name === "wait_for_work") {
@@ -1273,13 +1378,12 @@ test.skipIf(process.platform === "win32")(
 		let script = join(directory, "backend.ts");
 		let log = join(directory, "launches.jsonl");
 		await writeFile(script, STAYING_BACKEND);
-		let root = await checkout();
+		let { folder: repositories, root } = await upstream();
 		let state = await mkdtemp(join(scratch, "state-"));
 		let host: ServiceHost = {
 			platform: "linux",
 			home: directory,
 			user: "ada",
-			uid: 501,
 			env: {},
 			run: async () => ({ code: 1, stdout: "", stderr: "" }),
 		};
@@ -1290,7 +1394,8 @@ test.skipIf(process.platform === "win32")(
 			"--no-env-file",
 			join(import.meta.dir, "testing", "chopin-on-host.ts"),
 			"connect",
-			root,
+			"--capability",
+			"size:8",
 			"--planner-command",
 			`${process.execPath} ${script} ${log}`,
 			"--",
@@ -1299,8 +1404,9 @@ test.skipIf(process.platform === "win32")(
 			env: {
 				...process.env,
 				CHOPIN_URL: origin,
-				CHOPIN_CONNECTOR_STATE_DIR: state,
-				...COLD,
+				CHOPIN_HOME: state,
+				CHOPIN_POOL_KEY: POOL_KEY,
+				CHOPIN_TEST_REPOSITORIES: repositories,
 			},
 			stdout: "pipe",
 			stderr: "pipe",
@@ -1320,29 +1426,22 @@ test.skipIf(process.platform === "win32")(
 			// Its credential is asked for by the id Chopin named, which Chopin finds without GitHub.
 			expect(asked).toEqual([{ document: "D_1" }]);
 			let [launched] = await entries(log);
-			// A dispatched Planner gets its checkout and its repository as well, its disk beside its
-			// private folders.
-			expect(launched.checkout).toBe(await realpath(root));
+			// A dispatched Planner gets its launch's own clone of its repository, and its repository in
+			// its sandbox, its disk in a private folder.
+			let guests = join(await realpath(state), "guests");
+			expect(dirname(dirname(launched.checkout))).toBe(guests);
+			expect(git(launched.checkout, "rev-parse", "HEAD")).toBe(git(root, "rev-parse", "HEAD"));
 			expect(launched.worktree).toBe(join(state, "work", "score"));
-			let folder = join(state, "planners", "octo-org", "score");
+			let folder = join(guests, "planners");
 			expect(((await stat(folder)).mode & 0o777).toString(8)).toBe("700");
 			expect(existsSync(join(folder, "D_1.disk"))).toBe(true);
 			await until(async () => polls.length >= 2, 5_000);
 			expect(polls.slice(0, 2)).toEqual([[], ["D_1"]]);
-			// chopin status lists it beside any --planner one, and says the machine can run Planners.
-			await until(async () => !!(await status()).connectors[0]?.chosenPlanners, 5_000);
+			// chopin status says the machine can run Planners, and names none of its documents.
 			let report = await status();
-			expect(report.connectors[0]).toMatchObject({
-				running: true,
-				canRunPlanners: true,
-				chosenPlanners: [document],
-			});
-			expect(report.connectors[0]!.planners).toBeUndefined();
-			let text = formatStatus(report);
-			expect(text).toContain(
-				"              Can run Planners for documents that choose this machine",
-			);
-			expect(text).toContain(`              Planner for ${document} (chosen in Chopin)`);
+			expect(report.connectors[0]).toMatchObject({ running: true, canRunPlanners: true });
+			expect(formatStatus(report)).toContain("              Can run the Planners Chopin asks for");
+			expect(JSON.stringify(report)).not.toContain(document);
 
 			release.resolve();
 			await until(async () => (await entries(log)).some(entry => entry.stopped), 10_000);
@@ -1351,8 +1450,6 @@ test.skipIf(process.platform === "win32")(
 			}]);
 			await until(async () => polls.length >= 3, 5_000);
 			expect(polls[2]).toEqual([]);
-			await until(async () => !(await status()).connectors[0]?.chosenPlanners, 5_000);
-			expect(formatStatus(await status()).join("\n")).not.toContain("(chosen in Chopin)");
 			// Not started again once Chopin stopped asking.
 			await Bun.sleep(1_500);
 			expect((await entries(log)).filter(entry => entry.pid)).toHaveLength(1);
@@ -1363,9 +1460,9 @@ test.skipIf(process.platform === "win32")(
 			let [stdout, stderr] = await output;
 			expect(`${stdout}${stderr}`).not.toContain("chopin_p_");
 			// Its own output says why the Planner stopped, once.
-			expect(stdout.split(`Stopped the Planner for ${document}`)).toHaveLength(2);
+			expect(stdout.split(`Stopped the Planner for D_1`)).toHaveLength(2);
 			expect(stdout).toContain(
-				`Stopped the Planner for ${document}: octocat chose studio for this document, so build-box stopped running its Planner.`,
+				"Stopped the Planner for D_1: Chopin moved this Planner to another pool machine.",
 			);
 		} finally {
 			connector.kill("SIGKILL");
@@ -1401,6 +1498,7 @@ test.skipIf(process.platform === "win32")(
 			"@modelcontextprotocol/sdk/types.js"
 		);
 		let polls: string[][] = [];
+		let told = false;
 		let document = "";
 		let directory = await mkdtemp(join(scratch, "withdrawn-"));
 		let script = join(directory, "backend.ts");
@@ -1411,12 +1509,7 @@ test.skipIf(process.platform === "win32")(
 			port: 0,
 			async fetch(request): Promise<Response> {
 				let path = new URL(request.url).pathname;
-				if (path === "/api/connector/pairings") {
-					return Response.json({ id: "pairing", secret: "secret", url: "http://x", code: "AB" });
-				}
-				if (path === "/api/connector/pairings/pairing/claim") {
-					return Response.json({ token: MACHINE });
-				}
+				if (path === "/api/connector/pairings") return Response.json({ token: MACHINE });
 				if (path === "/api/connector/connections") {
 					return Response.json({ token: "connection-token" });
 				}
@@ -1440,11 +1533,13 @@ test.skipIf(process.platform === "win32")(
 						polls.push(args.planners);
 						if (polls.length === 1) {
 							value = { kind: "planners", planners: [{ id: "D_1", url: document }] };
-						} else if (polls.length === 2) {
-							// Its owner chooses Automatic: Chopin closes the backend's link, which exits 0, and
-							// this answer, later than a restart's first backoff, stops asking for it.
+						} else if (!told) {
+							// Chopin moves it elsewhere: it closes the backend's link, which exits 0, and
+							// this answer, later than a restart's first backoff, stops asking for it. It goes to
+							// every poll asked before then: the one out when it exited is asked again at once.
 							await until(async () => (await entries(log)).some(entry => entry.exited), 10_000);
 							await Bun.sleep(1_500);
+							told = true;
 							value = { kind: "planners", planners: [] };
 						} else await new Promise(() => {});
 					} else if (call.params.name === "wait_for_work") await new Promise(() => {});
@@ -1460,20 +1555,27 @@ test.skipIf(process.platform === "win32")(
 		});
 		let origin = `http://127.0.0.1:${chopin.port}`;
 		document = `${origin}/octo-org/score/plan`;
-		let root = await checkout();
+		let { folder: repositories } = await upstream();
 		let state = await mkdtemp(join(scratch, "state-"));
 		let connector = Bun.spawn([
 			process.execPath,
 			"--no-env-file",
 			join(import.meta.dir, "testing", "chopin-on-host.ts"),
 			"connect",
-			root,
+			"--capability",
+			"size:8",
 			"--planner-command",
 			`${process.execPath} ${script} ${log}`,
 			"--",
 			process.execPath,
 		], {
-			env: { ...process.env, CHOPIN_URL: origin, CHOPIN_CONNECTOR_STATE_DIR: state, ...COLD },
+			env: {
+				...process.env,
+				CHOPIN_URL: origin,
+				CHOPIN_HOME: state,
+				CHOPIN_POOL_KEY: POOL_KEY,
+				CHOPIN_TEST_REPOSITORIES: repositories,
+			},
 			stdout: "pipe",
 			stderr: "pipe",
 		});
@@ -1484,7 +1586,8 @@ test.skipIf(process.platform === "win32")(
 		try {
 			await until(async () => polls.length >= 3, 20_000);
 			expect(polls[2]).toEqual([]);
-			await Bun.sleep(1_500);
+			// The next poll is asked once Chopin's answer was taken.
+			await until(async () => told && polls.length >= 4, 20_000);
 			// Launched once: never started again between its exit and Chopin's answer.
 			expect((await entries(log)).filter(entry => entry.pid)).toHaveLength(1);
 
@@ -1493,10 +1596,102 @@ test.skipIf(process.platform === "win32")(
 				.toBe(0);
 			let [stdout] = await output;
 			expect(stdout).not.toContain("starting it again");
-			expect(stdout.split(`Stopped the Planner for ${document}`)).toHaveLength(2);
+			expect(stdout.split(`Stopped the Planner for D_1`)).toHaveLength(2);
 			expect(stdout).toContain(
-				`Stopped the Planner for ${document}: Chopin no longer asks this machine to run it.`,
+				`Stopped the Planner for D_1: Chopin no longer asks this machine to run it.`,
 			);
+		} finally {
+			connector.kill("SIGKILL");
+			await chopin.stop(true);
+		}
+	},
+	40_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"connect --planner-command names a Planner stopped for good as held in its poll to a Chopin whose connection said it takes them",
+	async () => {
+		let { Server } = await import("@modelcontextprotocol/sdk/server/index.js");
+		let { WebStandardStreamableHTTPServerTransport } = await import(
+			"@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js"
+		);
+		let { CallToolRequestSchema, ListToolsRequestSchema } = await import(
+			"@modelcontextprotocol/sdk/types.js"
+		);
+		let polls: Array<Record<string, unknown>> = [];
+		let document = "";
+		let chopin = serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request): Promise<Response> {
+				let path = new URL(request.url).pathname;
+				if (path === "/api/connector/pairings") return Response.json({ token: MACHINE });
+				if (path === "/api/connector/connections") {
+					return Response.json({ token: "connection-token", takesHeld: true });
+				}
+				// Chopin refuses the Planner its credential: it stops for good.
+				if (path === "/api/connector/planner") {
+					return Response.json({ error: "document-forbidden" }, { status: 403 });
+				}
+				if (path === "/api/connector/machine") return Response.json({ login: "ada" });
+				if (path !== "/connector/mcp") return new Response(null, { status: 404 });
+				let mcp = new Server({ name: "fake-chopin", version: "1" }, {
+					capabilities: { tools: {} },
+				});
+				mcp.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }));
+				mcp.setRequestHandler(CallToolRequestSchema, async call => {
+					let args = (call.params.arguments ?? {}) as { planners?: string[] };
+					let value: unknown = {};
+					if (call.params.name === "wait_for_work" && args.planners) {
+						polls.push(args);
+						if (polls.length === 1) {
+							value = { kind: "planners", planners: [{ id: "D_1", url: document }] };
+						} else await new Promise(() => {});
+					} else if (call.params.name === "wait_for_work") await new Promise(() => {});
+					return { content: [{ type: "text", text: JSON.stringify(value) }] };
+				});
+				let transport = new WebStandardStreamableHTTPServerTransport({
+					sessionIdGenerator: undefined,
+					enableJsonResponse: true,
+				});
+				await mcp.connect(transport);
+				return transport.handleRequest(request);
+			},
+		});
+		let origin = `http://127.0.0.1:${chopin.port}`;
+		document = `${origin}/octo-org/score/plan`;
+		let { folder: repositories } = await upstream();
+		let state = await mkdtemp(join(scratch, "state-"));
+		let connector = Bun.spawn([
+			process.execPath,
+			"--no-env-file",
+			join(import.meta.dir, "testing", "chopin-on-host.ts"),
+			"connect",
+			"--capability",
+			"size:8",
+			"--planner-command",
+			`${process.execPath} --version`,
+			"--",
+			process.execPath,
+		], {
+			env: {
+				...process.env,
+				CHOPIN_URL: origin,
+				CHOPIN_HOME: state,
+				CHOPIN_POOL_KEY: POOL_KEY,
+				CHOPIN_TEST_REPOSITORIES: repositories,
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		try {
+			await until(async () => polls.some(poll => poll.held), 20_000);
+			expect(polls[0]).toEqual({ planners: [] });
+			// Stopped for good and still assigned: named apart, at once, as running nowhere.
+			expect(polls.at(-1)).toEqual({ planners: [], held: ["D_1"] });
+			connector.kill("SIGINT");
+			expect(await Promise.race([connector.exited, Bun.sleep(10_000).then(() => "timed out")]))
+				.toBe(0);
 		} finally {
 			connector.kill("SIGKILL");
 			await chopin.stop(true);
@@ -1516,6 +1711,7 @@ test.skipIf(process.platform === "win32")(
 			"@modelcontextprotocol/sdk/types.js"
 		);
 		let polls: string[][] = [];
+		let told = false;
 		let document = "";
 		let directory = await mkdtemp(join(scratch, "asked-"));
 		let script = join(directory, "backend.ts");
@@ -1526,12 +1722,7 @@ test.skipIf(process.platform === "win32")(
 			port: 0,
 			async fetch(request): Promise<Response> {
 				let path = new URL(request.url).pathname;
-				if (path === "/api/connector/pairings") {
-					return Response.json({ id: "pairing", secret: "secret", url: "http://x", code: "AB" });
-				}
-				if (path === "/api/connector/pairings/pairing/claim") {
-					return Response.json({ token: MACHINE });
-				}
+				if (path === "/api/connector/pairings") return Response.json({ token: MACHINE });
 				if (path === "/api/connector/connections") {
 					return Response.json({ token: "connection-token" });
 				}
@@ -1555,11 +1746,13 @@ test.skipIf(process.platform === "win32")(
 						polls.push(args.planners);
 						if (polls.length === 1) {
 							value = { kind: "planners", planners: [{ id: "D_1", url: document }] };
-						} else if (polls.length === 2) {
+						} else if (!told) {
 							// Once the backend has exited, and the connector waits on this answer, Chopin still
-							// asks for it, because a person asked now.
+							// asks for it, because a person asked now. It goes to every poll asked before then:
+							// the one out when it exited is asked again at once.
 							await until(async () => (await entries(log)).some(entry => entry.exited), 10_000);
 							await Bun.sleep(500);
+							told = true;
 							value = {
 								kind: "planners",
 								planners: [{ id: "D_1", url: document }],
@@ -1579,20 +1772,27 @@ test.skipIf(process.platform === "win32")(
 		});
 		let origin = `http://127.0.0.1:${chopin.port}`;
 		document = `${origin}/octo-org/score/plan`;
-		let root = await checkout();
+		let { folder: repositories } = await upstream();
 		let state = await mkdtemp(join(scratch, "state-"));
 		let connector = Bun.spawn([
 			process.execPath,
 			"--no-env-file",
 			join(import.meta.dir, "testing", "chopin-on-host.ts"),
 			"connect",
-			root,
+			"--capability",
+			"size:8",
 			"--planner-command",
 			`${process.execPath} ${script} ${log}`,
 			"--",
 			process.execPath,
 		], {
-			env: { ...process.env, CHOPIN_URL: origin, CHOPIN_CONNECTOR_STATE_DIR: state, ...COLD },
+			env: {
+				...process.env,
+				CHOPIN_URL: origin,
+				CHOPIN_HOME: state,
+				CHOPIN_POOL_KEY: POOL_KEY,
+				CHOPIN_TEST_REPOSITORIES: repositories,
+			},
 			stdout: "pipe",
 			stderr: "pipe",
 		});
@@ -1606,7 +1806,7 @@ test.skipIf(process.platform === "win32")(
 			expect(await Promise.race([connector.exited, Bun.sleep(10_000).then(() => "timed out")]))
 				.toBe(0);
 			let [stdout] = await output;
-			expect(stdout).toContain(`Starting the Planner for ${document} again now, as someone asked.`);
+			expect(stdout).toContain(`Starting the Planner for D_1 again now, as someone asked.`);
 		} finally {
 			connector.kill("SIGKILL");
 			await chopin.stop(true);
@@ -1631,7 +1831,7 @@ test.skipIf(process.platform === "win32")(
 					: new Response(null, { status: 404 }),
 		});
 		let directory = await mkdtemp(join(scratch, "confirm-"));
-		// Its checkout too, as a registered one is: a git checkout.
+		// The repository its launches clone, as GitHub has it.
 		repository(directory);
 		let script = join(directory, "backend.ts");
 		let log = join(directory, "launches.jsonl");
@@ -1648,9 +1848,8 @@ test.skipIf(process.platform === "win32")(
 			sandbox: HOST_SANDBOX,
 			url: `http://127.0.0.1:${chopin.port}`,
 			machine: MACHINE,
-			documents: [],
 			command: [process.execPath, script, log],
-			checkouts: checkouts({ directory, registered: { "octo-org/score": directory } }),
+			checkouts: localCheckouts({ "octo-org/score": directory }),
 			directory,
 			output: createOutput(sink, sink, {}),
 			signal: abort.signal,
@@ -1660,16 +1859,19 @@ test.skipIf(process.platform === "win32")(
 		try {
 			planners.assign([{ id: "D_1", url: "http://x/plan" }]);
 			expect(planners.running()).toEqual(["D_1"]);
+			let poke = planners.changed!();
 			await until(async () => await exits() === 1, 10_000);
 			// Until Chopin answers, the Planner poll no longer names it, and it waits.
 			await until(async () => planners.running().length === 0, 5_000);
+			// The poll is asked again at once, so Chopin hears it now.
+			expect(poke.aborted).toBe(true);
 			await Bun.sleep(1_500);
 			expect(await launches()).toBe(1);
 
 			// Chopin still asks for it: it starts again, on the reconnect backoff.
 			planners.assign([{ id: "D_1", url: "http://x/plan" }]);
 			await until(async () => await launches() === 2, 5_000);
-			expect(said).toContain("Planner for http://x/plan exited (exit 0); starting it again in");
+			expect(said).toContain("Planner for D_1 exited (exit 0); starting it again in");
 			await until(async () => await exits() === 2, 10_000);
 			await until(async () => planners.running().length === 0, 5_000);
 
@@ -1678,7 +1880,7 @@ test.skipIf(process.platform === "win32")(
 			await Bun.sleep(1_500);
 			expect(await launches()).toBe(2);
 			expect(said).toContain(
-				"Stopped the Planner for http://x/plan: Chopin no longer asks this machine to run it.",
+				"Stopped the Planner for D_1: Chopin no longer asks this machine to run it.",
 			);
 		} finally {
 			abort.abort();
@@ -1687,6 +1889,62 @@ test.skipIf(process.platform === "win32")(
 		}
 	},
 	40_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"a Planner whose person must sign in again says so, and where, in Chopin's words, and keeps asking",
+	async () => {
+		let asked = 0;
+		let chopin = serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: request => {
+				if (new URL(request.url).pathname !== "/api/connector/planner") {
+					return new Response(null, { status: 404 });
+				}
+				asked++;
+				return Response.json({
+					error: "requester-sign-in-required",
+					message: "@member isn't signed in to Chopin now, so their Planner can't run on this "
+						+ "machine. They can sign in again at https://chopin.test.",
+				}, { status: 409 });
+			},
+		});
+		let directory = await mkdtemp(join(scratch, "signed-out-"));
+		let abort = new AbortController();
+		let said = "";
+		let sink = {
+			write: (text: string) => {
+				said += text;
+				return true;
+			},
+		};
+		let planners = dispatchedPlanners({
+			sandbox: HOST_SANDBOX,
+			url: `http://127.0.0.1:${chopin.port}`,
+			machine: MACHINE,
+			command: [process.execPath, "-e", ""],
+			checkouts: localCheckouts({}),
+			directory,
+			output: createOutput(sink, sink, {}),
+			signal: abort.signal,
+		});
+		try {
+			planners.assign([{ id: "D_1", url: "http://x/plan" }]);
+			await until(async () => asked >= 2, 10_000);
+			expect(said).toContain(
+				"@member isn't signed in to Chopin now, so their Planner can't run on this machine. They "
+					+ "can sign in again at https://chopin.test. Asking again in",
+			);
+			expect(said).not.toContain("Can't get a Planner credential");
+			expect(planners.running()).toEqual(["D_1"]);
+		} finally {
+			abort.abort();
+			await planners.stop();
+			await chopin.stop(true);
+		}
+	},
+	20_000,
 );
 
 test.skipIf(process.platform === "win32")(
@@ -1705,7 +1963,7 @@ test.skipIf(process.platform === "win32")(
 					: new Response(null, { status: 404 }),
 		});
 		let directory = await mkdtemp(join(scratch, "retry-"));
-		// Its checkout too, as a registered one is: a git checkout.
+		// The repository its launches clone, as GitHub has it.
 		repository(directory);
 		let leaving = join(directory, "leaving.ts");
 		let staying = join(directory, "staying.ts");
@@ -1723,8 +1981,7 @@ test.skipIf(process.platform === "win32")(
 		let options = {
 			url: `http://127.0.0.1:${chopin.port}`,
 			machine: MACHINE,
-			documents: [],
-			checkouts: checkouts({ directory, registered: { "octo-org/score": directory } }),
+			checkouts: localCheckouts({ "octo-org/score": directory }),
 			directory,
 			output: createOutput(sink, sink, {}),
 			signal: abort.signal,
@@ -1756,22 +2013,23 @@ test.skipIf(process.platform === "win32")(
 			expect(Date.now() - asked).toBeGreaterThanOrEqual(900);
 			await exited(2);
 
-			// Asked for again because a person asked: it starts at once, without the 2 s backoff.
-			asked = Date.now();
+			// Asked for again because a person asked: it starts at once, without the 2 s backoff. That
+			// it skipped the wait is what it says as it starts, not how long a busy machine took to
+			// launch it.
+			let hurried = () =>
+				said.split("Starting the Planner for D_1 again now, as someone asked.").length - 1;
 			planners.assign(D_1, undefined, ["D_1"]);
 			await until(async () => await launches() === 3, 5_000);
-			expect(Date.now() - asked).toBeLessThan(900);
+			expect(hurried()).toBe(1);
 			await exited(3);
 
 			// Already waiting out its 4 s backoff when a person asks: the wait is cut short.
 			planners.assign(D_1);
 			await Bun.sleep(300);
 			expect(await launches()).toBe(3);
-			asked = Date.now();
 			planners.assign(D_1, undefined, ["D_1"]);
 			await until(async () => await launches() === 4, 5_000);
-			expect(Date.now() - asked).toBeLessThan(900);
-			expect(said).toContain("Starting the Planner for http://x/plan again now, as someone asked.");
+			expect(hurried()).toBe(2);
 		} finally {
 			Math.random = random;
 			abort.abort();
@@ -1808,30 +2066,20 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
-	"a Planner Chopin stopped because its document was deleted says who deleted it, and its disk goes once it has exited, never before",
+	"a Planner Chopin stopped because its document was deleted says why, and its disk goes once it has exited, never before",
 	async () => {
 		const DOCUMENT = "00000000-0000-4000-8000-0000000000d1";
-		let kept: string[][] = [];
 		let chopin = serve({
 			hostname: "127.0.0.1",
 			port: 0,
-			fetch: async request => {
-				let path = new URL(request.url).pathname;
-				if (path === "/api/connector/planner") {
-					return Response.json({
+			fetch: async request =>
+				new URL(request.url).pathname === "/api/connector/planner"
+					? Response.json({
 						token: `chopin_p_${"P".repeat(43)}`,
 						expiresAt: Date.now() + 15 * 60_000,
 						document: { id: DOCUMENT, repository: "octo-org/score", url: "http://x/plan" },
-					});
-				}
-				// The document is gone: Chopin says to forget its disk.
-				if (path === "/api/connector/planner/kept") {
-					let { documents } = await request.json() as { documents: Array<{ id: string }> };
-					kept.push(documents.map(item => item.id));
-					return Response.json({ forget: documents.map(item => item.id), reset: [] });
-				}
-				return new Response(null, { status: 404 });
-			},
+					})
+					: new Response(null, { status: 404 }),
 		});
 		let url = `http://127.0.0.1:${chopin.port}`;
 		let directory = await mkdtemp(join(scratch, "deleted-"));
@@ -1847,51 +2095,29 @@ test.skipIf(process.platform === "win32")(
 				return true;
 			},
 		};
-		let output = createOutput(sink, sink, {});
-		let sweeps: Array<Promise<string[]>> = [];
-		let sweep = () =>
-			sweepPlannerDisks({
-				directory,
-				server: url,
-				output,
-				ask: documents => forgettablePlanners(url, MACHINE, documents),
-			});
 		let planners = dispatchedPlanners({
 			sandbox: HOST_SANDBOX,
 			url,
 			machine: MACHINE,
-			documents: [],
 			command: [process.execPath, script, log],
-			checkouts: checkouts({ directory, registered: { "octo-org/score": directory } }),
+			checkouts: localCheckouts({ "octo-org/score": directory }),
 			directory,
-			output,
+			output: createOutput(sink, sink, {}),
 			signal: abort.signal,
-			withdrawn: () => void sweeps.push(sweep()),
 		});
-		let slot = await plannerSlot(directory, "octo-org/score", DOCUMENT);
+		let slot = guestPlannerSlot(directory, DOCUMENT);
 		try {
 			planners.assign([{ id: DOCUMENT, url: "http://x/plan" }]);
 			await until(async () => (await entries(log)).some(entry => entry.pid), 10_000);
-			// The disk its microVM would run on, which its launch holds.
+			// The disk its sandbox would run on, which its launch holds.
 			await writeFile(plannerDisk(slot), "");
-			await writeFile(plannerServer(slot), `${url}\n`);
-			expect(await sweep()).toEqual([]);
-			expect(existsSync(plannerDisk(slot))).toBe(true);
-
-			planners.assign([], {
-				[DOCUMENT]: "ana deleted this document, so Build box stopped running its Planner.",
-			});
-			expect(said).toContain(
-				"Stopped the Planner for http://x/plan: ana deleted this document, so Build box stopped "
-					+ "running its Planner.",
-			);
-			await until(async () => sweeps.length === 1, 10_000);
-			// Asked only once its backend had exited and let go of the disk.
+			planners.assign([], { [DOCUMENT]: "ana deleted this document." });
+			// Only a yielded Planner is named as leaving, which a Chopin that never yields one refuses.
+			expect(planners.leaving!()).toEqual([]);
+			expect(said).toContain(`Stopped the Planner for ${DOCUMENT}: ana deleted this document.`);
+			await until(async () => !existsSync(plannerDisk(slot)), 10_000);
+			// Gone only once its backend had exited and let go of the disk.
 			expect((await entries(log)).some(entry => entry.stopped)).toBe(true);
-			expect(await sweeps[0]).toEqual([DOCUMENT]);
-			expect(existsSync(plannerDisk(slot))).toBe(false);
-			expect(kept.at(-1)).toEqual([DOCUMENT]);
-			expect(said).toContain("Chopin no longer has its document");
 		} finally {
 			abort.abort();
 			await planners.stop();
@@ -1901,8 +2127,201 @@ test.skipIf(process.platform === "win32")(
 	40_000,
 );
 
+/**
+ * A Planner backend that exits by itself once `close` exists, as one whose link Chopin closed does
+ * once its sessions are closed, and otherwise runs until it is told to stop.
+ */
+const YIELDING_BACKEND = `
+import { appendFileSync, existsSync } from "node:fs";
+let [log, close] = process.argv.slice(2);
+appendFileSync(log, JSON.stringify({ pid: process.pid }) + "\\n");
+process.on("SIGTERM", () => {
+	appendFileSync(log, JSON.stringify({ stopped: process.pid }) + "\\n");
+	process.exit(0);
+});
+setInterval(() => {
+	if (!existsSync(close)) return;
+	appendFileSync(log, JSON.stringify({ exited: process.pid }) + "\\n");
+	process.exit(0);
+}, 100);
+`;
+
+/**
+ * A connector's dispatched Planners for one document of octo-org/score, run by `YIELDING_BACKEND`.
+ * With `refusedAfterMs`, Chopin refuses the launch's GitHub token, that long after it was asked.
+ */
+async function yielding(name: string, options: { refusedAfterMs?: number } = {}) {
+	const DOCUMENT = "00000000-0000-4000-8000-0000000000e1";
+	let chopin = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			let path = new URL(request.url).pathname;
+			if (path === "/api/connector/github-token" && options.refusedAfterMs !== undefined) {
+				await Bun.sleep(options.refusedAfterMs);
+				return await answerTokens(request, { "octo-org/score": "repository-forbidden" })
+					?? new Response(null, { status: 404 });
+			}
+			return await answerTokens(request) ?? (path === "/api/connector/planner"
+				? Response.json({
+					token: `chopin_p_${"P".repeat(43)}`,
+					expiresAt: Date.now() + 15 * 60_000,
+					document: { id: DOCUMENT, repository: "octo-org/score", url: "http://x/plan" },
+				})
+				: new Response(null, { status: 404 }));
+		},
+	});
+	let directory = await mkdtemp(join(scratch, name));
+	repository(directory);
+	let script = join(directory, "backend.ts");
+	let log = join(directory, "launches.jsonl");
+	let close = join(directory, "close");
+	await writeFile(script, YIELDING_BACKEND);
+	let abort = new AbortController();
+	let said = "";
+	let sink = {
+		write: (text: string) => {
+			said += text;
+			return true;
+		},
+	};
+	let planners = dispatchedPlanners({
+		sandbox: HOST_SANDBOX,
+		url: `http://127.0.0.1:${chopin.port}`,
+		machine: MACHINE,
+		command: [process.execPath, script, log, close],
+		checkouts: localCheckouts({ "octo-org/score": directory }),
+		directory,
+		output: createOutput(sink, sink, {}),
+		signal: abort.signal,
+		yieldCloseMs: 1_500,
+	});
+	let slot = guestPlannerSlot(directory, DOCUMENT);
+	return {
+		DOCUMENT,
+		planners,
+		slot,
+		/** Whether a launch of its has a folder of its own here, its tokens in it. */
+		launched: async () =>
+			(await readdir(join(directory, "guests")).catch(() => [] as string[])).some(name =>
+				name.startsWith("planner-")
+			),
+		close,
+		said: () => said,
+		launches: async () => (await entries(log)).filter(entry => entry.pid).length,
+		stopped: async () => (await entries(log)).filter(entry => entry.stopped).length,
+		exited: async () => (await entries(log)).filter(entry => entry.exited).length,
+		/** Its launch has started, and has its disk, as its sandbox's would be. */
+		started: async (count = 1) => {
+			await until(
+				async () => (await entries(log)).filter(entry => entry.pid).length === count,
+				10_000,
+			);
+			await writeFile(plannerDisk(slot), "");
+		},
+		async end() {
+			abort.abort();
+			await planners.stop();
+			await chopin.stop(true);
+		},
+	};
+}
+
 test.skipIf(process.platform === "win32")(
-	"a dispatched Planner whose document was renamed goes by its new address, in status, output and its next start",
+	"a Planner Chopin withdraws as it yields exits by itself, isn't started again, and its disk and launch go, while the poll names it as leaving",
+	async () => {
+		let it = await yielding("yield-");
+		let { planners, DOCUMENT, slot } = it;
+		try {
+			planners.assign([{ id: DOCUMENT, url: "http://x/plan" }]);
+			await it.started();
+			expect(await it.launched()).toBe(true);
+			let poke = planners.changed!();
+
+			planners.assign([], undefined, undefined, [DOCUMENT]);
+			expect(planners.running()).toEqual([]);
+			expect(planners.leaving!()).toEqual([DOCUMENT]);
+			// It has its time to close its sessions and exit: nothing stops it, and its disk stays.
+			await Bun.sleep(700);
+			expect(await it.stopped()).toBe(0);
+			expect(planners.leaving!()).toEqual([DOCUMENT]);
+			expect(existsSync(plannerDisk(slot))).toBe(true);
+			expect(poke.aborted).toBe(false);
+
+			// Its link closed: it exits by itself, and once its slot is gone it is no longer leaving.
+			await writeFile(it.close, "");
+			await until(async () => planners.leaving!().length === 0, 10_000);
+			expect(await it.exited()).toBe(1);
+			expect(await it.stopped()).toBe(0);
+			expect(existsSync(plannerDisk(slot))).toBe(false);
+			expect(await it.launched()).toBe(false);
+			// The Planner poll is asked again at once, so Chopin hears it has gone.
+			expect(poke.aborted).toBe(true);
+			await Bun.sleep(1_500);
+			expect(await it.launches()).toBe(1);
+		} finally {
+			await it.end();
+		}
+	},
+	40_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"a yielded Planner that doesn't exit in its time is stopped, and one placed here again meanwhile starts once it has gone",
+	async () => {
+		let it = await yielding("yield-late-");
+		let { planners, DOCUMENT } = it;
+		try {
+			planners.assign([{ id: DOCUMENT, url: "http://x/plan" }]);
+			await it.started();
+			let yielded = Date.now();
+			planners.assign([], undefined, undefined, [DOCUMENT]);
+			// Chopin places it here again before the last launch has gone: both are named.
+			planners.assign([{ id: DOCUMENT, url: "http://x/plan" }]);
+			expect(planners.running()).toEqual([DOCUMENT]);
+			expect(planners.leaving!()).toEqual([DOCUMENT]);
+			await Bun.sleep(700);
+			expect(await it.launches()).toBe(1);
+
+			await until(async () => await it.stopped() === 1, 10_000);
+			expect(Date.now() - yielded).toBeGreaterThanOrEqual(1_400);
+			await until(async () => planners.leaving!().length === 0, 10_000);
+			// The new launch started only after the last had gone, on a slot of its own.
+			await it.started(2);
+			expect(await it.exited()).toBe(0);
+			expect(planners.running()).toEqual([DOCUMENT]);
+		} finally {
+			await it.end();
+		}
+	},
+	40_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"a Planner withdrawn as it yields before its backend starts still leaves no disk of its own here",
+	async () => {
+		let it = await yielding("yield-cold-", { refusedAfterMs: 2_500 });
+		let { planners, DOCUMENT, slot } = it;
+		// Its disk from an earlier time it ran here.
+		await mkdir(dirname(slot), { recursive: true });
+		await writeFile(plannerDisk(slot), "");
+		try {
+			planners.assign([{ id: DOCUMENT, url: "http://x/plan" }]);
+			// Its launch waits on its GitHub token, which comes refused after its time to close.
+			await until(it.launched, 10_000);
+			planners.assign([], undefined, undefined, [DOCUMENT]);
+			await until(async () => planners.leaving!().length === 0, 15_000);
+			expect(await it.launches()).toBe(0);
+			expect(existsSync(plannerDisk(slot))).toBe(false);
+		} finally {
+			await it.end();
+		}
+	},
+	40_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"a dispatched Planner whose document was renamed starts again at its new address, and the machine's terminal names it by its id alone",
 	async () => {
 		let chopin = serve({
 			hostname: "127.0.0.1",
@@ -1921,7 +2340,7 @@ test.skipIf(process.platform === "win32")(
 					: new Response(null, { status: 404 }),
 		});
 		let directory = await mkdtemp(join(scratch, "renamed-"));
-		// Its checkout too, as a registered one is: a git checkout.
+		// The repository its launches clone, as GitHub has it.
 		repository(directory);
 		let script = join(directory, "backend.ts");
 		let log = join(directory, "launches.jsonl");
@@ -1941,37 +2360,31 @@ setTimeout(() => process.exit(0), 1_000);
 				return true;
 			},
 		};
-		let recorded: string[][] = [];
 		let planners = dispatchedPlanners({
 			sandbox: HOST_SANDBOX,
 			url: `http://127.0.0.1:${chopin.port}`,
 			machine: MACHINE,
-			documents: [],
 			command: [process.execPath, script, log],
-			checkouts: checkouts({ directory, registered: { "octo-org/score": directory } }),
+			checkouts: localCheckouts({ "octo-org/score": directory }),
 			directory,
 			output: createOutput(sink, sink, {}),
 			signal: abort.signal,
-			chosen: {
-				record: async documents => {
-					recorded.push(documents);
-				},
-			},
 		});
 		let launched = async () => (await entries(log)).filter(entry => entry.pid);
 		try {
 			planners.assign([{ id: "D_1", url: "http://x/documents/o/r/old-name" }]);
 			await until(async () => (await launched()).length === 1, 10_000);
-			expect(said).toContain("Planner for http://x/documents/o/r/old-name started.");
+			expect(said).toContain("Planner for D_1 started.");
 			// Renamed while it runs: Chopin's next answer names the same document at its new address.
 			planners.assign([{ id: "D_1", url: "http://x/documents/o/r/new-name" }]);
-			expect(recorded.at(-1)).toEqual(["http://x/documents/o/r/new-name"]);
 			expect(planners.running()).toEqual(["D_1"]);
 			// It is not restarted for the rename; once it exits by itself, it starts again at the new one.
 			await until(async () => planners.running().length === 0, 10_000);
 			planners.assign([{ id: "D_1", url: "http://x/documents/o/r/new-name" }]);
 			await until(async () => (await launched()).length === 2, 10_000);
-			expect(said).toContain("Planner for http://x/documents/o/r/new-name exited (exit 0)");
+			expect(said).toContain("Planner for D_1 exited (exit 0)");
+			// Its address names its title, which the machine's terminal never does.
+			expect(said).not.toContain("-name");
 			expect((await launched()).map(entry => entry.document)).toEqual([
 				"http://x/documents/o/r/old-name",
 				"http://x/documents/o/r/new-name",
@@ -1986,7 +2399,7 @@ setTimeout(() => process.exit(0), 1_000);
 );
 
 test.skipIf(process.platform === "win32")(
-	"one machine runs the Planners of documents in several repositories, each in its repository's checkout",
+	"one machine runs the Planners of documents in several repositories, each in its own clone of its repository",
 	async () => {
 		let repositories: Record<string, string> = {
 			D_score: "octo-org/score",
@@ -2017,7 +2430,15 @@ test.skipIf(process.platform === "win32")(
 		repository(notes);
 		let script = join(directory, "backend.ts");
 		let log = join(directory, "launches.jsonl");
-		await writeFile(script, BACKEND);
+		// Each launch records what it was given and stays up.
+		await writeFile(
+			script,
+			`import { appendFileSync } from "node:fs";
+appendFileSync(process.argv[2], JSON.stringify({ pid: process.pid, env: process.env }) + "\\n");
+process.on("SIGTERM", () => process.exit(0));
+setInterval(() => {}, 1000);
+`,
+		);
 		let abort = new AbortController();
 		let said = "";
 		let sink = {
@@ -2031,12 +2452,8 @@ test.skipIf(process.platform === "win32")(
 			sandbox: HOST_SANDBOX,
 			url: origin,
 			machine: MACHINE,
-			documents: [],
 			command: [process.execPath, script, log],
-			checkouts: checkouts({
-				directory,
-				registered: { "octo-org/score": score, "Octo-Org/Notes": notes },
-			}),
+			checkouts: localCheckouts({ "octo-org/score": score, "octo-org/notes": notes }),
 			directory,
 			output: createOutput(sink, sink, {}),
 			signal: abort.signal,
@@ -2052,25 +2469,23 @@ test.skipIf(process.platform === "win32")(
 					entry,
 				]),
 			);
-			// Each with its own repository's checkout, in a clone of that repository.
-			expect(launched.get("D_score")).toMatchObject({
-				env: {
-					CHOPIN_CHECKOUT: score,
-					CHOPIN_WORKTREE: join(HOST_SANDBOX.work, "score"),
-				},
-			});
-			expect(launched.get("D_notes")).toMatchObject({
-				env: {
-					CHOPIN_CHECKOUT: notes,
-					CHOPIN_WORKTREE: join(HOST_SANDBOX.work, "notes"),
-				},
-			});
+			// Each in its launch's own clone of its own repository, and that repository in its sandbox.
+			for (let [id, name] of [["D_score", "score"], ["D_notes", "notes"]] as const) {
+				let { env } = launched.get(id)!;
+				expect(env.CHOPIN_WORKTREE).toBe(join(HOST_SANDBOX.work, name));
+				expect(dirname(dirname(env.CHOPIN_CHECKOUT))).toBe(join(directory, "guests"));
+				expect(git(env.CHOPIN_CHECKOUT, "remote", "get-url", "origin")).toBe(
+					`https://github.com/octo-org/${name}.git`,
+				);
+			}
+			expect(launched.get("D_score")!.env.CHOPIN_CHECKOUT).not.toBe(
+				launched.get("D_notes")!.env.CHOPIN_CHECKOUT,
+			);
 			// A repository Chopin gives no GitHub token for never starts; it says why.
 			expect(launched.has("D_site")).toBe(false);
 			await until(async () => said.includes("D_site"), 5_000);
 			expect(said).toContain(
-				`Stopped the Planner for ${origin}/documents/D_site: `
-					+ githubRefusal("repository-forbidden", "octo-org/site"),
+				`Stopped the Planner for D_site: ${githubRefusal("repository-forbidden", "octo-org/site")}`,
 			);
 		} finally {
 			abort.abort();
@@ -2081,177 +2496,96 @@ test.skipIf(process.platform === "win32")(
 	40_000,
 );
 
-/**
- * A Planner backend that prints its credential and an --env value on stdout, the credential once
- * split across a line too long to mask, then exits as a failing backend does.
- */
-const STDOUT_LEAKING_BACKEND = `
-import { appendFileSync } from "node:fs";
-let token = process.env.CHOPIN_PLANNER_TOKEN;
-appendFileSync(process.argv[2], JSON.stringify({ document: process.env.CHOPIN_DOCUMENT, token }) + "\\n");
-process.stdout.write(\`\${"x".repeat(65536)} \${token.slice(0, 8)}\`, () => setTimeout(() => {
-	process.stdout.write(
-		\`\${token.slice(8)}\\nCHOPIN_PLANNER_TOKEN=\${token} OPAQUE_API_KEY=\${process.env.OPAQUE_API_KEY}\\n\`,
-		() => process.exit(127),
-	);
-}, 300));
-`;
-
 test.skipIf(process.platform === "win32")(
-	"a Planner backend's stdout reaches chopin's output masked, for --planner and dispatched backends alike",
+	"a Planner stopped for good, as Chopin refused its GitHub token or its credential, is held: named apart, not started again by Chopin naming it unchanged, and started again when a person asks",
 	async () => {
-		let { Server } = await import("@modelcontextprotocol/sdk/server/index.js");
-		let { WebStandardStreamableHTTPServerTransport } = await import(
-			"@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js"
-		);
-		let { CallToolRequestSchema, ListToolsRequestSchema } = await import(
-			"@modelcontextprotocol/sdk/types.js"
-		);
-		let secret = "review-opaque-api-secret";
-		let issued: string[] = [];
-		let own = "";
-		let assigned = "";
-		let polls = 0;
-		let chopin = serve({
-			hostname: "127.0.0.1",
-			port: 0,
-			async fetch(request): Promise<Response> {
-				let path = new URL(request.url).pathname;
-				if (path === "/api/connector/pairings") {
-					return Response.json({ id: "pairing", secret: "secret", url: "http://x", code: "AB" });
-				}
-				if (path === "/api/connector/pairings/pairing/claim") {
-					return Response.json({ token: MACHINE });
-				}
-				if (path === "/api/connector/connections") {
-					return Response.json({ token: "connection-token" });
-				}
-				if (path === "/api/connector/planner") {
-					let { document } = await request.json() as { document: string };
-					let token = `chopin_p_${
-						Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")
-					}`;
-					issued.push(token);
-					return Response.json({
-						token,
-						expiresAt: Date.now() + 15 * 60_000,
-						document: document === own
-							? { id: "D_1", url: own, repository: "octo-org/score" }
-							: { id: "D_2", url: assigned, repository: "octo-org/score" },
-					});
-				}
-				if (path !== "/connector/mcp") return new Response(null, { status: 404 });
-				let mcp = new Server({ name: "fake-chopin", version: "1" }, {
-					capabilities: { tools: {} },
-				});
-				mcp.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }));
-				mcp.setRequestHandler(CallToolRequestSchema, async call => {
-					let args = (call.params.arguments ?? {}) as { planners?: string[] };
-					let value: unknown = {};
-					// Chopin asks this machine to run the second document's Planner, then waits.
-					if (call.params.name === "wait_for_work" && args.planners && polls++ === 0) {
-						value = { kind: "planners", planners: [{ id: "D_2", url: assigned }] };
-					} else if (call.params.name === "wait_for_work") await new Promise(() => {});
-					return { content: [{ type: "text", text: JSON.stringify(value) }] };
-				});
-				let transport = new WebStandardStreamableHTTPServerTransport({
-					sessionIdGenerator: undefined,
-					enableJsonResponse: true,
-				});
-				await mcp.connect(transport);
-				return transport.handleRequest(request);
-			},
-		});
-		let origin = `http://127.0.0.1:${chopin.port}`;
-		own = `${origin}/octo-org/score/plan`;
-		assigned = `${origin}/octo-org/score/other`;
-		let directory = await mkdtemp(join(scratch, "stdout-"));
-		// Its checkout too, as a registered one is: a git checkout.
-		repository(directory);
-		let script = join(directory, "backend.ts");
-		let log = join(directory, "launches.jsonl");
-		await writeFile(script, STDOUT_LEAKING_BACKEND);
-		let root = await checkout();
-		let state = await mkdtemp(join(scratch, "state-"));
-		let connector = Bun.spawn([
-			process.execPath,
-			"--no-env-file",
-			join(import.meta.dir, "testing", "chopin-on-host.ts"),
-			"connect",
-			root,
-			"--planner",
-			own,
-			"--planner-command",
-			`${process.execPath} ${script} ${log}`,
-			"--env",
-			`OPAQUE_API_KEY=${secret}`,
-			"--",
-			process.execPath,
-		], {
-			env: { ...process.env, CHOPIN_URL: origin, CHOPIN_CONNECTOR_STATE_DIR: state, ...COLD },
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		let output = Promise.all([
-			new Response(connector.stdout).text(),
-			new Response(connector.stderr).text(),
-		]);
-		let host: ServiceHost = {
-			platform: "linux",
-			home: directory,
-			user: "ada",
-			uid: 501,
-			env: {},
-			run: async () => ({ code: 1, stdout: "", stderr: "" }),
-		};
-		let status = () =>
-			collectStatus({ directory: state, server: "https://chopin.example", source: "config", host });
-		try {
-			// Both backends, the --planner one and the dispatched one, ran and failed.
-			await until(async () => {
-				let documents = new Set((await entries(log)).map(entry => entry.document));
-				return documents.has(own) && documents.has(assigned)
-					&& (await status()).connectors[0]?.failures?.length === 2;
-			}, 20_000);
-			let report = await status();
-			// Read while it runs: a connector that stops clears its failures.
-			let failures = await Promise.all(
-				(await readdir(state)).filter(name => name.endsWith(".failures.json"))
-					.map(name => readFile(join(state, name), "utf8")),
-			);
-			expect(failures).toHaveLength(1);
-			connector.kill("SIGINT");
-			expect(await Promise.race([connector.exited, Bun.sleep(10_000).then(() => "timed out")]))
-				.toBe(0);
-			let [stdout, stderr] = await output;
-			let shown = {
-				stdout,
-				stderr,
-				failures: failures.join("\n"),
-				status: formatStatus(report).join("\n"),
-				json: JSON.stringify(report),
+		for (let refused of ["github", "credential"] as const) {
+			let asked = { github: 0, credential: 0 };
+			let chopin = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch(request) {
+					let path = new URL(request.url).pathname;
+					if (path === "/api/connector/github-token") {
+						asked.github++;
+						return Response.json({ error: "repository-forbidden" }, { status: 403 });
+					}
+					if (path === "/api/connector/planner") {
+						asked.credential++;
+						if (refused === "credential") {
+							return Response.json({ error: "document-forbidden" }, { status: 403 });
+						}
+						return Response.json({
+							token: `chopin_p_${"P".repeat(43)}`,
+							expiresAt: Date.now() + 15 * 60_000,
+							document: { id: "D_1", repository: "octo-org/score" },
+						});
+					}
+					return new Response(null, { status: 404 });
+				},
+			});
+			let directory = await mkdtemp(join(scratch, `held-${refused}-`));
+			repository(directory);
+			let said = "";
+			let sink = {
+				write: (text: string) => {
+					said += text;
+					return true;
+				},
 			};
-			let pieces = issued.flatMap(token =>
-				Array.from({ length: token.length - 7 }, (_, at) => token.slice(at, at + 8))
-					.filter(piece => !"chopin_p_".includes(piece))
-			);
-			for (let [where, text] of Object.entries(shown)) {
-				// status --json reports the saved connect settings, --env values among them.
-				let secrets = where === "json" ? pieces : [...pieces, secret];
-				expect({ where, leaked: secrets.filter(piece => text.includes(piece)) })
-					.toEqual({ where, leaked: [] });
+			let abort = new AbortController();
+			let planners = dispatchedPlanners({
+				sandbox: HOST_SANDBOX,
+				url: `http://127.0.0.1:${chopin.port}`,
+				machine: MACHINE,
+				command: [process.execPath, "-e", ""],
+				checkouts: localCheckouts({ "octo-org/score": directory }),
+				directory,
+				output: createOutput(sink, sink, {}),
+				signal: abort.signal,
+			});
+			/** Its launches' folders left on the host, apart from its document's disk. */
+			let launches = async () =>
+				(await readdir(join(directory, "guests")).catch(() => [] as string[])).filter(name =>
+					name !== "planners"
+				);
+			try {
+				let poked = planners.changed();
+				planners.assign([{ id: "D_1", url: "D_1" }]);
+				await until(async () => planners.held().includes("D_1"), 10_000);
+				// Nothing of its launch is left while it waits.
+				await until(async () => (await launches()).length === 0, 10_000);
+				expect(said).toContain("Stopped the Planner for D_1");
+				// Still what it names, as Chopin still assigns it here; the poll is asked again at once.
+				expect(planners.running()).toEqual(["D_1"]);
+				expect(poked.aborted).toBe(true);
+				expect(asked[refused]).toBe(1);
+				// Chopin naming it again, unchanged, doesn't start it: it would be refused the same way.
+				planners.assign([{ id: "D_1", url: "D_1" }]);
+				planners.unchanged(["D_1"]);
+				await Bun.sleep(1_000);
+				expect(asked[refused]).toBe(1);
+				// A person asking for it again does, and it's held again once refused again.
+				planners.assign([{ id: "D_1", url: "D_1" }], undefined, ["D_1"]);
+				await until(async () => asked[refused] === 2, 10_000);
+				await until(async () => planners.held().includes("D_1"), 10_000);
+				await until(async () => (await launches()).length === 0, 10_000);
+				// And again: no retry leaves a launch's folder behind.
+				planners.assign([{ id: "D_1", url: "D_1" }], undefined, ["D_1"]);
+				await until(async () => asked[refused] === 3, 10_000);
+				await until(async () => planners.held().includes("D_1"), 10_000);
+				await until(async () => (await launches()).length === 0, 10_000);
+			} finally {
+				abort.abort();
+				await planners.stop();
+				await chopin.stop(true);
 			}
-			// What the backends printed still reaches chopin's output, masked.
-			expect(stdout).toContain("CHOPIN_PLANNER_TOKEN=[redacted] OPAQUE_API_KEY=[redacted]");
-			expect(stdout).toContain("[chopin: dropped a stdout line longer than 65536 characters]");
-		} finally {
-			connector.kill("SIGKILL");
-			await chopin.stop(true);
 		}
 	},
 	40_000,
 );
 
+/** A Planner backend that records what it was given for GitHub, then reads its token file again. */
 /** A Planner backend that records what it was given for GitHub, then reads its token file again. */
 const GITHUB_BACKEND = `
 import { spawnSync } from "node:child_process";
@@ -2330,12 +2664,12 @@ test.skipIf(process.platform === "win32")(
 			});
 		});
 		let directory = await mkdtemp(join(scratch, "github-"));
-		// Its checkout too, as a registered one is: a git checkout.
+		// The repository its launches clone, as GitHub has it.
 		repository(directory);
 		let script = join(directory, "backend.ts");
 		let log = join(directory, "launches.jsonl");
 		await writeFile(script, GITHUB_BACKEND);
-		// The person's own Git configuration sends GitHub over SSH, which a service can't use.
+		// The machine's Git configuration sends GitHub over SSH, which a launch can't use.
 		let global = join(directory, "gitconfig");
 		await writeFile(global, '[url "git@github.com:"]\n\tinsteadOf = https://github.com/\n');
 		let saved = process.env.GIT_CONFIG_GLOBAL;
@@ -2354,7 +2688,7 @@ test.skipIf(process.platform === "win32")(
 			machine: MACHINE,
 			documents: ["D_1"],
 			command: [process.execPath, script, log],
-			checkouts: checkouts({ directory, registered: { "octo-org/score": directory } }),
+			checkouts: localCheckouts({ "octo-org/score": directory }),
 			directory,
 			output: createOutput(capture, capture, {}),
 			signal: abort.signal,
@@ -2363,7 +2697,10 @@ test.skipIf(process.platform === "win32")(
 		try {
 			await until(async () => (await entries(log)).some(entry => entry.token), 10_000);
 			let [first] = await entries(log);
-			let file = join(directory, "planners", "octo-org", "score", "D_1.tokens", "github");
+			// In its launch's own folder.
+			let file = first.file as string;
+			expect(dirname(dirname(dirname(file)))).toBe(join(directory, "guests"));
+			expect(file.endsWith(join("launch.tokens", "github"))).toBe(true);
 			expect(first).toMatchObject({
 				token: tokens[0],
 				expiresAt: new Date(expiries[0]!).toISOString(),
@@ -2417,7 +2754,7 @@ test.skipIf(process.platform === "win32")(
 				Response.json({ error: answer }, { status: answer === "unavailable" ? 503 : 403 })
 			);
 			let directory = await mkdtemp(join(scratch, "github-refused-"));
-			// Its checkout too, as a registered one is: a git checkout.
+			// The repository its launches clone, as GitHub has it.
 			repository(directory);
 			let script = join(directory, "backend.ts");
 			let log = join(directory, "launches.jsonl");
@@ -2436,7 +2773,7 @@ test.skipIf(process.platform === "win32")(
 				machine: MACHINE,
 				documents: ["D_1"],
 				command: [process.execPath, script, log],
-				checkouts: checkouts({ directory, registered: { "octo-org/score": directory } }),
+				checkouts: localCheckouts({ "octo-org/score": directory }),
 				directory,
 				output: createOutput(capture, capture, {}),
 				signal: abort.signal,
@@ -2446,10 +2783,10 @@ test.skipIf(process.platform === "win32")(
 					await until(async () => chopin.asked() >= 1, 10_000);
 					expect(said).toContain("Couldn't get a GitHub token for octo-org/score from Chopin");
 				} else {
-					await serving;
-					expect(said).toContain(
-						`Stopped the Planner for D_1: ${githubRefusal(answer, "octo-org/score")}`,
-					);
+					let stopped = `Stopped the Planner for D_1: ${githubRefusal(answer, "octo-org/score")}`;
+					await until(async () => said.includes(stopped), 10_000);
+					// It stays stopped: Chopin is asked no more.
+					await Bun.sleep(1_500);
 					expect(chopin.asked()).toBe(1);
 				}
 				// Never started without one, and never with the machine's own login.
@@ -2463,3 +2800,118 @@ test.skipIf(process.platform === "win32")(
 	},
 	30_000,
 );
+
+test.skipIf(process.platform === "win32")(
+	"a running Planner's credential is renewed by the document's id, and the Planner runs on",
+	async () => {
+		let asked: unknown[] = [];
+		let chopin = serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request): Promise<Response> {
+				if (new URL(request.url).pathname !== "/api/connector/planner") {
+					return new Response(null, { status: 503 });
+				}
+				let body = (await request.json()) as { document: string };
+				asked.push(body);
+				// As Chopin answers a document it doesn't know by that name.
+				if (body.document !== "D_1") return Response.json({ error: "not-found" }, { status: 404 });
+				return Response.json({
+					token: `chopin_p_${String(asked.length).padStart(43, "P")}`,
+					// The launch's credential is due for renewal at once; the next one isn't.
+					expiresAt: Date.now() + (asked.length === 1 ? 5 * 60_000 + 200 : 15 * 60_000),
+					document: { id: "D_1", repository: "octo-org/score", url: document },
+					guest: true,
+				});
+			},
+		});
+		let origin = `http://127.0.0.1:${chopin.port}`;
+		let document = `${origin}/documents/octo-org/score/plan`;
+		let state = await realpath(await mkdtemp(join(scratch, "renewal-state-")));
+		let script = join(state, "backend.ts");
+		let log = join(state, "launches.jsonl");
+		await writeFile(script, STAYING_BACKEND);
+		let quiet = { write: () => true };
+		let abort = new AbortController();
+		let serving = servePlanners({
+			url: origin,
+			machine: MACHINE,
+			documents: [{ id: "D_1", url: document }],
+			command: [process.execPath, script, log],
+			checkouts: localCheckouts({ "octo-org/score": await checkout() }),
+			directory: state,
+			output: createOutput(quiet, quiet, {}),
+			signal: abort.signal,
+			sandbox: hostSandbox(),
+		});
+		try {
+			await until(async () => asked.length >= 2, 15_000);
+			// Long enough for a backend stopped by its renewal to have started again.
+			await Bun.sleep(1_500);
+			expect(asked).toEqual([{ document: "D_1" }, { document: "D_1" }]);
+			expect((await entries(log)).filter(entry => entry.pid)).toHaveLength(1);
+			expect((await entries(log)).filter(entry => entry.stopped)).toEqual([]);
+		} finally {
+			abort.abort();
+			await serving;
+			await chopin.stop(true);
+		}
+	},
+	30_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"a Planner woken from its base is behind only when the checkout's head isn't the base's commit",
+	async () => {
+		let folder = await mkdtemp(join(tmpdir(), "base-moved-"));
+		try {
+			let env = {
+				...process.env,
+				GIT_CONFIG_GLOBAL: "/dev/null",
+				GIT_CONFIG_NOSYSTEM: "1",
+				GIT_AUTHOR_NAME: "Mona",
+				GIT_AUTHOR_EMAIL: "mona@example.test",
+				GIT_COMMITTER_NAME: "Mona",
+				GIT_COMMITTER_EMAIL: "mona@example.test",
+			};
+			let run = (...args: string[]) =>
+				Bun.spawnSync(["git", ...args], { cwd: folder, env }).stdout.toString().trim();
+			run("init", "-q");
+			run("commit", "-q", "--allow-empty", "-m", "base");
+			let base = run("rev-parse", "HEAD");
+			let grant = (commit?: string) =>
+				({ base: commit ? { commit } : {} }) as unknown as Parameters<typeof baseMoved>[0];
+			expect(baseMoved(grant(base), folder)).toBeUndefined();
+			expect(baseMoved(grant(), folder)).toBeUndefined();
+			run("commit", "-q", "--allow-empty", "-m", "after the base");
+			let head = run("rev-parse", "HEAD");
+			expect(baseMoved(grant(base), folder)).toEqual({
+				baseCommit: base,
+				head,
+				source: await realpath(join(folder, ".git")),
+			});
+		} finally {
+			await rm(folder, { recursive: true, force: true });
+		}
+	},
+);
+
+test("a restored Planner's every launch clears the folder its image named, and only a moved one moves", () => {
+	/** An image that names its folder only once a launch is to move, as `PlannerImage` does. */
+	let image = () => {
+		let named: string | undefined;
+		return {
+			fastForwardFolder: (move: boolean) =>
+				named ??= move ? ".chopin-fast-forward.0123456789abcdef" : undefined,
+		};
+	};
+	let moved = { source: "/home/mona/src/app/.git", head: "c".repeat(40) };
+	let fresh = image();
+	expect(restoredLaunch(fresh)).toBeUndefined();
+	expect(restoredLaunch(fresh, moved)).toEqual({
+		folder: ".chopin-fast-forward.0123456789abcdef",
+		...moved,
+	});
+	// Its branch back where the base was: nothing to move to, but its folder is still cleared.
+	expect(restoredLaunch(fresh)).toEqual({ folder: ".chopin-fast-forward.0123456789abcdef" });
+});

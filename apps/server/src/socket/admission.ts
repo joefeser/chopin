@@ -6,6 +6,7 @@ import { GitHubError } from "../github/client";
 import { uid } from "../ids";
 import { StorageError } from "../storage/errors";
 import { demoRoster } from "../demo/roster";
+import { askAccess } from "./access";
 import { decisionWatch } from "./decision-watch";
 
 import type { HostedAuth } from "../auth/routes";
@@ -65,6 +66,9 @@ export async function admit(
 	options: {
 		deleting?: (channelId: string) => boolean;
 		readOnly?: (channelId: string) => boolean;
+		channelEpoch?: (channelId: string) => number;
+		channelBusy?: (channelId: string) => boolean;
+		now?: () => number;
 	} = {},
 ): Promise<Admission> {
 	try {
@@ -82,18 +86,36 @@ export async function admit(
 		let id = (url.searchParams.get("channel") || "").toLowerCase();
 		if (!isChannelId(id)) return { status: 400, reason: "bad channel" };
 		if (options.deleting?.(id)) return { status: 404, reason: "channel not found" };
+		// Capture mutation state BEFORE reading storage so any in-flight or concurrent write
+		// invalidates the carried snapshot even if it lands before `askAccess` returns.
+		let busyBefore = options.channelBusy?.(id) ?? false;
+		let epochBefore = busyBefore ? undefined : options.channelEpoch?.(id);
+		let readAt = options.now?.() ?? performance.now();
 		let channel = await auth.storage.channels.get(id);
 		if (!channel) return { status: 404, reason: "channel not found" };
+		let parentId = channel.parentChannelId;
+		let parentBusyBefore = parentId !== undefined && (
+			(options.deleting?.(parentId) ?? false) || (options.channelBusy?.(parentId) ?? false)
+		);
+		let parentEpochBefore = parentId !== undefined && !parentBusyBefore
+			? options.channelEpoch?.(parentId)
+			: undefined;
 		let access = await auth.sessions.use(
 			session,
 			token =>
-				auth.github.repositoryAccess(
-					token,
-					channel.repositoryOwner,
-					channel.repositoryName,
+				askAccess(() =>
+					auth.github.repositoryAccess(
+						token,
+						channel.repositoryOwner,
+						channel.repositoryName,
+					)
 				),
 		);
-		let repository = access.value;
+		// An answer that came too late to rely on, as across a suspend, admits nobody.
+		if (!access.value) {
+			return { status: 503, reason: "repository access is temporarily unavailable" };
+		}
+		let repository = access.value.value;
 		if (!repository || repository.id !== channel.repositoryId || !repository.permissions.pull) {
 			return { status: 404, reason: "channel not found" };
 		}
@@ -103,6 +125,25 @@ export async function admit(
 			return { status: 401, reason: "authentication required" };
 		}
 		let canManage = repository.permissions.push || repository.permissions.admin;
+		let parentClear = parentId === undefined || (
+			!parentBusyBefore
+			&& !options.deleting?.(parentId)
+			&& !options.channelBusy?.(parentId)
+			&& (parentEpochBefore === undefined || options.channelEpoch!(parentId) === parentEpochBefore)
+		);
+		let openChannel = epochBefore !== undefined
+				&& parentClear
+				&& !options.channelBusy?.(channel.id)
+				&& options.channelEpoch!(channel.id) === epochBefore
+				&& !options.deleting?.(channel.id)
+				&& !options.readOnly?.(channel.id)
+			? {
+				channel,
+				epoch: epochBefore,
+				...(parentEpochBefore === undefined ? {} : { parentEpoch: parentEpochBefore }),
+				at: readAt,
+			}
+			: undefined;
 		return {
 			data: {
 				room: channel.id,
@@ -115,6 +156,7 @@ export async function admit(
 					? { channelArchivedAt: channel.archivedAt.toISOString() }
 					: {}),
 				...(channel.fullWidth ? { channelFullWidth: true as const } : {}),
+				...(openChannel ? { openChannel } : {}),
 				handle: actor ? actor.id : session.user.login,
 				...(actor
 					? { actor }
@@ -132,7 +174,7 @@ export async function admit(
 				repositoryOwner: repository.owner,
 				repositoryName: repository.name,
 				repositoryDefaultBranch: repository.defaultBranch,
-				accessCheckedAt: Date.now(),
+				accessChecked: access.value.asked,
 			},
 		};
 	} catch (err) {

@@ -32,6 +32,7 @@ import { useConnectionNotice } from "./connection-notice";
 import { $isDocumentTitle } from "./document-title";
 import { PLAN_LEXICAL_THEME } from "./plan-theme";
 import { ResearchDraftStore } from "./research-draft";
+import { registerSaveLimits } from "./save-limits";
 import { register } from "./widgets";
 import { widgetsPlugin } from "./widgets-plugin";
 import { PLANNER_NAME } from "./people";
@@ -42,7 +43,7 @@ import type { MotionDisclosureContract } from "./disclosure-motion";
 import type { Binding } from "@lexical/yjs";
 import type { MDXEditorMethods } from "@mdxeditor/editor";
 import type { Plan } from "@chopin/protocol";
-import type { PlanProvider } from "./provider";
+import type { DocumentCache, PlanProvider } from "./provider";
 import type { QuestionnaireStore } from "./questionnaires";
 import type { ThreadStore } from "./threads";
 import type { Connection, Transport } from "./transport";
@@ -84,6 +85,10 @@ export type PlanEditorProps = {
 	investigations?: import("./widget-options").InvestigationResources;
 	wire: Transport | undefined;
 	connection?: Connection;
+	/** Increments whenever the underlying socket changes so direct handover promotions re-sync. */
+	connectionGeneration?: number;
+	/** This reader's copy of the document from an earlier visit, which it opens from first. */
+	cache?: DocumentCache;
 	/** How comment threads are presented by the surrounding workspace. */
 	commentPresentation?: CommentPresentation;
 	/** App-owned input policy for interactions that should settle without motion. */
@@ -149,8 +154,18 @@ export type PlanEditorProps = {
 export type PlanState = {
 	/** True once the shared document has been received. */
 	synced: boolean;
+	/**
+	 * True once the document shows the copy this browser kept from an earlier visit: readable, and
+	 * locked until `synced`.
+	 */
+	restored?: boolean;
 	/** Whether document edits are awaiting acknowledgement, read live from the provider. */
 	unsaved?: boolean;
+	/**
+	 * So much is unsaved that the document takes no edits until enough of it is saved
+	 * (`PlanProvider.paused`), for the host to say why it can't be edited.
+	 */
+	paused?: boolean;
 	/** Why the document was last replaced, if it was. */
 	reset?: Plan.Reset["reason"];
 	/**
@@ -167,19 +182,26 @@ export type PlanState = {
 	 * safely, for the host to mention briefly. A new object for each refusal.
 	 */
 	refused?: { reason: Refusal };
+	/**
+	 * An edit this person just made, such as a paste or drop, that was too large to be saved and was
+	 * undone before anyone else had it, for the host to mention briefly. A new object for each.
+	 */
+	tooLarge?: object;
 };
 
-/** How long a refused undo stays in the state, long enough to read and no longer. */
+/** How long a refused undo or paste stays in the state, long enough to read and no longer. */
 const UNDO_NOTICE = 3000;
 
 export function PlanEditor(
 	{
 		busy,
+		cache,
 		experiments,
 		investigations,
 		className,
 		commentPresentation = "popover",
 		connection,
+		connectionGeneration,
 		disclosureMotion,
 		editMode,
 		formatDock,
@@ -237,6 +259,7 @@ export function PlanEditor(
 		setState(prev => ({
 			...prev,
 			synced: false,
+			restored: false,
 			reset: reason,
 			failed: undefined,
 			lost: lost ? lostEdits.current : prev.lost,
@@ -279,6 +302,24 @@ export function PlanEditor(
 		}, UNDO_NOTICE);
 		return () => clearTimeout(timer);
 	}, [state.refused]);
+
+	// Locks the document the moment saving pauses.
+	useEffect(() => {
+		let editor = binding?.editor;
+		if (!editor || !presence) return;
+		return registerSaveLimits(editor, presence);
+	}, [binding, presence]);
+	let onTooLarge = useCallback(() => {
+		setState(prev => ({ ...prev, tooLarge: {} }));
+	}, []);
+	useEffect(() => {
+		let tooLarge = state.tooLarge;
+		if (!tooLarge) return;
+		let timer = setTimeout(() => {
+			setState(prev => prev.tooLarge === tooLarge ? { ...prev, tooLarge: undefined } : prev);
+		}, UNDO_NOTICE);
+		return () => clearTimeout(timer);
+	}, [state.tooLarge]);
 
 	let onChanges = useCallback((found: Plan.Change[]) => {
 		changes.mark(found);
@@ -374,6 +415,8 @@ export function PlanEditor(
 			setState(prev => ({ ...prev, failed: undefined }));
 			resume(value);
 		});
+		value.on("restored", () => setState(prev => ({ ...prev, restored: true })));
+		value.on("paused", paused => setState(prev => ({ ...prev, paused })));
 		value.on("sync", synced => {
 			let editor = bindingRef.current?.editor;
 			let empty = synced && editor ? isEmpty(editor) : undefined;
@@ -407,14 +450,14 @@ export function PlanEditor(
 	useEffect(() => {
 		if (connection !== undefined && connection !== "connected") return;
 		if (presence) resume(presence);
-	}, [presence, connection]);
+	}, [presence, connection, connectionGeneration]);
 
 	// Locking waits out a blip, and edits made meanwhile wait in the outbox.
 	let offline = useConnectionNotice(
 		connection !== undefined && connection !== "connected",
 		wire?.restarting,
 	) !== "none";
-	let blocked = offline || !!busy || !!readOnly || !state.synced;
+	let blocked = offline || !!busy || !!readOnly || !state.synced || !!state.paused;
 	let locked = blocked || editMode === "reading";
 
 	// Where a reader last tapped, so that choosing Edit can put the caret there.
@@ -506,6 +549,7 @@ export function PlanEditor(
 					 */
 					collaborationPlugin({
 						wire,
+						cache,
 						user,
 						onReset,
 						onProvider,
@@ -513,6 +557,7 @@ export function PlanEditor(
 						onAnchors,
 						onChanges,
 						onUndoRefused,
+						onTooLarge,
 						onRemoteUpdate,
 					}),
 					widgetsPlugin({
@@ -553,6 +598,7 @@ export function PlanEditor(
 		[
 			experiments,
 			wire,
+			cache,
 			user,
 			onReset,
 			onProvider,
@@ -560,6 +606,7 @@ export function PlanEditor(
 			onAnchors,
 			onChanges,
 			onUndoRefused,
+			onTooLarge,
 			onRemoteUpdate,
 			binding,
 			questions,

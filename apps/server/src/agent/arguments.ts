@@ -154,7 +154,7 @@ export function childTarget(raw: unknown, name: string): {
 } {
 	let args = record(raw, `${name} arguments`);
 	if (typeof args.child !== "string" || !isChannelId(args.child)) {
-		fail("`child` must be a child document id returned by `list_children`.");
+		fail("`child` must be the id `list_children` gives a document nested in this one.");
 	}
 	let { child, ...rest } = args;
 	return { child: child as string, rest };
@@ -458,5 +458,38 @@ export function graphPlan(raw: unknown): Revision {
 		graphRevision: integer(args.graph_revision, "graph_revision"),
 		operations: array(args.operations, "operations", "operation", 1, MAX_OPERATIONS)
 			.map((operation, index) => graphOperation(operation, index)),
+	};
+}
+
+/** `set_plan_state`'s arguments: the state, why, the revision checked and the mark read. */
+export function planState(raw: unknown): {
+	state: "draft" | "ready";
+	reason: string;
+	revision?: number;
+	basedOn?: number;
+	idempotencyKey?: string;
+} {
+	let args = record(raw, "plan state arguments");
+	fields(
+		args,
+		["state", "reason", "revision", "basedOn", "idempotencyKey"],
+		["state", "reason"],
+		"plan state arguments",
+	);
+	if (args.state !== "draft" && args.state !== "ready") {
+		fail("`state` must be draft or ready.");
+	}
+	let reason = text(args.reason, "reason", 500).trim();
+	if (!reason) fail("`reason` must say why.");
+	let key = args.idempotencyKey === undefined
+		? undefined
+		: text(args.idempotencyKey, "idempotencyKey", 128);
+	if (key !== undefined && !key) fail("`idempotencyKey` must not be empty.");
+	return {
+		state: args.state,
+		reason,
+		...(args.revision !== undefined ? { revision: integer(args.revision, "revision") } : {}),
+		...(args.basedOn !== undefined ? { basedOn: integer(args.basedOn, "basedOn") } : {}),
+		...(key !== undefined ? { idempotencyKey: key } : {}),
 	};
 }

@@ -18,7 +18,7 @@
 				1
 			]
 		],
-		"sourceHash": "ddaba0d373ce9429e76b353b322aff4e662beb2b8565ae9c1031194fb8f68e3a"
+		"sourceHash": "a073134ebf534f377285760c49aa28519a7e315ba1320f17b29e2c94d3f1df7e"
 	},
 	{
 		"file": "apps/web/src/document-rename.tsx",
@@ -46,7 +46,7 @@
 				1
 			]
 		],
-		"sourceHash": "87146e029c28d5c80d4b43c3b033c98cace8f3d89d2428d172d2232ddc14a60d"
+		"sourceHash": "924f26bb051c6608d2473fb61e158797904660c059ecb208d47cef07bc789629"
 	},
 	{
 		"file": "apps/web/src/account-menu.tsx",
@@ -60,7 +60,7 @@
 				1
 			]
 		],
-		"sourceHash": "7c1bc6736a6364f08a0f40bd9c3405f9e0ae9b8981577163e0e58fcbeb9b9459"
+		"sourceHash": "9d538160fe9740c05335b6d6ca2dc909e967e86d544ab347a50ce02d530e31a9"
 	},
 	{
 		"file": "apps/web/src/design-audit/icons.tsx",
@@ -151,7 +151,7 @@
 				1
 			]
 		],
-		"sourceHash": "94290720b4b6fde5b5359153b92117e3bdd6acf62c88b64feed79c27638d3606"
+		"sourceHash": "94dc101157b858d3108cb709201d97b455c21e4557706e86f6fae79c17e2943a"
 	},
 	{
 		"file": "apps/web/src/terminal-alert.tsx",
@@ -186,7 +186,7 @@
 				1
 			]
 		],
-		"sourceHash": "3b1dc6a04de40290c2f638643814dd6c13b16cbecf263378522adca0c018b147"
+		"sourceHash": "4e8d70ca0a5074b8c7367cdafa59e0b72ba0e29dc66ca16b7e8b1f68a0a95e2e"
 	},
 	{
 		"file": "apps/web/src/navigation-drawer.tsx",
@@ -284,49 +284,7 @@
 				1
 			]
 		],
-		"sourceHash": "96ebdfc813db44fa8c1125147689bfabd0c24e57f26a88b17f2ba5dcbd4088a9"
-	},
-	{
-		"file": "apps/web/src/machine-button.tsx",
-		"reason": "Motion/presence contract returns finite semantic state classes; imported function evaluation is outside this static scanner. Review the producer when changing this boundary.",
-		"cases": [
-			[
-				"dynamic",
-				"class",
-				"presence.className",
-				"class > MachineButton > <div>",
-				1
-			]
-		],
-		"sourceHash": "aa382c7199a65ff5e7346eb2243014844eaebbd2b340550d1f2ff538e738d63c"
-	},
-	{
-		"file": "apps/web/src/experiments/machine-setup.tsx",
-		"reason": "Motion/presence contract returns finite semantic state classes; imported function evaluation is outside this static scanner. Review the producer when changing this boundary.",
-		"cases": [
-			[
-				"dynamic",
-				"class",
-				"presence.className",
-				"class > AddMachineMenu > <div>",
-				1
-			]
-		],
-		"sourceHash": "e665bec8c761059e1e5a64c0d09c88f48a4b3624acfa6119f98d4c6f32bc683a"
-	},
-	{
-		"file": "apps/web/src/experiments/machines.tsx",
-		"reason": "Motion/presence contract returns finite semantic state classes; imported function evaluation is outside this static scanner. Review the producer when changing this boundary.",
-		"cases": [
-			[
-				"dynamic",
-				"class",
-				"presence.className",
-				"class > MachineActions > <div>",
-				1
-			]
-		],
-		"sourceHash": "2fdfc9e79346e700d4465f129d7661e8802ec76a9edb7b350f1e2010dfb1e07c"
+		"sourceHash": "caac8a67a7abbc480784c0283120c9d646f843629587e67eb12505c33e234866"
 	},
 	{
 		"file": "apps/web/src/ai-accounts/rows.tsx",
@@ -340,7 +298,7 @@
 				1
 			]
 		],
-		"sourceHash": "1591c7def50520fd7c40a9f810a3da7f73f4af369d2bbe506c31c5c7fe8ac5ba"
+		"sourceHash": "0b9b81c48786cf33b53f556fbf6fd175808ec39ec57de958cd6b79712204afec"
 	},
 	{
 		"file": "apps/web/src/chat/composer.tsx",
@@ -368,7 +326,7 @@
 				1
 			]
 		],
-		"sourceHash": "a75201df6e7f30217aca6311d345bc8c64158cafcd9fd22d0870a164cd7428aa"
+		"sourceHash": "40d9e8c21a143ce4844fbcc18423c74291d59d3c0ca58761b42dd7b783e615ef"
 	},
 	{
 		"file": "apps/web/src/question-markdown.tsx",
@@ -386,7 +344,7 @@
 	},
 	{
 		"file": "apps/web/src/chat/markdown.tsx",
-		"reason": "Component forwards or combines caller class names; static call-site classes are scanned. Runtime/cross-module values require review at this exact component boundary.",
+		"reason": "Component forwards or combines caller class names; static call-site classes are scanned. MessageMarkdown hands its own props to MessageMarkdownText unchanged. Runtime/cross-module values require review at this exact component boundary.",
 		"cases": [
 			[
 				"dynamic",
@@ -399,7 +357,14 @@
 				"dynamic",
 				"class",
 				"[\"chat-markdown\", className].filter(Boolean)",
-				"class > MessageMarkdown > MessageMarkdown > body > <MarkdownText>",
+				"class > MessageMarkdownText > body > <MarkdownText>",
+				1
+			],
+			[
+				"dynamic",
+				"*",
+				"props",
+				"unresolved JSX props > MessageMarkdown > MessageMarkdown > <MessageMarkdownText>",
 				1
 			],
 			[
@@ -417,7 +382,7 @@
 				1
 			]
 		],
-		"sourceHash": "2b84961aa4bf74a8bceedbf0f56bff2722bada832daf00f79c609e975fd47923"
+		"sourceHash": "db53bd5b665f17e13a33cbca226d47dabb0d8f2515882fc5006ac60fc2e4073d"
 	},
 	{
 		"file": "apps/web/src/chat/assistant-ui/markdown-primitive.tsx",
@@ -550,7 +515,7 @@
 				1
 			]
 		],
-		"sourceHash": "17854ba1f1e12e412b0b653635d84ac5e995d43a8ea61c01b29f29456da49371"
+		"sourceHash": "0cac4479a455b1699fb6d36ae47340f9d0f4020250e4e750d17d8ad8fcd4929c"
 	},
 	{
 		"file": "apps/web/src/chat/assistant-ui/lucide.tsx",
@@ -565,5 +530,33 @@
 			]
 		],
 		"sourceHash": "95aefcb947eab31ec32ceb8f26897fec7bb4d3e77cd78ba47f52bd33fa600919"
+	},
+	{
+		"file": "apps/web/src/first-screen.ts",
+		"sourceHash": "f11e06902c178214fd2c2f19da79cb76f61f16c16fbf59b274456eddff0bf015",
+		"reason": "The first screen replays, inside its closed shadow root, the attributes the room's own elements carried when the copy was kept (their classes, data attributes and inline custom properties; event handlers dropped) and the page root's class, lang and data attributes (its theme and pointer marks), so the app's own style rules, kept with it, draw the picture as they drew the editor; and it pins the column on the colour the theme had computed behind it then. None is an authored design value: all were produced by this build's tokens and markup, and the picture is shown only on the same build and theme.",
+		"cases": [
+			[
+				"dynamic",
+				"*",
+				"value",
+				"DOM dynamic attribute > root.setAttribute(name) > picture",
+				1
+			],
+			[
+				"dynamic",
+				"*",
+				"value",
+				"DOM dynamic attribute > element.setAttribute(name) > picture",
+				1
+			],
+			[
+				"color",
+				"background-color",
+				"screen.background",
+				"style object > show",
+				1
+			]
+		]
 	}
 ]

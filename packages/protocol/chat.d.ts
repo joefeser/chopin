@@ -1,3 +1,4 @@
+import type { ClassifiedReason } from "./agent-failure";
 import type { ConversationPlan, Frame, Request } from "./index";
 
 type KIND<K extends string> = Frame & { kind: K };
@@ -7,14 +8,17 @@ type KIND<K extends string> = Frame & { kind: K };
  *
  * Shared, like everything else in a room: one transcript, one turn at a time.
  * A message to the agent while a turn is running is given to that turn, which
- * reads it at its next step, or is refused and says why; nothing is ever held
- * for the next turn. The composer stays live even when the plan does not — a
+ * reads it at its next step, where the harness takes input mid-run; otherwise it
+ * waits in line (`Entry.queued`) and starts a turn of its own when the ones ahead
+ * of it have ended. The composer stays live even when the plan does not — a
  * turn owns the document, not Chat.
  */
 export declare namespace Chat {
 	export type Incoming =
 		| Request<Send>
 		| Request<Retry>
+		| Request<EditQueued>
+		| Request<CancelQueued>
 		| Request<OpenThread>
 		| Request<Abort>
 		| Request<Wake>
@@ -22,16 +26,21 @@ export declare namespace Chat {
 		| Request<SetParticipation>
 		| Request<SetModel>
 		| Request<Typing>
-		| Request<Pacing>;
+		| Request<Pacing>
+		| Request<PageAsk>;
 
 	export type Outgoing =
 		| History
+		| Page
 		| Message
 		| Delta
 		| Tool
 		| State
 		| Sent
 		| Retried
+		| Yours
+		| QueuedEdited
+		| QueuedCancelled
 		| Removed
 		| ThreadOpened
 		| ThreadSummaries
@@ -302,6 +311,12 @@ export declare namespace Chat {
 		 * `path` is the document's address when it was created, which still opens it after a rename.
 		 */
 		document?: { channelId: string; title: string; path: string };
+		/**
+		 * A system notice about work that failed on a wait its model's provider asked for: when that
+		 * wait ends, in milliseconds since the epoch, which Chat says on the reader's own clock. A
+		 * client that predates it shows the text alone.
+		 */
+		retryAt?: number;
 		/** True while the agent is still writing this one. */
 		streaming?: boolean;
 		tools?: Activity[];
@@ -338,24 +353,49 @@ export declare namespace Chat {
 		 * `reactionsSeq` has the newer list. Absent until someone first reacts.
 		 */
 		reactionsSeq?: number;
+		/**
+		 * On a member's message to the Planner that waited, or waits, in line for a turn of its own;
+		 * absent on one that started a turn at once or was given to the turn running.
+		 */
+		queued?: Queued;
+		/**
+		 * On a member's message to the Planner given to the turn running, whose machine did not
+		 * confirm taking it, or which that turn did not finish with (it failed, was stopped, or was
+		 * cut off by a restart, or a server that stopped without warning had not seen it end): it may
+		 * not have been read, and it is never given or started again, so nothing is read twice. Its
+		 * sender can send it again.
+		 */
+		unconfirmed?: true;
 	};
 
 	/**
-	 * Why a Planner turn ended. `error` is the model's or harness's own failure, `detail` its words
-	 * as reported; `refused` a tool the turn was not allowed to run, `tool` one it needed that is
-	 * not offered, `timed-out` a turn that took too long, `unreachable` an agent that could not be
-	 * reached, and `dropped` the machine's connection going while it replied (the connection's to
-	 * tell, not a failure to retry). `request` is the member message that began the turn, and
-	 * `focus` the child document that was open when it was sent, so a retry is the same turn.
+	 * Why a Planner turn ended. `error` is the model's or harness's own failure, `detail` a reason
+	 * for it from Chopin's fixed set, never their words, which can echo a credential (see
+	 * `@chopin/protocol/agent-failure`); `refused` a tool the turn was not allowed to run, `tool`
+	 * one it needed that is not offered, `timed-out` a turn that took too long, `unreachable` an
+	 * agent that could not be reached, and `dropped` the machine's connection going while it
+	 * replied (the connection's to tell while the machine is away; its sender may ask again once
+	 * it is back). `request` is the member message that began the turn, and `focus` the child
+	 * document that was open when it was sent, so a retry is the same turn.
 	 * `code` is `no-ai-account` where the session was not started because the account its AI
 	 * launch is for has no AI account Chopin can use, as a message is refused with that code.
 	 */
 	export type TurnFailure = {
 		kind: "error" | "refused" | "tool" | "timed-out" | "unreachable" | "dropped";
-		detail?: string;
+		detail?: ClassifiedReason;
 		request?: string;
 		focus?: string;
-		code?: "no-ai-account";
+		/**
+		 * `no-ai-account`: the sender has no AI account the Planner can use. `machine-didnt-start`:
+		 * the message waited for its session's machine (`Queued.machine`), which didn't start, so no
+		 * reply began; `detail` says why.
+		 */
+		code?: "no-ai-account" | "machine-didnt-start";
+		/**
+		 * When the wait the model's provider asked for ends, in milliseconds since the epoch: the turn
+		 * fails the same way before then, so Retry waits for it. Absent on any other failure.
+		 */
+		retryAt?: number;
 	};
 
 	/** One emoji on a message and everyone who used it. The emoji is kept exactly as sent. */
@@ -368,6 +408,12 @@ export declare namespace Chat {
 		started: number;
 		/** Index of the first transcript entry after this turn began; transient like the turn. */
 		entryOffset: number;
+		/**
+		 * The transcript's sequence (`History.seq`) when the turn began: the turn's entries are those
+		 * with a larger `seq`. A client that holds only the newest entries places the turn by it, since
+		 * it cannot count from the first. Absent on earlier servers, which send every entry.
+		 */
+		startSeq?: number;
 		/** Optional so earlier clients ignore it; milliseconds since the epoch, set by the server. */
 		startedAt?: number;
 		/** True after the Planner has sent non-empty prose. */
@@ -558,9 +604,21 @@ export declare namespace Chat {
 		typists: Typist[];
 	};
 
-	/** Everything said so far, sent on join. */
+	/**
+	 * What has been said, sent on join: everything, or, to a client whose room socket asked for pages
+	 * (`chatPages=1` on its address), the newest entries alone, with `more` when older ones are left
+	 * out. Such a client asks for the older ones with `PageAsk`. A server that predates pages sends
+	 * everything and neither field, whatever the address says.
+	 */
 	export type History = KIND<"chat:history"> & {
 		entries: Entry[];
+		/**
+		 * Which messages among `entries` whose reply failed this browser's account sent, as `Yours`
+		 * tells them later. An earlier server sends none, and a browser then goes by the login.
+		 */
+		yours?: string[];
+		/** The transcript holds entries older than `entries`, which only a `PageAsk` sends. */
+		more?: true;
 		/**
 		 * At least every entry's `seq` in `entries` and smaller than any appended after, and larger
 		 * once an entry is taken out: an entry whose `seq` is at most this and that `entries` lacks
@@ -572,6 +630,35 @@ export declare namespace Chat {
 		busy: boolean;
 		turn?: Turn;
 		participation?: Participation;
+	};
+
+	/**
+	 * Ask for the entries read before the oldest place the client has read back to: `time` and `seq`
+	 * are that place (an entry's `ts` and `seq`), and `before` the id of the entry that was there,
+	 * which only tells it from entries of its second that have no sequence. The place, not the entry,
+	 * is the cursor: the entry may have been taken out, or moved to the end, since. At most `limit`
+	 * entries (the server caps it), and every one back to `until` where that names an older entry, with
+	 * a screenful before it, so a link to an old message is one ask and the message is shown with what
+	 * led to it. Anyone who can read the document may. Answered with `Page`.
+	 */
+	export type PageAsk = KIND<"chat:page"> & {
+		before: string;
+		time: number;
+		seq?: number;
+		limit?: number;
+		until?: string;
+	};
+
+	/**
+	 * The entries read right before the place asked for, in the transcript's order, as the server
+	 * holds them when it answers: nothing between them and that place is left out, so they join what
+	 * the client holds with no gap. An entry of that second with no sequence, whose order against the
+	 * place is unknown, is sent too, and the client keeps one copy. `more` says older ones remain.
+	 */
+	export type Page = KIND<"chat:page"> & {
+		before: string;
+		entries: Entry[];
+		more?: true;
 	};
 
 	/** A new entry, or a finished one replacing its streaming self. */
@@ -603,19 +690,29 @@ export declare namespace Chat {
 	/**
 	 * Say something.
 	 *
-	 * To the room, always accepted. To the Planner: with no turn running it starts one; while a
-	 * turn runs it is posted at once and given to that turn, to be read at its next step, when
-	 * the document's harness takes input mid-run. While a background job's turn runs, a turn is
-	 * being stopped or finishing, or one of Chopin's own turns is being handed the Chat, it is saved
-	 * and acknowledged at once and starts the next turn, ahead of anything waiting. While another
-	 * person's turn waits to start, it is saved and given to that turn once it can take one.
-	 * Otherwise it is refused and saves nothing: `planner-busy` where a harness that takes no input
-	 * mid-run cannot be given it while a turn runs, `planner-starting` where another person's turn
-	 * waits to start on such a harness, `planner-not-attached` where no machine can take it,
-	 * `no-ai-account` where the sender has no AI account the Planner can use. A refusal is never
-	 * kept to send later. The same write access as starting a turn is required.
+	 * To the room, always accepted. To the Planner: with no turn running and nothing waiting it
+	 * starts one; while a turn runs and nothing waits it is posted at once and given to that turn,
+	 * to be read at its next step, when the document's harness takes input mid-run. Otherwise it is
+	 * saved, acknowledged at once and waits in line (`Entry.queued`): people's messages in the order
+	 * they were sent, ahead of instructions another document's orchestration sent and of Chopin's
+	 * own turns, each starting a turn of its own, as its sender's request, once the turns ahead of
+	 * it have ended. A background job gives way to it. The line is saved with the transcript, so a
+	 * restart or a machine that reconnects starts what waits; only a message that can no longer be
+	 * read (its document archived, or its sender no longer able to edit it) is let go, and Chat
+	 * says why. One given to the running turn whose machine did not confirm taking it is marked
+	 * `Entry.unconfirmed` and not given again. One sent while its session's machine is being found
+	 * or started (which a message to the Planner asks for) waits in line for it (`Queued.machine`).
+	 * A send is refused and saves nothing with `planner-not-attached` where no machine can take it
+	 * (none attached, its machine offline, or its start failed), `no-ai-account` where the sender has no
+	 * AI account the Planner can use, and `queue-full` where the line is full. The same write
+	 * access as starting a turn is required.
 	 */
 	export type Send = KIND<"chat:send"> & {
+		/**
+		 * The message's id, a UUIDv4 its browser chooses. Sent again with the same words to the same
+		 * place, it is the same message. One that another of the document's transcripts (its Chat or
+		 * a thread) already has is refused, but for a thread message's copy in Chat.
+		 */
 		requestId: string;
 		text: string;
 		to: Destination;
@@ -672,6 +769,68 @@ export declare namespace Chat {
 	export type Retried = KIND<"chat:retry"> & { message: string };
 
 	/**
+	 * Messages whose reply failed and that this browser's account sent, so it may retry them
+	 * (`Retry`): told to that account's own browsers alone, as each such reply fails, so Chat names
+	 * no account to anyone. The account decides, never the login a message shows.
+	 */
+	export type Yours = KIND<"chat:yours"> & { requests: string[] };
+
+	/**
+	 * Change the words of one's own message while it waits in line (`Entry.queued` with a
+	 * `position`), keeping its place. `text` is plain words, read as a message to the Planner is:
+	 * a leading `@chopin` is dropped. Only its sender may, and only until its turn starts; the
+	 * files sent with it stay. Answered with `QueuedEdited`; the room is sent the entry again.
+	 */
+	export type EditQueued = KIND<"chat:edit-queued"> & {
+		message: string;
+		text: string;
+		/** The root message id of the thread `message` was sent in. Absent for top-level Chat. */
+		thread?: string;
+	};
+
+	/** The edit is saved: the entry carries the new words. */
+	export type QueuedEdited = KIND<"chat:edit-queued"> & { message: string };
+
+	/**
+	 * Take one's own message out of the line before its turn starts. It leaves the transcript for
+	 * everyone (`Removed`), saved first. Only its sender may. Answered with `QueuedCancelled`.
+	 */
+	export type CancelQueued = KIND<"chat:cancel-queued"> & {
+		message: string;
+		/** The root message id of the thread `message` was sent in. Absent for top-level Chat. */
+		thread?: string;
+	};
+
+	/** The message left the line and the transcript. */
+	export type QueuedCancelled = KIND<"chat:cancel-queued"> & { message: string };
+
+	/**
+	 * Where a message to the Planner stands in line, on its entry. `position` is its place while it
+	 * waits (1 starts next), absent once it no longer waits; `started` the second its turn began. A
+	 * message that waited and neither started nor waits any more was let go, and a system entry says
+	 * why. `rev` grows with every change, so of two copies of the entry the one with the larger
+	 * `rev` is newer, its words included.
+	 */
+	export type Queued = {
+		rev: number;
+		position?: number;
+		started?: number;
+		edited?: number;
+		/**
+		 * While its sender's access to the document cannot be read: it waits, and no longer orders
+		 * the others, until it can. Any writer may take it out.
+		 */
+		held?: true;
+		/**
+		 * It was sent while its session's machine was still being started, which a message to the
+		 * Planner asks for: it waits for the Planner, starts once it runs, and ends failed, with
+		 * Retry (`TurnFailure.code` `machine-didnt-start`), if the machine doesn't start or it has
+		 * waited an hour. Absent on earlier servers, which refused such a message.
+		 */
+		machine?: true;
+	};
+
+	/**
 	 * Entries that are no longer in the transcript, saved before this is sent: a failed attempt a
 	 * Retry replaced. A client drops them. One that does not know the frame keeps showing them
 	 * until its next `History`.
@@ -725,6 +884,8 @@ export declare namespace Chat {
 		root: Entry;
 		forkedAt: number;
 		entries: Entry[];
+		/** As `History.yours`, for the thread's entries. */
+		yours?: string[];
 		/** As `History.seq`, for the thread's entries; absent when the thread has none yet. */
 		seq?: number;
 		busy: boolean;
@@ -778,7 +939,10 @@ export declare namespace Chat {
 		frame: InThreadFrame;
 	};
 
-	/** The member message is accepted by the server: in the transcript, and started or given to the running turn. */
+	/**
+	 * The member message is accepted by the server: in the transcript, and started, given to the
+	 * running turn, or waiting in line for a turn of its own.
+	 */
 	export type Sent = KIND<"chat:send"> & { id: string };
 
 	/**

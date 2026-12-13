@@ -1,1015 +1,383 @@
 # Working on Chopin
 
-Chopin is an experimental collaborative authoring system: several people and a
-hosted agent share one rich, repository-connected document. Plans are one
-document workflow, not the product boundary. Read
-[README.md](README.md) for the product framing and [Architecture](docs/architecture.md)
-before changing cross-package behavior.
+Use this guide when changing Chopin's code, tests, or documentation.
 
-Before changing UI or interface copy, read the [design guidance](apps/web/DESIGN.md).
-Design jigs are temporary local artifacts. Keep them out of commits and pull requests.
+Chopin is an experimental collaborative authoring system: several people and a hosted agent share one rich, repository-connected document. Plans are one document workflow, not the product boundary.
 
-The most useful technical references are:
+- **New to this repo?** Follow [Run locally](README.md#run-locally) for prerequisites, GitHub App setup, `.env`, PostgreSQL, and starting Chopin locally.
+- **Changing cross-package behavior?** Read [README.md](README.md) for product framing and [Architecture](docs/architecture.md) first.
+- **Changing UI or interface copy?** Read [design guidance](apps/web/DESIGN.md) first. Design jigs are temporary local artifacts—keep them out of commits and pull requests.
+- **Writing or auditing documentation?** Follow [Local style](#local-style), which adds Simplified Technical English, and the [technical-documentation skill](https://github.com/bastani-inc/atomic/tree/main/packages/subagents/skills/technical-documentation) that Atomic 0.11.0 and later bundles (`skill://technical-documentation`, or `/skill:technical-documentation`).
+- **Opening a PR or fixing CI?** Use the [PR readiness skill](.agents/skills/chopin-pr-readiness/SKILL.md).
+
+Key technical references:
 
 - [Authentication and authorization](docs/authentication.md)
 - [Repository channels](docs/channels.md)
 - [Storage and persistence](docs/storage.md)
 - [Hosted agent (Planner)](docs/hosted-agent.md)
 - [Agent connection](docs/agent-connection.md)
+- [Isolated agent sessions](docs/sessions/README.md) ([Linux](docs/sessions/linux.md), [Windows](docs/sessions/windows.md))
 - [Background jobs and workers](docs/background-jobs.md)
 - [Experimental implementation lifecycle](docs/implementation-lifecycle.md)
 - [Adding an assistant-ui element](docs/assistant-ui.md)
 - [Self-hosting](docs/self-hosting.md)
 - [Deploys nobody can see](docs/zero-downtime-deploys.md)
+- [The git proxy](docs/git-proxy.md)
 
 ## Commands
 
 ```bash
-bun install             # install the workspace
-bun run dev             # Vite and Bun development supervisor
-bun run dev:exe         # exe.dev proxy and HMR mode
-bun run db:up           # start the local PostgreSQL service
-bun run db:down         # tear down the local Compose project
-bun run migrate         # apply PostgreSQL migrations
-bun test                # unit, domain, and memory-adapter tests
-bun run test:postgres   # PostgreSQL contract and lifecycle tests
-bun run e2e             # Chromium system integration suite
-bun run e2e:ui          # Playwright UI mode
-bun run e2e:browsers    # install Chromium once
-bun run types           # TypeScript checks across packages and E2E
-bun run ci              # dprint, oxlint, and token checks
-bun run fix             # format and apply safe lint fixes
-bun run build           # build the web client
-bun run start           # start the server; build and migrate first
-bun run docker:up       # build and start app plus PostgreSQL locally
-bun run docker:down     # tear down the local Compose project
+bun install                 # install workspace dependencies
+bun run dev                 # Vite and Bun development supervisor
+bun run dev:exe             # exe.dev proxy and HMR mode
+bun run connector           # run the chopin CLI directly from source
+bun run db:up               # start the local PostgreSQL service
+bun run db:down             # tear down the local Compose project
+bun run migrate             # apply PostgreSQL migrations
+bun test                    # unit, domain, and memory-adapter tests
+bun run test:postgres       # PostgreSQL contract and lifecycle tests
+bun run e2e                 # Chromium system integration suite
+bun run e2e:ui              # Playwright UI mode
+bun run e2e:browsers        # install Chromium once
+bun run e2e:deps            # Linux: Chromium's system libraries, once (asks for sudo itself)
+bun run design:behavior     # Playwright design behavior and contrast suite
+bun run diagrams:test       # Playwright diagram gallery suite
+bun run types               # TypeScript checks of every tracked TypeScript file (packages, E2E, scripts, evals, skills)
+bun run ci                  # dprint, oxlint, token, storage, design-contract, design-record, and Impeccable checks
+bun run fix                 # format and apply safe lint fixes
+bun run build               # build the web client (@chopin/web) and connector (@chopin/connector)
+bun run start               # start the server; build and migrate first
+bun run docker:up           # build and start app plus PostgreSQL locally
+bun run docker:down         # tear down the local Compose project
 ```
 
-The repository pins Bun 1.4.5. `mise.toml` selects that version automatically for
-contributors who use [mise](https://mise.jdx.dev); run `mise install` once. Keep
-the package metadata, `mise.toml`, Docker image, CI, and documentation
-synchronized when changing it.
+**Bun version:** Pinned at `1.4.5` (`mise.toml` selects it automatically for [mise](https://mise.jdx.dev) users; run `mise install` once). Keep `package.json`, `mise.toml`, `Dockerfile`, CI workflows, and docs synchronized when changing it.
 
-`bun run e2e` starts four disposable PostgreSQL services, migrates them, builds
-the client, starts applications on ports 8788 and 8789 with `AGENT=off`, and an
-isolated `AGENT=on` fake-harness server on 8792 (with its fake GitHub MCP server
-on 8797) alongside them, then runs Chromium. The local-auth test starts its own
-application on port 8791 against the fourth database. Set `E2E_SKIP_BUILD=1`
-only when the existing client build is known to match the checkout.
+**Local E2E topology (`bun run e2e`):** Starts four disposable PostgreSQL services, migrates them, builds the client and connector, starts apps on ports `8788` and `8789` (`AGENT=off`) plus an isolated `AGENT=on` fake-harness server on `8792` (fake GitHub MCP on `8797`), then runs Chromium. The local-auth test runs its own app on port `8791` against the fourth database. Tests whose work runs on pool machines (`poolTest` in `e2e/pool.ts`: the connector, plan-state's running build, implementation-launcher's builds) each get their worker's own Chopin, on a free port and a database of its own on the fourth database's cluster, with `CHOPIN_OPERATORS` set: an operator mints each machine's key, the machine pairs with `connect --capability size:8`, its launches clone from a fixture folder (`CHOPIN_TEST_REPOSITORIES`), its requester connects an AI account, and the test revokes the machine and checks no live runner is left. `build-restart.e2e.ts` does the same with a Chopin of the test's own, which it restarts after its run has lost contact. Set `E2E_SKIP_BUILD=1` only when the existing build is known to match the checkout.
 
-CI starts every job at once: format, lint and types on one runner; unit tests in
-three shards balanced by `.github/bun-test-timings.json`; the PostgreSQL contract;
-browser integration in twelve shards balanced by `e2e/shard-timings.json`; the
-design and diagram suites; a Docker image build; the conversation-plan suite in
-its sealed image (`e2e/conversation-plan.Dockerfile`); and the `chopin` CLI
-binary build with its bridge smoke test (whose Windows binary is then started
-once on Windows, where `install.ps1` is also tested). The required checks
-`format, lint, types, tests` and `e2e` are gates over all of those jobs but the
-conversation-plan suite. The timings
-files only balance shards; a missing or stale entry never drops a test. Browser
-shards reuse a client build cached on a hash of its sources. A
-documentation-only change should still pass `bun run ci`.
+**CI layout (`.github/workflows/ci.yml`):** Starts all jobs in parallel, except that the jobs that run containers (`PostgreSQL contract`, browser integration and `conversation plan`) wait for `container images`. That job pulls each image the workflow pins by digest (`POSTGRES_ALPINE_IMAGE`, `POSTGRES_IMAGE`, `BUN_IMAGE`) once and saves it in the Actions cache; the others load it from there (`.github/actions/pinned-image`, `scripts/pinned-image.sh`), checked by its pinned IDs (`*_IMAGE_IDS`), and pull it by digest only where its cache entry is gone or isn't that image:
 
-Before opening a PR or repairing CI, use the repository's
-[PR readiness skill](.agents/skills/chopin-pr-readiness/SKILL.md).
+- **Gate `format, lint, types, tests`:** `format, lint, and types`, unit tests in 3 shards (`.github/bun-test-timings.json`), and `PostgreSQL contract` in 2 shards, each with its own database (`.github/bun-postgres-test-timings.json`).
+- **Gate `e2e`:** browser integration in 32 shards (`e2e/shard-timings.json`), browser design in 8 shards (`e2e/design/shard-timings.json`; shard 1 also runs development startup checks), and `browser diagrams`.
+- **Independent jobs (outside those two gates):** `container` (Docker image build), `chopin CLI` (compiled binary smoke test) followed by `chopin CLI (Windows)` (`.exe` startup, `install.ps1`, and the Windows tests of tools directories, launch folders and the session helper's pipe), and `conversation plan` in 3 shards of its sealed image (`e2e/conversation-plan.Dockerfile`, `e2e/conversation-plan.shard-timings.json`).
+
+`e2e/shard-balance.ts` assigns whole files and splits files longer than a worker's share of a shard into runs of consecutive tests unless the file runs in `serial` mode. Timings files only balance shards; a missing or stale entry never drops a test. Refresh timings with:
+
+- Unit shards: `bun test --parallel --no-isolate --timings=.github/bun-test-timings.json --update-timings`
+- PostgreSQL contract shards, against a database (`bun run db:up`): `bun run test:postgres --timings=.github/bun-postgres-test-timings.json --update-timings`
+- Browser or conversation-plan shards: `bun scripts/e2e-shard-timings.ts <report.json> <timings.json>` (using the `browser-test-summary` artifact, or the `report.json` left beside conversation-plan results)
+
+Browser shards reuse a client build cached on a hash of its sources. A documentation-only change must still pass `bun run ci`.
+
+**First-load budgets:** A production build of the web client fails when the first page loads more JavaScript or stylesheet than `apps/web/bundle-budget.ts` allows. Each build prints both measurements, as `[bundle-budget] initial JavaScript: RAW B raw / GZIP B gzip` and `[bundle-budget] initial stylesheet: RAW B raw / GZIP B gzip`. Code that the first paint doesn't need loads later through `import()` instead of raising a budget. A change that has to load on the first paint raises the budget in the same pull request:
+
+1. Read the measurement from the build the budget is set against. `INITIAL_JAVASCRIPT_BUDGET` follows the `container` job's log, because that Linux build's gzip runs about 870 B above a local build. `INITIAL_STYLESHEET_BUDGET` follows a local build.
+2. Add one comment line directly before the budget constant that says what the change adds, with its raw and gzip measurements.
+3. Set the JavaScript budget about 400 B raw and 200 B gzip above the container's measurement, or the stylesheet budget about 800 B raw and 375 B gzip above the local one.
+
+The reviewer checks those numbers against the build's log, and checks that the new code can't load after the first paint.
+
+**Merging:** `main` accepts pull requests through GitHub's merge queue. **Merge when ready** (`gh pr merge PR_NUMBER --repo githubnext/chopin --auto`) enqueues a pull request after its checks pass. Replace `PR_NUMBER` with the pull request number. The queue chooses the merge method. The queue rebases it onto `main` behind earlier pull requests, runs `ci.yml` on the `merge_group`, and merges after `format, lint, types, tests`, `e2e`, and `container` pass (failures leave the queue). Pull requests need not be up to date with `main` first, and `main` stays linear (rebase merges only, no merge commits).
 
 ## Repository map
 
-| Area                  | Responsibility                                            | Internal workspace dependencies                                                    |
-| --------------------- | --------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| `packages/dialect`    | Restricted MDX, MDAST, and Lexical schema                 | none                                                                               |
-| `packages/protocol`   | WebSocket declarations and addressing helper              | none                                                                               |
-| `packages/agent-link` | Agent connection messages, schemas and test client        | none                                                                               |
-| `packages/question`   | Questionnaire definitions and shared drafts               | `protocol`                                                                         |
-| `packages/draft`      | Bounded collaborative plain-text drafts                   | none                                                                               |
-| `packages/viewport`   | Browser geometry and subscriptions                        | none                                                                               |
-| `packages/diagrams`   | Bounded diagram rendering and scoped React viewing        | `icons` (React peer)                                                               |
-| `packages/experiment` | Investigation result schemas, selections and native views | `diagrams` (React peer)                                                            |
-| `apps/connector`      | Local ACP client and run-scoped MCP bridge                | `experiment`, `protocol`                                                           |
-| `packages/editor`     | Collaborative editor, decisions, comments, and widgets    | `diagrams`, `dialect`, `experiment`, `question`, `protocol`, `viewport`            |
-| `apps/server`         | Auth, channels, rooms, storage, Planner, MCP, tasks       | `agent-link`, `diagrams`, `dialect`, `draft`, `experiment`, `question`, `protocol` |
-| `apps/web`            | Repository picker, navigation, conversation, workspace    | `dialect`, `diagrams`, `draft`, `editor`, `experiment`, `protocol`, `viewport`     |
-| `e2e`                 | Browser and system integration harness                    | may import server internals as fixtures                                            |
+| Area                  | Responsibility                                            | Internal workspace dependencies                                                                                |
+| --------------------- | --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `packages/dialect`    | Restricted MDX, MDAST, and Lexical schema                 | none                                                                                                           |
+| `packages/protocol`   | WebSocket declarations and addressing helper              | none                                                                                                           |
+| `packages/agent-link` | Agent connection messages, schemas, and test client       | none                                                                                                           |
+| `packages/icons`      | Shared SVG icon set                                       | none (React peer)                                                                                              |
+| `packages/visuals`    | Shared design tokens, theme, and UI primitives            | `icons` (React peer)                                                                                           |
+| `packages/question`   | Questionnaire definitions and shared drafts               | `icons`, `protocol`, `visuals`                                                                                 |
+| `packages/draft`      | Bounded collaborative plain-text drafts                   | none                                                                                                           |
+| `packages/viewport`   | Browser geometry and subscriptions                        | none                                                                                                           |
+| `packages/diagrams`   | Bounded diagram rendering and scoped React viewing        | `icons` (React peer)                                                                                           |
+| `packages/experiment` | Investigation result schemas, selections and native views | `diagrams` (React peer)                                                                                        |
+| `apps/connector`      | Pool machine runner, ACP client, run-scoped MCP bridge    | `experiment`, `protocol`                                                                                       |
+| `packages/editor`     | Collaborative editor, decisions, comments, and widgets    | `diagrams`, `dialect`, `experiment`, `icons`, `protocol`, `question`, `viewport`, `visuals`                    |
+| `apps/server`         | Auth, channels, rooms, storage, Planner, MCP, tasks       | `agent-link`, `diagrams`, `dialect`, `draft`, `experiment`, `protocol`, `question`                             |
+| `apps/web`            | Repository picker, navigation, conversation, workspace    | `diagrams`, `dialect`, `draft`, `editor`, `experiment`, `icons`, `protocol`, `question`, `viewport`, `visuals` |
+| `e2e`                 | Browser and system integration harness                    | may import server internals as fixtures                                                                        |
 
-Runtime workspace packages do not depend on an application. E2E and skill
-contract tests may deliberately import server internals; do not treat those test
-harnesses as runtime package boundaries.
+Runtime workspace packages do not depend on an application. E2E and skill contract tests may deliberately import server internals; do not treat those test harnesses as runtime package boundaries.
 
 ## Runtime model
 
-The browser edits Lexical bound to Yjs. One WebSocket multiplexes session,
-document (`plan:*` on the wire), conversation, questions, comments, and
-implementation lifecycle messages; the Projects sidebar's own `/ws/sidebar`
-socket carries decision counts and says when a repository's documents change. The server keeps each open channel as an
-authoritative Y.Doc with a headless Lexical mirror so it can validate and
-serialize the document without trusting a browser.
-
-Human updates are grouped for 5 ms, applied, projected to canonical MDX,
-validated, and committed with sidecar state before acknowledgement or relay. An
-invalid Yjs batch cannot be undone; the room rebuilds the latest known-good
-state under a fresh epoch and clients reopen.
-
-The Planner reads a plan revision and edits through structural block operations.
-Operations stage against MDAST, pass dialect and Lexical round-trip validation,
-reconcile into the live tree, and produce one Yjs delta. Unchanged or moved
-MDAST object identity preserves existing Lexical nodes, selections, and undo
-history.
-
-PostgreSQL is the only runtime storage adapter. One renewable `chopin:writer`
-lease permits one application process per database. A second process started with
-`HANDOVER=wait` waits beside the holder in standby, reading the lease without a lock,
-and takes it when the holder's cut releases it; only the holder serves.
-[Deploys nobody can see](docs/zero-downtime-deploys.md) gives the order and the proxy
-it needs. Hosted browser sessions use encrypted credentials in PostgreSQL and restore
-on presentation of the browser cookie. Startup clears Planner ownership, except a
-remote Planner's persisted hand-over hold, and metadata-only local sessions;
-collaborative state, saved Planner requests and external implementation runs are
-durable.
+- **Authoritative server mirror:** The browser edits Lexical bound to Yjs. One WebSocket (`/ws`) multiplexes session, document (`plan:*` on the wire), conversation, questions, comments, and implementation lifecycle messages. The server keeps each open channel as an authoritative `Y.Doc` with a headless Lexical mirror so it can validate and serialize without trusting a browser.
+- **Sidebar and Decisions inbox:** `/ws/sidebar` pushes decision counts and notices whenever a repository's documents or a document's open decision cards change. The Decisions inbox reads cards over HTTP (`/api/decisions`); answering goes through the same fenced server-side path as `orchestrate answer` with a Save's outcomes (lending the saver's Chat context to follow-up work), loading the room without a member and holding it briefly while that work runs.
+- **Human edit commit loop:** Human updates group for 5 ms, apply, project to canonical MDX, validate, and commit with sidecar state before acknowledgement or relay. An invalid Yjs batch cannot be undone; the room rebuilds the latest known-good state under a fresh epoch and clients reopen.
+- **Planner edit reconciliation:** The Planner reads a plan revision and edits through structural block operations staged against MDAST, validated through dialect and Lexical round-trip, reconciled into the live tree, and emitted as one Yjs delta. Unchanged or moved MDAST object identity preserves existing Lexical nodes, selections, and undo history.
+- **Single-writer storage and handover:** PostgreSQL is the only runtime storage adapter. One renewable `chopin:writer` lease permits one application process per database. A second process started with `HANDOVER=wait` waits in standby (reading the lease without a lock) and takes over when the holder's cut releases it; only the holder serves (see [Deploys nobody can see](docs/zero-downtime-deploys.md)). Hosted browser sessions use encrypted credentials in PostgreSQL and restore on cookie presentation. Startup clears Planner ownership (except a remote Planner's persisted handover hold) and metadata-only local sessions; collaborative state, saved Planner requests, and external implementation runs remain durable.
 
 ## Authority and security
 
-- **The dialect is an allowlist.** Document MDX is parsed and rendered, never
-  evaluated. Keep imports, exports, expressions, raw HTML, and unknown JSX out.
-- **Records own decisions.** Question answers and accepted comment decisions live
-  in sidecar records. Their document components are projections. Browser CRDT
-  validation allows unchanged projections to move but rejects their creation,
-  removal or alteration. Domain operations update records and projections together;
-  do not treat the projection as authority.
-- **Admission is not authorization.** Optional user and organization lists admit
-  an identity. Browser routes, sockets, and Planner tools separately recheck the
-  App installation and repository role.
-- **MCP has a different credential boundary.** `/mcp` checks its caller-supplied
-  GitHub bearer directly, does not require the App installation, and can mutate
-  data for callers with push or administration access (including
-  `answer_decision`, `build_plan`, and `orchestrate`). Work on a paired machine
-  instead presents an MCP token minted from its launch's credential, limited to
-  that launch's documents and life (`experiments/mcp-token.ts`): a Planner
-  launch token reaches its document, direct children, and direct same-repo
-  top-level `createdFrom` documents (non-transitive, and never creates new
-  documents over `/mcp`), while a run token reaches its own document alone;
-  `/mcp` never takes a GitHub App installation token or a launch's own Planner
-  or run credential.
-- **AI credentials stay in Chopin.** A person's connected AI keys
-  (`ai_credentials`, encrypted) are never returned by any route. A launch holds
-  random per-provider placeholders and a launch credential its runner keeps from
-  the agent, all kept only as digests; `/api/v1/ai/<provider>/` serves only that
-  provider's model API routes, accepts a placeholder only from a live launch, in
-  `Authorization` or `x-api-key`, with that same launch's credential in
-  `x-chopin-launch`, checks the launch, its machine, its document and the person's
-  credential again once the body is read, after any Copilot renewal, and decides the
-  send in the same step as it enters the transport: a cutoff (a launch ended, a machine
-  revoked, a document archived, a credential replaced or removed) that completed while
-  those reads were pending makes it read again (one process holds the writer lease, so
-  storage counts each cutoff in memory as it commits, and each cutoff is written under
-  that lease, checked in its own transaction, so a process that no longer holds it is
-  refused one rather than acknowledge it), and the transport is handed the launch's
-  deadline and a Copilot token's and checks them on the clock reading it takes the request
-  at, so a request is never sent after a cutoff its caller saw complete. A successor's
-  cutoffs are not counted by the process before it, so a process sends nothing once its
-  writer lease is released, lost or past its deadline, nor for a request its hand-over abandoned (the
-  proxy's requests get the cut's abandon signal, as `/mcp`'s do). A renewed Copilot token
-  is sent only if it came from the credential the request was admitted with and still
-  connected. It refuses a request carrying any launch's placeholder in a header it
-  drops, by value or name, rather than send it changed, swaps the
-  placeholder for the real credential of the launch's person in that provider's
-  one header, forwards to that provider's fixed origin, following no redirect, and
-  passes back only allow-listed response headers, with the credential taken out of
-  them and the body and what is emitted checked for it, the headers Chopin adds
-  included (an answer they would carry it in is refused, never sent without
-  `no-store`). A revoked machine ends its launches'
-  placeholders, and archiving a document deletes them for good: a launch prepared
-  across an archive stores and publishes nothing, restored or not
-  (`channels.archive_generation`). Copilot is sent
-  the Copilot token Chopin exchanges the person's GitHub token for and renews, to the
-  account's Copilot host, never one past its expiry; GitHub exchanges only Copilot's own
-  clients' tokens, so for a GitHub token it refuses (a GitHub App's user token, as a
-  Chopin sign-in is, or a personal access token) Copilot is sent that GitHub token
-  itself, as Copilot's CLI sends one (`Authorization: Bearer` with
-  `Copilot-Integration-Id: copilot-developer-cli`), to `https://api.githubcopilot.com`
-  alone and only once that host's model list took it (`apps/server/src/ai/copilot.ts`);
-  either is taken out of what is passed back and never logged. A launch gets a Copilot
-  placeholder only when GitHub gives that token Copilot access at launch (through
-  the person's sign-in unless they connected a token instead; a catalog launch, which runs no
-  model, takes the answer held for that account and token, as the proxy's requests do), and no
-  placeholder for a provider its person can't use. Copilot's model list for an account (the
-  body of the access check's `GET /models`, or one read from the account's Copilot host with its
-  Copilot token under the same sending rules) is kept with that answer, a body carrying the token
-  dropped, and only read by Chopin to list that person's own models for their composer
-  (`ai/account-models.ts`, Atomic's runtime run with no network and a stand-in for every key);
-  it is never returned or logged. Only GitHub naming no seat
-  (`no_copilot_access`, `not_signed_up`, `subscription_ended`) is no access; a token
-  neither GitHub's exchange nor Copilot's model API takes is a check that couldn't be
-  done, never no subscription. Every answer GitHub gives about
-  Copilot access (a launch's, the list's, the AI accounts page's check's, a proxied request's) is kept
-  against the account it concerns, ordered by when it completed, used again only for that account
-  and the token that asked, and replaces older answers of the other kind held for that account; one
-  that crossed an answer of the other kind settles neither, so the check is unfinished until GitHub
-  answers a question put after both, and a refusal for GitHub's rate limit is no answer. A
-  launch's grants are published only while its person's credentials are those it was
-  prepared with, no answer of the other kind about its Copilot account has completed since it asked, and before
-  its deadline and its Copilot token's, both on one clock reading; changes that never settle fail the launch with a retryable error,
-  never an empty grant list. A ChatGPT or Claude subscription is connected through that provider's own sign-in, as
-  Atomic signs in (`ai/subscriptions.ts`: the person pastes back ChatGPT's callback address or
-  Claude's code); nothing is stored until the provider returns tokens, and then only while that
-  sign-in is still the person's latest for the provider with no disconnect since (a newer sign-in or a
-  disconnect ends one whose code is still being exchanged), over the connection stored when its
-  exchange began; the tokens are kept encrypted
-  and renewed before they expire, one refresh per connection at a time, each from the pair
-  stored when it starts (or one renewed that storage couldn't save yet) and never over a newer
-  pair; an access token the provider refuses makes the stored pair it belongs to due for renewal,
-  in storage, and a late refusal of an older token marks nothing; a renewal the provider refuses
-  for good marks it `rejectedAt` only while the refused pair is still the stored one; an expired or
-  refused access token is never sent: the final handoff sends a sign-in's request only with the pair
-  it has then, read with the rest and checked, with `rejectedAt`, on the clock reading the send is
-  decided on, and renews it first or refuses the request (`sign-in-ended`); a Claude token's
-  requests carry Atomic's Claude Code headers and leading system block. An
-  OpenAI or Anthropic key is
-  saved only once that provider accepts it, and given to no launch once it refuses it as
-  invalid on a request (`rejectedAt`, until it is connected again) or while it doesn't
-  decrypt. A Copilot token is saved only once GitHub's exchange or Copilot's model API takes
-  it, or GitHub names no seat for it; one both refuse (422) or that couldn't be asked (502)
-  leaves the sign-in or the token connected before. The model catalog route serves only a
-  request carrying one of a live launch's placeholders with that launch's credential,
-  while the process holds the writer lease, and none with a placeholder in its query or
-  another header or a query field that can't be decoded.
-  Each request the proxy sends is recorded under the writer lease before it is sent
-  (`ai_usage`), and one it can't record is not sent; it is completed once with its
-  outcome and the provider's token counts, and the next lease holder marks one left
-  pending `unknown`. A person reads only their own totals (`GET /api/ai/usage`).
-  Runners get only a launch credential, placeholders and the proxy's base URLs,
-  all from `handOut` (`apps/server/src/ai/launches.ts`), the one place a launch's
-  result is decided on: a Planner session on a client offering `ai-credentials`
-  (`start`/`fork` carry `ai`, and an `ai` message replaces it when the person's
-  credentials change, before its deadline and after a resume) is launched for the
-  account that attached; a run on a paired machine (`/api/connector/ai-launch`)
-  for whoever started it. A launch Chopin answers with no usable account never starts
-  an agent, and the machine owner's setup is never a substitute, on a shared machine or
-  their own: `handOut` refuses it (`AiLaunchRefused`), so a Planner `start`/`fork` is
-  not sent and its turn fails with `no-ai-account`, as a message from someone with no AI
-  account is refused, and
-  `/api/connector/ai-launch` answers 409 `no-ai-account` with the words a Build, Run or
-  Retry ends with (`NO_AI_ACCOUNT_RUN`, or that a Copilot check couldn't finish, never
-  that there is no subscription), its card offering its starter alone Open AI accounts;
-  a launch whose document or machine ended first is `launch-ended`, accounts that kept
-  changing 503, and a Chopin without launches (404) gives a run no models but what its
-  `--env` passes, since nothing of the machine's own setup is in its microVM. Each launch records its owner (`run:<id>`, `session:<id>`, migration 046)
-  and its final checks read that the run still runs or a session of this process holds
-  it (`ownerLive`). A client offering `ai-catalog` too may ask once per link for a catalog
-  launch of the same account, owned by the link (`link:<id>`), to list that account's models
-  before any session has one: it is handed in `ai-catalog`, again when it would change, held
-  only while the link is attached to this process and ended with it, and catalog-only
-  (`catalogOnly`): the proxy serves it each provider's model list and the model catalog and
-  refuses it anything else (`catalog-only`) before reading a credential. What the client
-  reports counts only for the accounts the catalog launch it listed through was prepared for
-  (`AgentLink.catalog`): from the moment the person's accounts change it is no longer what the
-  client offers, and only a report through a launch prepared since counts again, named in
-  `catalogLaunch` by a client offering `catalog-launches`, never one through an earlier launch.
-  An end or a session's close is in force in the
-  process the moment it is asked, before storage deletes the rows (`#ending`), while a
-  session launch replaced by renewal stays live for a two-minute grace period
-  (`REPLACED_LAUNCH_GRACE_MS` in `apps/server/src/harness/remote/link.ts`) and ends at
-  once if the session does; an end
-  storage refuses is retried, and the writer lease's holder ends launches nothing owns
-  as it starts serving and with each sweep (`AiCredentials.retire`). A key refused as
-  invalid, or a Copilot seat GitHub confirms lost or back, tells the person's lasting
-  launches as a connected or removed key does, and a launch's last check compares
-  `rejectedAt` and that every stored grant is still there. A restart's hold freezes
-  its sessions' launches as the cut takes it (`freezeAi`), and a change while a session
-  starts is sent once after `started`. A runner reads `GET /api/v1/ai/launch` with its
-  launch credential to tell an ended launch from a stand-in its agent got wrong. The
-  runner adds the launch credential itself; no agent sees it. See
-  [Hosted agent](docs/hosted-agent.md#handing-launches-to-runners).
-- **A machine's database login is its own.** With `MACHINE_STORE_URL`, pairing and
-  connecting give each paired machine a role and database named from its id
-  (`apps/server/src/machine-store/`): the administrator owns the database, the role
-  has `CONNECT` on it alone and its `atomic` schema, and no other connectable database
-  lets the role connect, checked with `has_database_privilege` on each before its login is
-  on and by connecting to each but the machines' own after; a `REVOKE` that only warned (the
-  administrator doesn't own the database) refuses the login. Each sweep checks every login
-  that is on the same way, in one catalog read, and turns off one another database has let in
-  since, recording it failed (with that database) before `NOLOGIN`, never a ready record whose
-  login is off; its next connect provisions it again. The one exception is a database
-  the operator names in `MACHINE_STORE_OPEN_DATABASES`, one a managed service owns and keeps
-  open to every role, never `postgres`, `template1`, the administrator's or a machine's, and
-  never one where every role reads captured statements, which hold Chopin's password
-  verifiers. An
-  existing role or database that isn't the managed one (other roles its members, no
-  `chopin:machine-store` comment) is refused, never repaired, a password is changed only while the role holds nothing but
-  `CONNECT` without grant option on its database, and turning a login off or dropping it
-  touches only a marked role and a marked database the administrator owns. Passwords reach PostgreSQL only as a SCRAM
-  verifier, are kept encrypted (`machine_databases`), and a rotation keeps the working one
-  until PostgreSQL has the new one, refused while the last one's outcome is unknown. A
-  login is never handed to a revoked machine, checked in the per-machine queue revoking
-  waits on. Revoking or unpairing turns the login off before the revoke is answered as
-  done; one that can't is answered 503 with the reason, and revoking again finishes it. The connector writes the login only into
-  the private Atomic directories of agents on Chopin's AI accounts
-  (`apps/connector/src/machine-store.ts`), never the person's `~/.atomic`. A failure
-  never fails pairing; the connector and the Machines page say it, a standalone `chopin pair`
-  through `POST /api/connector/machine-store` with `problem`.
-- **Planner ownership is process-bound.** The first eligible Planner or
-  model-backed research request supplies its GitHub App token and Copilot
-  entitlement. Server-authored turns nobody typed (re-linking decisions after a
-  build, settling a prototyped passage) never claim an owner; under
-  `HARNESS=remote` they also wait for an attached Planner. The database stores only a token-free owner reference and durable
-  context.
-- **Planner tools are repository-fixed under `copilot-sdk`.** That
-  Planner has no shell, checkout, host filesystem, skills, plugins, or arbitrary
-  GitHub access. `HARNESS=atomic` deliberately runs every Planner session, local
-  or hosted, as a full Atomic session with the operator's Atomic tools and
-  resources, including shell and filesystem access as the server process's user.
-  Its working directory is a checkout verified from `invoke_planner` and
-  remembered per channel in memory, or else an empty per-channel directory. Its
-  summary and research workers stay isolated. There is no flag for this; the
-  harness is the choice.
-- **`HARNESS=remote` moves the model, not the authority.** Turns run in a client
-  attached at `/api/v1/agent` with a GitHub bearer and push access; Chopin's
-  host tools, Decisions, and room writes still run in the server. The attached
-  client sees what a turn sees and steers its document writes. Attaching makes
-  the account's live browser login the document's Planner owner, one client per
-  document; nothing else claims ownership. `@chopin` and `invoke_planner` on a
-  document without one, or whose machine is away, are refused with the
-  connection's own words and nothing is kept for later. A client that offers the
-  optional `steer-turn` feature is given a message sent while its turn runs as a
-  `steer` frame (`docs/agent-connection.md`); one that does not is refused such a
-  message, except one sent once the turn is being stopped or finishing, which starts
-  its next turn. Chopin keeps no workflow runs of a client's and draws no run cards: a session
-  outlives its turn only while it waits on a question it asked or on an answer its client has not
-  received (whether the turn finished or failed, so a failing reply never withdraws open
-  Decisions). A routine renewal of the owner's GitHub credential rebinds a running or retained
-  remote session (`ownerSignal` and `rebindRetained` in `chat/service.ts`) without aborting the
-  turn or withdrawing its questions; only signing out, an unrenewable credential, or a Planner
-  reset closes the link. A lost
-  connection never ends work by itself: a link that offered
-  `resumable-sessions` and then dropped unexpectedly keeps its sessions that hold
-  an open question or an answer its client has not acknowledged, however long it stays away.
-  Decisions stay open and answerable; answers and cancellations made meanwhile are delivered when the
-  same account's client resumes. No timer ends that, and `PLANNER_ATTACH_GRACE_MS`
-  leases only a detached link's ownership. Only an explicit Stop, a sign-out or
-  expiry, a Planner reset, unpairing or revoking the machine, the owner choosing
-  another machine, archiving the document, or the same account attaching with a client that
-  does not resume (a browser sign-in over a machine's parked work included) ends it; no other
-  close keeps it.
-  A restart keeps what the cut writes to `planner_link_holds`: the sessions a client holds,
-  the questions it waits on (with the decisions each asked, which the next process waits on
-  again so a member's answer reaches the client's own request), the answers it is owed and
-  each session's AI launch id, which the next process ends with the
-  session or replaces when its client resumes. Until its window (`HANDOVER_PLANNER_WINDOW_MS`, counted from the
-  release of the lease: the next process starts it as it rebuilds the hold, so no step between
-  the write and the release, however slow, and no late takeover takes anything from it; only a
-  row the cut wrote more than an hour before is no window's) ends, a hold whose link the cut
-  closed is shown as attached. A `resume` inside the window is never refused: before the owner's
-  browser sign-in is back it waits for it, with the link kept and the machine shown attached, and
-  takes the sessions back the moment it is; one still without it once the window is over is
-  refused `unavailable` with `retry`. Only that process is given the window: it rewrites the
-  row without it before it shows the hold, so a process that starts after it crashed, inside the
-  window or after it, finds the hold disconnected. A crash keeps only
-  the hold of a link that had already dropped. Without a `resume` the hold turns disconnected
-  when the window ends. A graceful shutdown posts no Chat line about it. A same-account
-  client that returns before the server noticed its old link died takes that link's work
-  over with its first `resume`. A paired machine's Planner backend attaches with a document-scoped
-  credential instead and owns through a cookie-less login carrying the machine's
-  own GitHub token, which only revoking the machine or its authorization ends. See
-  [Hosted agent](docs/hosted-agent.md#remote-planner).
-- **Repository node IDs are authoritative.** Owner and repository names resolve
-  GitHub requests but never replace the stored node identity.
-- **Automatic local work needs consent.** `LIVE_BUILD` rebuilds (and, where
-  enabled, prototypes) dispatch only to a connection whose owner opted in on
-  the pairing page, for their own live build's repository; manual Build and
-  Run do not need it. Rebuild checks are scheduled only by persisted edits
-  from writers or work a writer started. Document text in agent prompts is
-  data. See [Living documents](docs/implementation-lifecycle.md#living-documents-live_build).
-  `LIVE_SPIKES` prototypes run only passages the consenting editor changed, on a
-  push-refusing throwaway worktree, under hourly caps and a 20-minute deadline;
-  see [Prototype spikes](docs/local-experiments.md#prototype-spikes-live_spikes).
-- **A shared machine runs teammates' work as its owner.** An owner who shares a machine
-  consents to the Planner, builds and runs of a document whose editor chose it, or made it
-  their favorite and chose none, in repositories the owner can push to (checked with the machine's
-  own token, as Default machine does). The
-  agent pushes as the App's bot with a token for the one repository, crediting the editor, whose
-  push access the server checks ([GitHub App identity](docs/github-app-identity.md)); the build
-  records the editor as `user` and the
-  owner as `machineOwner`, and only the connection it was queued on may claim or report it.
-  Work Chopin starts by itself never leaves its builder's own machines. Where a document's Planner runs is
-  derived from stored choices (the creator's, else an editor's whose machine can run it now),
-  never from process memory, so a restart asks one machine; a choice that cannot run it yet
-  stops nothing and never interrupts an attached Planner. That check is held per machine and
-  repository (a pass 10 minutes, a refusal a minute, asked once however many listings ask
-  at once). The Machines page, polled every few seconds, lists a machine that serves every
-  repository from two held lists of what can be pushed to, not a check per repository: the
-  person's own (a minute) and its owner's, listed with the machine's token once per owner
-  for everyone (10 minutes, a failure a minute), so its cost to the owner's token does not
-  grow with teammates or polls. Only a repository the machine has a checkout of is asked
-  on its own. A person's one favorite may be a teammate's shared machine they could use (the
-  same eligibility as its listing); Automatic and Default machine prefer it where it serves the
-  repository, and fall back where it doesn't, for a pressed rebuild too, ahead of the machine its
-  first build ran on. A favorite is stored and published one change at a time per machine, with
-  unsharing and revoking, so memory never keeps one storage has cleared. Machines, a person's own
-  and teammates' shared ones, are listed together newest paired first. Unsharing clears
-  teammates' choices and favorites of the machine and hands a document to Default machine only where the machine ran its Planner,
-  had been asked to, was placing it, or someone uses the document; any other just loses
-  the choice.
-- **Agents on a machine run in NVX microVMs.** The connector starts every agent process, each
-  ACP agent of a run, each Planner backend cold or spare, the agent checks and the builds of agent
-  images, in an [NVX](https://github.com/microsoft/nvx) microVM of its own, through one seam
-  (`Sandbox.spawn` in `apps/connector/src/sandbox.ts`); `vmSpec` in `apps/connector/src/nvx.ts` is
-  the one place that decides what a guest is given. There is no process sandbox, no fallback and
-  no unsandboxed mode: a machine that can't run NVX (not Linux or Windows on x86_64, or its user
-  can't read and write `/dev/kvm` or `/dev/mshv`) is refused by `chopin pair` and `chopin connect`
-  before anything is paired or a key spent, with words that say what it needs and the fix; one
-  already paired tells Chopin (`/api/connector/capability`, kept as `machines.vm_problem` and shown
-  on the Machines page while it is away); and Chopin takes a connection, and hands a Planner
-  credential, GitHub or MCP token, AI launch or database login, only to connector protocol 8 saying
-  its agents run in microVMs (`chopin-connector-sandbox: nvx`, `microvmsOnly` in
-  `experiments/routes.ts`), telling an older connector to update whatever it says. Do not start an agent process outside the seam; tests of what the
-  connector does around an agent use the host stand-in in `testing/host-sandbox.ts` and
-  `testing/chopin-on-host.ts`, never built into `chopin`. A guest boots its agent's image, an EROFS
-  layer built once per recipe in a microVM (Node, pinned git packages, the agent at the version
-  this release pins or the owner's `--install` commands, and an account for the connector's own
-  user, which every guest runs as so shared files are its own), and is given exactly: the git
-  directory its repository is cloned from, read-only; for a Planner, the person's checkout,
-  read-only, uncommitted files included; its token folder, read-only; its agents' state, written,
-  on Chopin's AI accounts; the MCP bridge, one read-only file; and what the owner adds with
-  `--sandbox-write`. Nothing else of the host: no home, credentials, other launches' files, the
-  state directory or the owner's agent logins. Shares never hold one another, and a guest writes
-  nothing of the person's: every share of a checkout or git directory is read-only, which NVX
-  enforces on the host. An agent never works in a host folder: its guest clones the repository
-  into its own file system before the agent starts (`PREPARE`), a run with `git clone --shared` into
-  memory at the run's commit and branch, a Planner with `--reference --dissociate` onto a sparse
-  32 GiB disk of its own (`<slot>.disk`) that lasts between its starts. The host never runs git in a
-  tree an agent wrote, and a run leaves no worktree; what an agent keeps, it pushes. Every git
-  command the connector runs on the host (fetching into a checkout, a spare's `rev-parse HEAD`)
-  still goes through `apps/connector/src/git-host.ts`. A Planner's disk goes when Chopin, the server
-  its document is on (`<slot>.server`), says it is archived or gone (`/api/connector/planner/kept`,
-  asked as the connector connects, hourly, and once a Planner Chopin stopped asking for has exited,
-  as when its document is deleted), when a writer reset its Planner after the disk was
-  made (`channels.planner_reset_at`, named with each Planner credential and compared with
-  `<slot>.reset`), after 30 days unused, or when the machine is
-  unpaired or revoked, never while a launch holds it (`<disk>.held`); commits never pushed go with
-  it. Nothing a guest left in a folder it writes is followed by the host: no link is written or
-  read through (`realDirectory`, `writeOwn`). A
-  guest's only way out is the connector's allow-list proxy through NVX's proxy-only network
-  (`--network-egress=deny --host-loopback=deny --network-proxy`), its environment is the launch's,
-  in a `0600` file and never on a command line, and it holds only its own launch's credentials:
-  AI stand-ins, never a real key or the relay's launch credential. Each launch's `nvx` runs in a
-  process group the connector ends with it, and a connector that died has its orphans killed by
-  the next one (launch records under `<base>/nvx/launches`). A launch takes the folder `nvx` keeps
-  in the temporary directory with it however it ends, and a connector removes, as it starts, those
-  no launch record or running process names (`sweepRunFolders`); its own files stay in the state
-  directory. A start OpenVMM failed for io_uring, as it does under heavy load, is tried again, three
-  starts at most, and only before the guest says its workload starts (`STARTED_LINE`): until then
-  no stdin reaches the guest, so an agent never sees two starts. A start OpenVMM wasn't allowed to
-  open `/dev/kvm` or `/dev/mshv` for says the machine can't run microVMs, with the fix: the
-  connector tells Chopin (`/api/connector/capability`), leaves and starts nothing until the support
-  check passes again. The base dir is where it really is (`stateDirectory` follows links), and every
-  host path a guest's environment, command or working directory names is where its share has it
-  (`inGuest` in `vmSpec`). A refusal of an older connector never names a release before
-  `NVX_RELEASE`. The run's MCP bridge runs in the guest
-  on the image's Node and reads an investigation's images in the guest's repository. Windows (WHP)
-  is designed but not yet run end to end. See [Agents in NVX microVMs](docs/nvx-sandbox.md) and
-  [Sandbox](docs/chopin-cli.md#sandbox).
-- **Persistence should precede publication.** Do not acknowledge or broadcast a
-  domain mutation before its fenced durable commit.
+### Dialect, decisions, and persistence
+
+- **The dialect is an allowlist.** Document MDX is parsed and rendered, never evaluated. Keep imports, exports, expressions, raw HTML, and unknown JSX out.
+- **Records own decisions.** Question answers and accepted comment decisions live in sidecar records; document components are projections. Browser CRDT validation allows unchanged projections to move but rejects their creation, removal, or alteration. Domain operations update records and projections together—do not treat projections as authority.
+- **Persistence precedes publication.** Do not acknowledge or broadcast a domain mutation before its fenced durable commit.
+- **Repository node IDs are authoritative.** Owner and repository names resolve GitHub requests but never replace the stored node identity.
+
+### Admission, GitHub App, and MCP
+
+- **Admission is not authorization.** `GITHUB_ALLOWED_USERS` is checked first, then active membership in `GITHUB_ALLOWED_ORGANIZATIONS` through `GET /user/memberships/orgs/<org>`, then active membership of a `GITHUB_ALLOWED_TEAMS` team (`org/team-slug`) through `GET /organizations/<org_id>/team/<team_id>/memberships/<login>`, by the ids `AllowedTeams` (`apps/server/src/auth/teams.ts`) bound the entry to through the App's installation, as the server starts (`sync`, which also forgets entries no longer listed) or else at its first use, and keeps in `allowed_teams` (migration 072), never by slug: a slug that later names another team admits nobody (both requiring **Organization permissions > Members: Read-only** installed and accepted on each organization; pending never admits; a non-404 GitHub error admits nobody and refuses nobody a later entry admits, answering `503` only when none does; see [Organization admission](docs/authentication.md#organization-admission)). Browser routes, sockets, and Planner tools separately recheck the App installation and repository role.
+- **A browser sign-out keeps the running turn's sign-in, nothing more.** Every attached Planner's turn first rests on the sign-in it runs on (`Sessions.rest` through `restTurn` in `harness/remote/turn-rests.ts`, called by `AgentHooks.turnHeld`), one write that requires the sign-in's cookie; a rest names its agent session, turn and the session's AI launch at the turn's start (`RestTurn`), and the session's next turn lets go of its earlier turns' rests on any login. `Sessions.revoke` is one write (`SessionStore.signOut`, migration 090): it ends the OAuth grants the login approved and deletes the login, or keeps it `held` (no cookie, `signed_out_at`, credentials in the `held_*` columns an earlier release never reads) while rests exist. A held login serves only the rest's launch, or the one its session renewed it to (`SessionOptions.launchCurrent`), while that exact turn runs (`forWork`, `SessionOptions.workRunning`); `forUser`, `signedIn` and `authenticate` skip it, so it starts no new turn, document or build (`sign-in-required`). The writer's `sweepRests` timer, started only after holds and handed-over turns are rebuilt, removes a rest after its turn (`plannerWorkRunning`) has looked idle for `REST_QUIET_MS` by this process's own clock; removing the last one deletes the held login in the same write. Only sign out everywhere (`?everywhere=1`, `signOutEverywhere`) and refusals call `MachinePlanners.signInEnded`. Sign out everywhere also stores its time (`signed_out_everywhere`): `signedOutSince` refuses every launch that started at or before it, in `launchRun` (builds by when asked for, investigations by their latest attempt, `ExperimentStore.attemptAt`), the connector's run-scoped tools (all but the failure report), the Planner credential reads and writes, and `AiCredentials`' launch liveness.
+- **MCP credential boundary.** `/mcp` is an OAuth protected resource with Chopin as its authorization server (`apps/server/src/oauth/`): people's MCP clients sign in and present `chopin_at_` tokens bound to `<origin>/mcp`, scoped `documents:read`, `documents:write` and `work:start`, whose grant is read on every use; Chopin reads GitHub for them with their own server-held sign-in, never the bearer. A client named by an HTTPS URL is described by the JSON document there (`oauth/client-document.ts`), fetched only over a connection to an address checked public in the same DNS answer, and never through a redirect. A caller-supplied GitHub bearer is still checked directly, without the App installation, unless `GITHUB_BEARER=deny`. Mutations (`answer_decision`, `build_plan`, `orchestrate`) need push or admin access. Paired-machine work instead presents a launch-scoped MCP token (`apps/server/src/experiments/mcp-token.ts`): a Planner launch token reaches its document, direct children, and direct same-repo top-level `createdFrom` documents (non-transitive; cannot create new documents over `/mcp`), while a run token reaches its own document alone. `/mcp` never accepts a GitHub App installation token or a launch's Planner or run credential. `/api/v1/agent` is a second protected resource: a person's client attaches with a `chopin_at_` token bound to `<origin>/api/v1/agent` (scope `planner:attach`, from a browser sign-in or the RFC 8628 device grant), and the link reads its grant again at attach and takeover, at every new session and turn, before every host tool call, question and catalog launch (later frames wait, in order), and every 5 minutes; a GitHub bearer still attaches unless `GITHUB_BEARER=deny`. The OAuth server writes and judges a code's expiry, the refresh grace, a device code's expiry and polls, and a grant's 30 and 90 days on the database's clock (`StorageAdapter.now`; at `/mcp` and the agent link `OAuthStore.grantNow` reads it with the grant, in one statement), so no process's clock skew moves them; it mints and reads tokens and DPoP proofs on its own clock, and sweeps as of the earlier of the two.
+
+### AI credentials and proxy
+
+- **Credentials stay in Chopin.** Encrypted user keys (`ai_credentials`) are never returned by any route. Runners receive only short-lived random placeholders (`chopin_ai_…`), a launch credential (`chopin_launch_…`, kept outside the agent sandbox by the runner), and proxy base URLs. All are stored only as SHA-256 digests and minted solely through `handOut` (`apps/server/src/ai/launches.ts`).
+- **Strict request checks and fenced cutoffs.** `/api/v1/ai/<provider>/` serves only allow-listed model routes. Requests must carry a live placeholder in `Authorization: Bearer` or `x-api-key` plus its matching `x-chopin-launch` header. Placeholders in dropped headers (by value or name) fail with `400` rather than being stripped and forwarded. After reading the body and any Copilot renewal, the proxy rechecks the launch, machine, document, and credential together, re-reading if any cutoff (launch end, machine revocation, document archive, or credential change) committed meanwhile.
+- **Writer-lease fencing and send-time deadlines.** Storage counts each cutoff in memory as it commits under the single-writer lease, and each cutoff writes in a fenced transaction. A process sends nothing after its lease is released, lost, or past its deadline, or after handover abandons the request (proxy requests receive the cut's abandon signal, like `/mcp`). The transport checks both the launch deadline and any Copilot token deadline on the clock reading at send time.
+- **Upstream forwarding and response scrubbing.** Requests swap placeholders for real credentials in the provider's one header, target only the provider's fixed origin, and never follow redirects with credentials. Responses return only allow-listed headers (`Cache-Control: no-store` enforced) and scrub real credentials from headers and streamed body chunks. Emitted output and Chopin-added headers are rechecked so an answer never emits a credential or loses `no-store`. Machine revocation ends its launches' placeholders; archiving deletes them permanently (`channels.archive_generation` prevents launches prepared across an archive from storing or publishing anything even if restored).
+- **GitHub Copilot tokens and checks (`apps/server/src/ai/copilot.ts`).** Copilot uses the person's GitHub user token directly against `https://api.githubcopilot.com` (`Authorization: Bearer`, `Copilot-Integration-Id: copilot-developer-cli`), never hitting GitHub's rate-limited API. The token is scrubbed from responses and never logged. A renewed Copilot token is sent only if it came from the credential the request was admitted with and that credential is still connected. One `GET /models` answers both access and model list: `200` is access (dropping any body echoing the token), `403` `"not authorized to use this Copilot feature"` is `none`, `401` is unauthenticated, and anything else is a transient failure (never `none`).
+- **Copilot caching and settlement.** Answers cache for 30 minutes (renewed 1 minute early) in `copilot_answers`, keyed by SHA-256 of token and account. Sooner rechecks happen only for manual `/ai-accounts` checks, connecting a token, launch rebuilds, lapsed sends, or proxied `401`/`403` when 1 minute old. Transient errors honor `Retry-After` or reset (up to 1 hour, else 1 minute, or 5 minutes on `401`), keeping the last confirmed access (`#standing`, up to 1 day) unless Copilot confirmed `none` or `401`. Conflicting answers crossing in flight settle neither until a later check answers; rate limits are not answers.
+- **Copilot grant issuance and model preview.** A launch receives a Copilot placeholder only when the held answer says access (through the person's sign-in unless they connected a token instead), never asking before each launch, and never for an unusable provider. Grants publish only while credentials and Copilot status remain unchanged and unexpired on one clock reading; unresolved churn fails with a retryable error, never an empty grant list. Stored Copilot model lists are read only server-side for the composer preview (`ai/account-models.ts`, Atomic runtime with no network and stand-ins) and are never returned or logged.
+- **Subscriptions (`ai/subscriptions.ts`) and API keys.** ChatGPT and Claude OAuth store tokens only if that sign-in is still the user's latest with no intervening disconnect. Refreshes run single-flight per connection without overwriting newer pairs; refused access tokens mark the stored pair due for renewal, and permanent refresh refusals mark `rejectedAt` only on the matching stored pair. Expired or refused access tokens are never sent (`sign-in-ended`), and Claude requests inject Atomic's Claude Code headers and leading system block. OpenAI/Anthropic keys save only after provider validation (`422` on auth refusal, `502` if unreachable, keeping existing keys intact) and stop issuing when `rejectedAt` or undecryptable; Copilot tokens save when accepted or confirmed `none` (`422` on `401`, `502` if unreachable).
+- **Catalog proxy, usage, and launch lifecycles.** The `models.dev` catalog proxy requires a live launch's placeholder and launch credential under the writer lease, rejecting placeholders or undecodable fields in queries or other headers. Every proxied request writes a pending `ai_usage` row under the writer lease before dispatch (refusing if storage fails), completes it once with token counts, and marks crash-orphaned rows `unknown`; `GET /api/ai/usage` exposes only a user's own totals. `handOut` never substitutes a machine owner's setup for a user with no usable provider (`AiLaunchRefused` → Planner `no-ai-account`; `/api/connector/ai-launch` returns `409 no-ai-account` with `NO_AI_ACCOUNT_RUN` or unchecked-Copilot copy, `409 launch-ended` if doc/machine ended, `503` on churn, `404` when disabled, leaving runs with only `--env`). Launches record owners (`run:<id>`, or `run:<id>#<attempt>` for an investigation's attempt; `session:<id>`, migration 046) checked via `ownerLive`. A run's MCP and git tokens name the attempt the same way in their `runId` claim, read only through `runClaim` (`auth/launch-token-read.ts`); a run credential, token or launch of an earlier attempt is neither handed out nor honored after the run starts again. The classifier (`DECISIONS_MODEL`) and transcription run on the deployment's own keys, never a person's.
+- **Per-turn payers (`turn-launches`).** On `ai-credentials` clients, each turn runs on the AI accounts of whoever caused it (`Chat.payer`, `turnPayer` in `chat/service.ts`: sender, Build starter, commenter, Decision saver, reactor, editor, or work starter), whoever's machine runs it. Before a turn caused by another person, Chopin sends their launch in `ai` and immediately ends every launch of the previous person (`launchStep` in `apps/server/src/ai/payer.ts`). A turn nobody caused runs no model (`NoPayerError`), a model the payer's accounts do not offer is refused in their name, and another person's message waits in line rather than steering the running turn. Per-turn launches apply only to clients offering `turn-launches` (`#ownOnly` in `link.ts` refuses other people's turns on older clients, `#ownSetup` does the same without `ai-credentials`; `plannerRunsPerPerson` is `AgentLink.perPerson`). Grants then carry `payer` (`personId`, an HMAC like `accountId`), and `/mcp` calls carry the session's launch in `x-chopin-launch` (`sessionLaunch`, `mcpCaller`); a Planner call naming no live launch runs as nobody (`HostedCaller.launch.unpaid`) and only reads: every tool whose scopes go beyond `documents:read` (`toolScopes`), and every `orchestrate` operation but `list`, `read` and `decisions`, answers `turn-required` (`onlyReads` in `mcp.ts`). `DocumentTarget.cause` is only what its commit states (`publish`/`publishStaged` `cause`, with a Planner turn's room fixed via `DocumentRoom.turn`), never guessed; a null cause sets `payerId: null` and runs on nobody's accounts.
+- **Per-turn payers under `copilot-sdk`.** Each turn's Copilot session takes its payer's GitHub token (`Chat.payerToken`, read per turn through `PlannerChannel.payerToken`), never the Planner owner's, whose binding still reads the repository for tools. A payer not signed in here runs no model (`PayerRefusedError`, `signedOutFor`). The model choice's `holder` is null, so each member sees and runs their own Copilot list (`copilotModels`); a turn reads it once (`turnChoice`), and a list that can't be read just then never refuses them. Workers run on the payer's token, wait while they are signed out, and wake at sign-in (`onSignedIn`).
+- **Catalog launches and account IDs.** Only the link's catalog launch (`ai-catalog`, read-only `link:<id>`, `catalogOnly`, returning `catalog-only` on inference) belongs to the account that attached. A catalog launch that withheld Copilot because Copilot could not be asked retries after 1 minute, doubling up to 16 minutes, handing the client nothing new until the answer changes. Any account change invalidates the link's catalog (`AgentLink.catalog`) until reported via a fresh launch (`catalog-launches`, echoing `catalogLaunch`). With `account-ids`, grants carry an HMAC `account` digest (`accountId` in `ai/credentials.ts`, derived from `SESSION_ENCRYPTION_KEY`, stable across renewals/restarts, rotating on replace/remove except returning to GitHub sign-in for Copilot) stored on placeholders (migration 056): stale catalog launches return `account-changed` and trigger one refresh (`onStaleCatalog`).
+- **Launch revocation and change propagation.** A key refused as invalid, or a Copilot seat confirmed lost or regained, updates the person's running lasting launches just like connecting or removing a key; a launch's final check compares `rejectedAt` and confirms every stored grant still exists. A change arriving while a session starts is sent once after `started`. Launch endings take effect immediately in memory (`#ending`); an end that storage refuses is retried. Renewed same-person session launches keep `REPLACED_LAUNCH_GRACE_MS` (2 min, `apps/server/src/harness/remote/link.ts`) and end at once if their session ends. Shutdown freezes launches (`freezeAi`), and unowned launches sweep via `AiCredentials.retire`. Runners probe `GET /api/v1/ai/launch` to distinguish ended launches from upstream `401`s. See [Hosted agent](docs/hosted-agent.md#handing-launches-to-runners).
+
+### Machine and repository databases
+
+- **People's machines' own databases (`MACHINE_STORE_URL`), cleaned up only.** No machine is given a database of its own any more: `/api/connector/machine-store` answers a pool machine only the server's address (`serverOnly`), with the placeholder user and database `POOL_STORE_BRIDGE` that nothing logs in as or to (chopin 0.0.67 takes no answer without them; it goes with that release, as does `READ_BY_0_0_67`), and refuses a person's. A connector reads this answer and a launch's repository login with the protocol's `machineStoreAnswer` and `repositoryStoreAnswer`. Chopin's tests read its real answers with them and with 0.0.67's frozen readers, and both sides' tests use the same answers (`@chopin/protocol/machine-store.test-fixtures`), so a change on one side fails a test on the other. `MachineStores` (`apps/server/src/machine-store/service.ts`) only settles what people's machines were given: each `chopin:machine-store`-marked login is turned off (`NOLOGIN`) as its machine is revoked, by `Machines`' `revoked` option or at the next sweep (`machine_databases.settling`), and its role and database dropped after `MACHINE_STORE_RETENTION_DAYS`; until then each sweep rechecks a login still on and turns off one that reaches another database, recording the failure before `NOLOGIN`. Turning a login off or dropping it touches only a marked role and a marked database the admin owns. `MACHINE_STORE_OPEN_DATABASES` exempts managed-service system DBs only (never `postgres`, `template1`, admin/machine DBs, or DBs exposing captured statements holding password verifiers).
+- **Per-repository database and launch logins.** On the same server, each repository gets one `NOLOGIN` role, database, and `atomic` schema on first use (`apps/server/src/machine-store/repositories.ts`). Each launch (a Planner or a run) requests its own login role with its launch credential, connecting only to that repository's DB and acting as its role (`SET role`) so Atomic can migrate its schema. Renewals return the same role/password with a non-decreasing `VALID UNTIL`; logins end on `/repository-store/end`, the end of their run (`RepositoryStores.runEnded`, through the run's slot queue; a run slot records the run's attempt, an investigation's claim `generation`, so a retried run gets a new login and a late end of an earlier attempt leaves it), Planner withdrawal, machine revocation, or sweep (which also drops expired or unrecorded login roles). Every login change takes an advisory lock, and asks racing a drop roll back. `LaunchStore` (`apps/connector/src/machine-store.ts`) writes each login only to that launch's Atomic dir and renews halfway through its lifetime.
+
+### Planner isolation and harnesses
+
+- **Process-bound ownership.** The first eligible Planner or model-backed research request supplies the document's GitHub App token (and, outside `copilot-sdk`, its Copilot entitlement; there each turn's Copilot is its payer's). Server-authored turns nobody typed (re-linking decisions after a build, stopped-build handoffs) never claim an owner and wait for an attached Planner under `HARNESS=remote`. Storage holds only token-free owner references.
+- **`copilot-sdk` (repository-fixed).** No shell, checkout, host filesystem, skills, plugins, or arbitrary GitHub access.
+- **`HARNESS=atomic` (unsandboxed server-user runtime).** Runs every Planner session, local or hosted, as an Atomic session as the server process's user. Planner turns allow `FULL_PLANNER_TOOLS` (read/find/search/web/ask/codemode + `tell_chat_planner` in threads + operator `chopin.plannerTools`) and block `bash`, `edit`, `write`, `kill`, `subagent`, `todo`, and `intercom`—including through `codemode` or project settings (`apps/server/src/harness/atomic/adapter.ts`). However, operator extensions (`HARNESS_EXTENSIONS`, `ATOMIC_CODING_AGENT_DIR`), operator MCP servers, and verified checkout `.atomic/settings.json` packages (`projectTrusted: true`) still execute with the server process's own authority. Working directory is either a checkout verified with `invoke_planner` (kept in memory) or an empty per-channel directory. Summary and research workers always stay isolated. There is no flag for this; the harness is the choice.
+- **`HARNESS=remote` (external model, server authority).** Turns run on a client attached to `/api/v1/agent` with push access while host tools, Decisions, and room writes stay on the server. The attached client sees what a turn sees and steers its document writes. Attaching makes the account's live browser login the document's Planner owner (one client per document; paired machines attach through document-scoped `chopin_p_` credentials and cookie-less owner logins), and nothing else claims ownership. Unattached `@chopin` / `invoke_planner` calls fail with connection-specific messages; queued messages wait. `steer-turn` delivers mid-turn messages as `steer` frames; otherwise messages queue.
+- **Remote session lifetime and renewal.** Chopin keeps no workflow runs and draws no run cards. A session outlives its turn only while it waits on a question it asked or on an answer its client has not acknowledged (whether the turn finished or failed), so a failing reply never withdraws open Decisions. Routine GitHub token renewals rebind active or retained sessions (`ownerSignal`, `rebindRetained` in `chat/service.ts`) without aborting turns or withdrawing questions. Only signing out, an unrenewable credential, or a Planner reset closes the link.
+- **Remote drops and restart holds.** Unexpected drops on `resumable-sessions` links keep sessions with open questions or unacknowledged answers indefinitely (no timer). `PLANNER_ATTACH_GRACE_MS` leases ownership only after a clean `detach` or a drop with no kept questions or answers. Holds end only on Stop, sign-out/expiry, Planner reset, unpair/revoke, owner switching machines, archive, or a non-resuming attach by the same account. Graceful shutdown posts no Chat line and persists active holds in `planner_link_holds` (sessions, open questions, owed answers, AI launch IDs, handed-over turns). The next process grants `HANDOVER_PLANNER_WINDOW_MS` from when it rebuilds the hold (ignoring rows >1 h old). That window is single-use and rewritten before exposure so a follow-on crash shows disconnected. Inside the window, browser-login `resume` waits for the login rather than refusing, which the writer restores from storage at takeover (`Sessions.restoreSealed`) or the browser's cookie restores (after the window, `unavailable` with `retry`). Inside the window, a Planner request (`plannerStarting`, through `PlannerAttachments.resumed`) waits for the client to resume rather than being refused, and the room's model state isn't announced (`modelKnownSoon`) until the client is back or the window ends; after a client that offered its models is attached, it waits for that client's first report, or as long as a turn waits for one, so nobody is told their own accounts' list in between. Every waiter on a hold (`#until`) wakes on any change that ends what it waits for, and on `close()`; each transition announces once. Without a `resume`, the hold turns disconnected when the window ends. Crashes keep only previously dropped holds. Same-account reconnects before dead-socket detection take over through their first `resume`. See [Hosted agent](docs/hosted-agent.md#remote-planner).
+
+### One pool
+
+- **Every machine is one pool (migration 071).** `machine_choices`, `machine_favorites`, and `machines.shared` are gone, along with sharing, favorite, and document machine-choice writes (`GET /api/documents/:id/machine` is read-only `{ needs, planner, machines }` listing only the viewer's own machines, naming the Planner host while starting, running, held, or dropped by its machine owner's login or as the pool). Only server-owned pool machines take work, from one line (`PoolQueue`, `apps/server/src/experiments/pool-queue.ts`); people's own machines take none (the line's takers, `takers`, are the pool's alone), and every one still paired was revoked by migration 076, so its token is refused (`machine-revoked`) before anything it sends is written. A pool machine's `StoredMachine.owner` is `{ kind: "pool" }` (migration 064; read the owner only through `machineUser(machine)`, undefined for pool machines); its connections carry `POOL_OWNER` so every launch on it is a guest launch, paired by operators (`CHOPIN_OPERATORS`) via `/api/pool/pairing-keys` and inspected via `/api/pool/machines` (or a `chopin_ps_` token).
+- **One line, in turn, no preferences.** Every Planner (`planner:<document>`), build, and investigation waits on `POOL_CHOICE` until an eligible machine's poll admits it under the line's lock (`admitPool`), binding it to that connection in storage before the next admission. `fairOrder` (`experiments/fair-share.ts`) has no `owner` parameter: everyone takes turns by person (longest-since-served first via `Turns`, each person's oldest item first per kind). Optional operator caps (`POOL_PLANNERS_PER_USER`, `POOL_RUNS_PER_USER`, or per-user `pool_caps`) apply to a person's work from the line across the pool (unset = no cap; `position` places capped items behind everyone who can start).
+- **Eligibility and safety only (`lineTakes`, `knowReach`, `poolRoom`).** A pool machine admits an item only when it serves the repository, is not draining, sends `chopin-connector-guests: 1`, has every capability the document needs (`poolNeeds`, plus `POOL_DEFAULT_NEEDS`; `no-capable-machine` names what none has), runs Planners if the item is one, and fits within `poolRoom` (reported room less `applied.held`). Builds and investigations also need the GitHub App to read the repository for the requester (`appReaches`, asked before admission by `knowReach`, cached 10 min pass / 1 min refusal; expired entries yield no answer in `reaches` until rechecked). Chopin starts nothing by itself: a rebuild runs only when someone presses Build, and waits in the line like a first build.
+- **Build source (`sourceFor`).** Builds and investigations start from what the GitHub App reads on GitHub for the requester (the plan's pushed commit, else the default branch head—never a local unpushed `HEAD`, never a machine's checkout). If the plan's commit is not on GitHub, `sourceFor` refuses with `plan-source-unavailable` (`"Push it, or rebuild the plan."`) and never falls back to the branch head; without the App, or where it can't read the repository, it refuses (`repository-forbidden`).
+- **Guest launches lend nothing of the owner's.** A launch whose requester is not `machine.userId` is a guest launch (including every launch on a pool machine). Every App token mint (renewals included, `launchGitHubToken`) rechecks the requester's push access with the minted token (`app.canPush`, node ID), their admission (live sign-in, `GITHUB_ALLOWED_USERS`, or active org or team membership via the App, else refused; never for someone GitHub refused, a sign-in's or a machine's refreshed token answered with 401 or its refresh token ended, until they sign in again: `github_refusals`, migration 073, written by `Sessions` unless the refused token was last accepted before their latest sign-in (`validAt`), and by the App's `github_app_authorization` webhook (`auth/github-webhook.ts`, only with `GITHUB_APP_WEBHOOK_SECRET`), and cleared by `Sessions.issue` unless recorded at or after the sign-in's code exchange began; `last_refused_at`, migration 089, is never cleared, and a sign-in or stored login authorized by it is refused with `AuthorizationEnded` or not restored; every time `github_refusals` keeps is no later than the database's clock as it is written, whichever release writes it, by migration 112's trigger). A Planner's token goes only to its current `PlannerHolder` (live credentials, else placement), never falling back to anyone else. No machine reads GitHub with an authorization of its own (`connector()`, `mcpCaller` and `launchRead` read with the App), and a person's own machine is handed nothing: its connection's checkouts are refused, `/api/connector/planner` serves pool machines only, and `launchGitHubToken` tells it no to a `check` too. `/mcp` reads use a server-held read-only App token and the requester's role (`apps/server/src/experiments/launch-reader.ts`), never `machines.use`. Guest Planner credentials record `planner_credentials.requester_id`, attach via a login delegated from the requester's live sign-in (`MachinePlanners`)—never the machine's grant—and require `turn-launches`. Planner App tokens revoke when withdrawn or when another requester's token is minted (`issuedTokens`). A run's, a guest Planner's and a pool Planner's MCP token mint rechecks that admission, and so does each of their MCP calls (`vouched`, which keeps only the App's yes, for 30 s; a sign-in's yes rests on its own 30 s); losing admission or GitHub's refusal, however found, revokes the App tokens minted on that person's word (`userEnded`, from `standing` and `sessionRevoked`). Whenever Chopin takes or releases a launch from a machine (re-queues a run, moves or clears an unused or adopted Planner), `endPoolCopy` over `endLaunchCopy` ends the copy there first (App tokens, AI launches via `AiCredentials.endOwnedBy`, repository login, and Planner credentials/link); any copy storage cannot end yet waits in `poolCopies` (admitted nowhere, holding its machine via `poolHeld`) until `settlePool` ends it.
+- **A pool machine says what it is (`experiments/pool-labels.ts`).** `poolLabels` reads a pool machine's OS and size from its capability labels: exactly one `os:` a pool runs and exactly one `size:<cores>` on that OS's ladder (`RUNNER_CORES`). Placement (`madeAt`), the demand's counts (`poolOs`) and admission all read it there. A pool machine's pairing (key or attestation) and every connection of it are refused without them (`422 pool-labels-invalid`, naming what is wrong), so the demand's `none` bucket is left only for machines stored before the check. Its agents' limits come from its size too (`poolLimits`: `defaultLimits` of a host of exactly `cores` CPUs and `cores × GB_PER_CORE` GiB), which the connector routes tell its connector as `resources` on connecting and in every poll answer (`limitsOf`), so every runner of a size gets the same limits on whatever VM it lands, and the connector holds them to its host.
+- **One VM per document runner (migrations 074, 075).** A pool machine serves one document in its life (`runnerKey(documentId, requesterId)` in `experiments/runner-key.ts`, `document:<id>`, is the one key both admission and the credential gate use). `runnerTakes` lets a spare (connected, unleased, unspent, not draining, with `size:<cores>` of the item's OS row in `pool_size`) take an item only when its key has no live runner, and a leased runner only its own key's items while open (`closing`: 12 h `POOL_RUNNER_MAX_LIFE_MS` from `leased_at`, by the clock before any tick says so, which only stops new work: what runs there runs to its end, but for a builder's base build, which `POOL_BUILDER_LIFE_MS` ends as nothing is recorded after its lease; needs it no longer covers, or its connector drains); `size:` is never matched on a runner. `bindPool` writes `machines.lease` under the pool lock before anything is offered.
+- **The runner's state machine (`experiments/runner-machine.ts`).** Each runner's life is one pure state machine, `step(state, event, now)` in `experiments/runner-machine.ts` (its events and states replayed in `runner-walks.test.ts`): routes only feed it events (`runnerEvent`; `settleRunners` turns what it observes in `settlePool` into events) and carry out its effects in order (`persist-lease` before any offer; `end-planner-copy` before `revoke-credentials`, `persist-spend`; `persist-spend` only after a `copy-ended ok`, with no copy left on the machine and no build of its document there unless gone). A runner's close is the `closed` effect, once per runner (open to closing), which `applyRunner` logs as one `chopin: pool runner closed …` line with machine, document, reason, and seconds since lease and since its Planner last attached (`attachedAt`); every runner notice is logged as one `chopin: pool runner notice …` line.
+- **Closing and restarts.** A release goes through closing; nothing Chopin decides ends a Planner's copy holding files it hasn't saved: a closing runner (life, drain, or `needs-change`: needs the VM no longer covers) keeps that Planner, and runs its turns there (`keepsTurns`, `turnHeldAt`), until a save covers them, however long, starting no build or other Planner meanwhile; a turn asked there first waits up to `POOL_RUNNER_SAVE_WAIT_MS` for its client's word on the turn before (`awaitsSaveWord`; a report that the turn is saved counts as that word only once its snapshot check settles), so a save that comes lands before the next turn and the runner is spent; every check told to wait for that word (a turn's, a Build press's, any other) is kept as it is told, by runner and wait (`saveWordHolds`, `saveWordWait`), and once that wait ends with no save (`resume-turns`: the word says unsaved, the wait passes, checked before any step admits a turn, or another turn or link takes over) what waits for the Planner wakes as on an attach, while a save or the runner's end lets the hold go; an unsent turn gives back the wait of the turn before; a gone runner (lost, revoked, away) stays live until its copies end. `restore` reads runners back after a restart (`runtime.runnersRead`), conservatively, with a re-attach deadline for a Planner it may still have: `POOL_RUNNER_RECOVERY_MS`, or `POOL_RUNNER_START_DEADLINE_MS` when its connector reports it running there (`planner-reported`), so a turn under way isn't cut while its link backs off. Past that deadline its copy ends. Every end of a Planner's copy tells its people when its last turn isn't known saved (`stop`): `unsaved-dropped`, or `unconfirmed-dropped` where storage holds a record of the Planner (`plannerKnown`) but not whether it saved. A runner leased for a build alone has no such record, so the Planner a restart assumes it may have ends silently.
+- **Release and unsaved Planners.** Chopin releases a runner after its release time quiet (`releaseMsFor`, passed to `step` as `releaseMs`: with `SNAPSHOT_IMAGES` on, `POOL_RUNNER_RELEASE_MS` by OS, 5 minutes on Linux and 30 on Windows as a Devin session sleeps; with `SNAPSHOT_IMAGES` off, 30 minutes on every OS; or `POOL_RUNNER_RELEASE_MINUTES` for every OS where an operator sets it), or at once when its document goes unused for that same time (`plannersIdle`, by `plannerIdleMs` of the OS its document needs, sends `unused`, then a tick; a later use clears it). A document used again while that stop waits keeps its Planner and is judged again only after another idle time: `plannersIdle` marks it `idleChecking` so overlapping sweeps skip it while `inUse` stays intact until `decide()` commits, checks `usedAgain` under the pool lock before `unused`, and checks again right before the stop's first change (`stopPlanners`' `decide`). From that decision until the stop ends (`idleStopping`), no turn starts on that Planner (`runnerTurnStart` holds it before `fixOs` and again under the pool lock), it isn't placed or offered again (`mayQueuePlanner`, `poolPlannerMachine`, `offerable`, and the final poll filter after `connector(token)`), and whoever asked meanwhile gets it placed once the stop ends. `plannersIdle` never stops a Planner on a live runner that may hold files of its last turn only there (`unsavedOnRunner`: the runner's `plannerUnsaved`, a turn running or ended unsaved included, and a client that can't say counted as unsaved), and the runner's own release needs it saved (`quiet`): it stays until it saves, however long, and the yield of an idle Planner's room takes only one whose client said it saved (`portable`). `/api/pool/machines` and `/api/pool/demand` mark such a runner `unsavedPlanner: true`. With `CHOPIN_POOL_ATTESTATION_*` set, `SNAPSHOT_IMAGES` must be `on` or `off`, or the server refuses to start (`snapshotImages` in `auth/config.ts`); an explicit `off` logs one warning per start. A runner gone stops a Planner its record says is unsaved with `machine-lost-unsaved`, said once per loss (`toldLost`), so no unsaved work goes unsaid.
+- **What leases a runner.** Opening, reconnecting, and creating a document request no machine. `plannerSeen` records presence for idle accounting. `plannerAsked` queues a Planner for an explicit work request (`mayLease(cause)` in `experiments/lease-cause.ts`, the one list of causes; `composer-typing`, from a writer's `chat:typing` report the typing presence took as current, while the Planner isn't attached, at most once per 15 s per document; it never clears a failed-start stop, adds nothing to an existing request or a Planner attached or kept for its machine (checked again after the document is read), takes one machine (a start it missed forgets the request in `runnerStartMissed` instead of moving on), keeps one pending wake per document (`typingWakes`), and `typingWakesExpired` withdraws one no message followed within `TYPING_WAKE_EXPIRY_MS`, 5 minutes); attaching fulfills the request. A page's `session:focus` (sent while visible and focused, at each room greeting and once a minute, `focus-keepalive.ts`; paced per socket from the last report taken) reaches `plannerFocused`, which, only while the document's runner is open and within `FOCUS_KEEPALIVE_MS` (30 minutes) of its last real work (`lastWork`: a leasing request other than typing, or a turn running), keeps the document in use and restarts the runner's release time (runner event `focused`); it never leases (`focused-view` isn't a leasing cause) and keeps no waiting request alive; `documentFocused` (a room member's focus within 150 s, `experiments/view-activity.ts`), not an open room, keeps an idle Planner from stopping. If an idle Planner sleeps, yields, or loses its machine, it waits for another request instead of taking a spare.
+- **Closing runners and sign-ins.** An attached Planner on a closing runner takes no new turn unless it holds files it hasn't saved there (`turnHeldAt`): `plannerNotAttached` refuses a send (`runnerTurnHeld`), and every turn passes `AgentLink`'s `turnHeld` check before it starts, whoever asks (`AgentHooks.turnHeld`); the turn waits for the next runner. Drain answers `409 machine-leased` on a live runner under the pool lock. A Planner runs on its person's sign-in, which a process restores from storage as it takes the writer lease (`Sessions.restoreSealed`), whether or not their browser is open, until they sign out of it, it expires, or GitHub refuses it (`Sessions.signedIn`, a usable token required): one whose person has none takes no spare (`runnerTakes`, `leaseRunner`) and asks for no VM or try (`runnerWaits`); one on its runner whose person has none (`RunnerFacts.signedIn`, `signedOutSince`) waits as an idle one does (`quiet`), its release time counted from their sign-out, says `signed-out` as it is let go, misses no start deadline unless its connector reported a machine-side start failure there (`start-fault`), and, as the breaker's try, hands the try on (`probe-refused`).
+- **Start deadlines and stalls.** A Planner dispatched to a runner that doesn't attach by `POOL_RUNNER_START_DEADLINE_MS`, or whose backend the connector says exited first (`start-failed`, from `PLANNER_FAILURE_SHOWN_AT` attempts and only for a kind `START_FAILURE_SIDE` in `@chopin/protocol/planner-start` calls the machine's; the person's, `auth`/`quota`/`rate-limited`, keep the runner and never feed the breaker), closes the runner, its notice and stall reason carrying the machine's last reason (`runnerStartMissed`; after `POOL_START_MISSES` in a row the document stalls until asked again: every path that puts a Planner in the line or binds it, its machine lost included, asks `mayQueuePlanner`, which also keeps out a Planner whose runner was released idle). A document's start is one record (`starts`: `missed`, `why`, `stalledAt`, `again`), which `forgetStart` drops whole on every event that ends it: its Planner attaching, `plannersIdle` (only for a start that didn't stall: a stall ends only by an ask, the reset or deletion), `documentsDeleted`, the operator's reset, and an ask lifting a stall.
+- **The start breaker (`experiments/start-breaker.ts`).** The pool's start breaker, one pure state machine like the runner's (`step` in `experiments/start-breaker.ts`, which the routes feed `miss`, `attach`, `try`, `probe-ended` and `reset`, and `probe-due` only from `settlePool`, so reads change nothing; read through `leasable` and `breakerHolds`), opens after misses in a row on `POOL_START_BREAKER_MISSES` different runners spanning at least `POOL_START_BREAKER_DOCUMENTS` documents with no attach between (one document alone never opens it): no Planner leases a runner (`runnerTakes`, and `leaseRunner` again at the lease) and `runnerWaits` asks for no VM for one, until a half-open try (after `POOL_START_BREAKER_BACKOFF_MS`, doubling to `POOL_START_BREAKER_MAX_BACKOFF_MS`) attaches, any Planner attaches, or an operator resets it (`POST /api/pool/start-breaker/reset`, which also forgets every document's start record and calls `plannerAsked` for its sender for each stalled document with a `chatQueue` row, logged with the operator's login). Half-open, `runnerWaits` asks for one VM, for the first Planner in line. A try whose runner stops starting it without an attach or a miss (`applyRunner` sees `startingDispatched` end) or that outlives `POOL_START_BREAKER_TRY_MS` is given up (`rearmed`: open again, same wait). Every change tells each waiting document (`plannerStatus`, `runnerChanged`); demand reports it as `startBreaker`, and a held document's `session:runner` says `reason: "pool-start-paused"`.
+- **Runner status.** A connector's start failure closes a pool runner (`start-failed`) only from `PLANNER_FAILURE_SHOWN_AT` attempts, under the pool lock after `readPoolRunners`. `runnerStatus` gives the room `session:runner` (`os`, `fixed` after the document's OS is fixed, and `phase` `waiting` with `position`, `starting`, `connecting`, `ready`, decided by `runnerPhase`), deduplicated in `main.ts`; places follow `PoolQueue.admissionOrder`, the order admission leases in.
+- **Builders (migration 084, `SNAPSHOT_IMAGES` with `SNAPSHOT_STORE_URL`; `baseBuilds: true` in `/api/connector/version`).** A spare pool machine with a registered helper key and an `image:` label (`poolImage`) may instead be leased as a builder (`runner-machine.ts` `lease` with `kind: "builder"`, `state.builder`, `builderOf`/`builds`): one base build of a repository at one commit, for one OS and pool image (`BaseKey`), then spent at once (`closeWhy` `built`; `start-deadline` for `build-failed`, a build its connector says made no base; `max-life` after `POOL_BUILDER_LIFE_MS`, the lease's hour, passes, as nothing is recorded after it; never a quiet wait; a Planner's `start-failed` never touches it). A builder is no document's runner: `runnerLease`/`runnerDocument`/`holds` and `machineMay` are false for it, it admits and adopts nothing, and its storage lease is `machines.runner_key = 'builder:LEASE_ID'` beside its `builder_leases` row (with the commit), written in one fenced transaction with the asking token (`leaseBuilder`), so `restore` reads it back a builder and nothing leases it again; its lease's times are the database's (`leaseBuilder` stamps `clock_timestamp()`), and a restart reads it by the database's clock (`builderLeaseState`): one with its base recorded comes back `ended: "built"` and closes as `built` at its first tick, one still open runs to the time storage says it has left (its `at` mapped onto this process's clock), and any other comes back `ended: "over"` and closes as `max-life`, holding no base build. This process's clock never ends a builder alone: when its hour is up here (`builderDue`), or its check comes due on the monotonic clock (`builderChecks`: at the end storage gave it, and at least every 5 minutes), the settle asks storage (`builderLeaseState`) and steps `builder-lease`, which either moves its end to the time storage gives it left or ends it, `built` or `over`. Every lease decision reads the database's clock alone (`builderHolds` returns the time left, which the job's `expiresInMs` counts down from, sampled before the read; `endBuilder`, `recordBase`). `BaseBuilds` (`experiments/pool-bases.ts`) keeps the wanted builds in memory: one per key at a time, asked for through `requestBase` when none is current or it is 24 h old (`BASE_REFRESH_MS`, judged by `currentBaseDue` on the database's clock, which also stamps `recorded_at`), and not again for `BASE_RETRY_MS` after one left no base or whose repository the App can't read; after one that left no base, a writer that didn't see it end waits out the rest of that hour too, by the database's clock (`baseRetryLeft`: the key's newest builder lease, ended by its builder's report, `builder_leases.ended_at`, migration 134, or by running out, unless its machine was spent or revoked while it was open, `lost_at`, which `spend` and the revocations stamp); a wanted revision that build was for isn't taken for a new push either (`takeBasePushes`). `requestBase` also records the ask in storage (`baseAsked`, migration 094 `snapshot_base_asks`, once an hour per key per process, stamped by the database's clock; of two asks for a key the one with the later `seq` wins). A webhook `push` to the default branch that changes `.atomic/blueprint.yaml` or a lockfile (`basePush`, `changesBase` in `experiments/base-inputs.ts`), on any process, is kept once in `snapshot_base_pushes` by its signed `before..after@pushed_at` (`recordBasePush` → `basePushed`: only for a repository asked in the last 7 days, `BASE_ACTIVE_MS`, which storage counts by its own clock from the duration it is given). The writer (`takeBasePushes`, at once and each sweep) takes the pushes and, in the same fenced write, upserts `snapshot_base_wanted` for each asked key with a new `revision` from the `snapshot_base_wanted_revision` sequence (never a timestamp); then each wanted row that `BaseBuilds.carries` doesn't count (a wait, a running or ended build at that revision, a revision storage was told is built, or one older than the newest known here) calls `BaseBuilds.rebuild(key, repo, sinceStartMs, revision, again)`, `again` (same revision as last applied here, as after `unbuildable`) honouring the hour's wait, where `sinceStartMs` is the store's `now() - max(builder_leases.started_at)`. The route captures the wait's `{ pushes, wanted }` before the head read and passes it to `take` (an absent revision stays absent); the build carries it (`carried`, and `builder_leases.wanted_revision` for `restore`) and, when it ends recorded or none, `fulfilWanted(key, revision)` deletes the row only at that exact revision (`fulfilBase`, equality), the revision held as under way (`#ending`) until that write settles and remembered after it succeeds (`#told`); a lost machine's build waits again at the newest revision asked here, unless a build here ended at that one (`#done`), and a push's build waits as one, spaced again (`spaced`, also taken for a builder read back with a revision). In `BaseBuilds`: a fresh base is built again, the retry wait is cleared, a waiting build coalesces (`pushes` counts it, so a push while a builder reads the head makes `take` mark `#again`, and `unbuildable` keeps a wait a push changed), a running one is followed by one more (`#again`, carrying `#wanted`), a push build starts no sooner than `BASE_PUSH_EVERY_MS` (15 min) after the key's last start: `notBefore`, on this process's monotonic clock (`BaseBuilds`' `now`, `performance.now()`), says when to look again, and `leaseBuilder`'s `everyMs` holds the lease to the database's `builder_leases.started_at`, and `request` reads the current base again when a build of its key ended during the read (`#ends`). The webhook acts on pushes under the same answer deadline as revocations, with its own in-flight cap. The sweep's daily pass (`refreshActiveBases`, at most hourly by this process's monotonic clock, as is each key's ask write) calls `request` for each key asked in the last 7 days. `POST /api/connector/base-build` reads the default branch's head with the App's server-held reader (`baseCommit`) outside the pool lock, leases a spare under it (`buildsFor`), and hands its job: a signed `builder-lease`, an `rcw` SAS for `REPOSITORY/_bases/BASE_ID/` alone (the repository's ID and the base's), and a contents-read App token for that repository (`cloneToken`: `signer.mint` by GitHub's number for the lease's node ID, never by name; in `appTokens`, so revoked with the machine or its token; excused from `machineMay`, its gate is `builderHandoff`). After both are minted, `builderHandoff` reads in one storage query that the asking token, the open lease and no base still hold (`builderHolds`), then, with nothing awaited before the answer, that the runner builds the lease and its end hasn't come. `POST /api/connector/base-build/result` records the base only as the machine's own helper key signed it for exactly its lease (`attestedBase`: the kind comes from the signed `position`, 1 a plain clone, 2 set up, and must agree with the report's `setup`), after the engine's descriptor `bases/CONTENT_ID.json` in the base's prefix agrees with the report and the lease (`publishedBase`: its id derived from `imageFormat` and `rawSha256`, both SHA-256, the compact image's content address and size, OS, repository URL and commit), and at most once per lease (`recordBase`: a conditional insert under the writer lease, the machine's row held `FOR SHARE` against a token replaced meanwhile, that also requires the lease unexpired by storage's clock, its machine its live builder, and the asking token); the same report again is answered with the recorded base. A `failed` report is accepted only by `endBuilder`, which spends the builder in storage under the asking token and an open lease, the machine's row held `FOR UPDATE`, before the runner's `build-failed` teardown. `currentBase` is the last base with its setup, else the last plain clone; a plain clone made current posts `base-setup-failed` (step number and exit code only) or `base-setup-timed-out` to the documents that waited. `baseBuilds(now)` lists every builder lease with its base and whether it is still open. Waiting builds show in the demand's `unplaceable` while their image is still in the pool. A pool machine that names no one `image:` label while bases are built is logged once with the fix (`saysImage`), at connection or when its Planner asks for a base. See [Build repository bases](docs/pool-image-bases.md).
+- **Snapshot store cleanup (migration 120, `SnapshotStore.sweep` in `snapshot-store/store.ts`).** Once an hour, only in the writer-lease holder, the sweep collects each document's prefix and each repository's `_bases/`, one scope at a time, with no clock deciding anything: `beginDocumentCollection` (refused, `busy`, while a runner lease of the document lives, a lost runner's save waits to settle, or another collection of it runs) writes a `snapshot_collections` marker with an epoch from the `snapshot_collection_epochs` sequence and answers the current chain's recorded generations (an archived document's included, none of a deleted one); `beginBasesCollection` (refused while a builder of the repository is open: its machine still its builder, unspent and unrevoked, with no base recorded) takes the repository's bases advisory lock alone and answers each OS and image's current base, every base a document's state is pinned to, and every base a recorded generation of a current chain names. While a marker is set, `editSnapshots` reports `collecting` (`prepareSnapshotWake` answers `pending`, `acknowledgeSnapshot` records nothing, `resolveSnapshotLoss` waits), a new chain's base pin (`SnapshotAccess.pinBase`, `basePinnable`: the repository's current base, with its bases advisory lock held shared) waits, and `leaseBuilder`/`recordBase` refuse. The sweep keeps each kept generation's manifest and every object it names (`blobs`, `diff.chunks[].dataKey`; a manifest missing or not the recorded SHA-256 keeps everything, and so does a current head, or the manifest it names, that is there but past its read cap (`TOO_LARGE`, never taken for missing) or not of the engine's shape (`headManifest`; `manifestNames` needs `blobs` and `diff.chunks`, empty or not); only a head that isn't there names nothing more), plus the current chain's head file and what it names; in a live document it deletes only engine names (`heads/`, `manifests/`, `data/sha256|keyed/`), and the objects of memory images Chopin issued (`memory/mem-<32 hex>/manifest.json|chunks/NNNNNN`, `MEMORY_NAME`) that no wake can resume: every `memoryImages(document)` entry but the head's (`DocumentCollection.memoryKeyVersion`, read in the begin transaction) while its key is kept and unconsumed. An unknown ID under `memory/` stays. Documents are collected before their repository's bases. A plan holds at most `COLLECTION_PLAN_CAP` (1,000) blobs; `planCollection` writes it, each blob with its listed ETag, before the first If-Match delete. The marker must stay until each planned blob answered deleted, gone or changed: the engine skips an object that exists, so a save after the marker could name a planned blob without rewriting it (same ETag), and a late delete would take it. A blob some delete of which went unanswered keeps the marker for the next sweep, a minute later, in any process (`unfinishedCollections`); on a collection's first pass, a delete Azure refused outright (another 4xx, with no unanswered ask before it) ends the collection once every worker stopped (`SnapshotDeleteRefused`, next sweep an hour later); a plan replayed from `unfinishedCollections` never ends on a refusal, since an earlier pass's unanswered delete may still land. A kept manifest naming anything but a plain path under its own prefix keeps everything. `recordSnapshotUsage` keeps each document's bytes and objects after its collection, which `GET /api/pool/snapshot-storage` (operator or status token) lists. See [Self-hosting](docs/self-hosting.md#how-the-snapshot-store-works).
+- **Restoring a Planner's saved point (`experiments/snapshot-rollback.ts`).** `GET /api/channels/:channelId/agent/saved-points` (readers) lists the current chain's recorded generations (`MachineStore.snapshotGenerations`). `POST /api/channels/:channelId/agent/rollback { generation }` (writers; refused while the Planner is in a turn, `planner-busy`; both routes answer `404 snapshot-images-off` while snapshot images are off, a code of their own so a client can tell it from a missing document) stores the target's record in `SnapshotState.rollback` (`requestRollback`: `current` withdraws a waiting restore, `busy` while a collection, an unsettled loss or an alias is under way) and lets the document's runners go (`unused`, then `tick`), so they save first and nothing is leased for it. The next wake (`prepareSnapshotWake`) names the target generation and digest in its signed record and answers `rollback: { head }`; a new machine's state keeps the ask, and a revoked signer of the target blocks it like the head's. The connector runs `host rollback` and reports `POST /api/connector/snapshot-store/rollback { planner, from, generation }` (a `from` that isn't the restore still asked for is `snapshot-rollback-changed`, clearing nothing); `readRollbackCandidate` accepts only the store head at `head + 1` or `head + 2` whose manifest says `rolledBackFromGeneration` the target, holds the target's content hash and carries no attestation (the engine writes a restored generation without one; a target that was itself restored is read the same way, by its recorded manifest SHA-256, with no attestation and `rolledBackFromGeneration` its `aliasedFrom`), and `finishRollback` records it with `aliasedFrom` the target and posts a Chat notice (a mismatch ends the ask with a notice).
+- **Fork copier (migration 132, `fork_copies`).** With encryption on, a fork is kept `sealed` with its starter (`fork.by`), and `forkBlocked` takes it only while `POOL_COPIER_SCALE_SET` is set and an unspent, unrevoked copier reporting `snapshot:fork` is in the pool (`copierReady`). A copier is a machine whose VM the scaler mapped with that Flexible scale set as its `scaleSet` (`PUT /api/pool/attestations/mappings`, the VM's ARM `virtualMachineScaleSet.id`, kept lower-cased in `pool_vm_mappings.scale_set`, migration 133, fixed by the first `PUT`: a repeat that differs is `scale-set-fixed` and a burned UUID `vm-used`, both `409 attestation-in-use` and logged with the VM; `poolVmScaleSet`, `isCopier`; `GET /api/connector/version` says `poolVmScaleSet: true`, and a scaler sends `scaleSet` only then, since an older Chopin's strict schema refuses it), never by its VM's name or its `role:copier` label; `copierMachine` checks it at every claim and report. A copier's connection gets `about.copier` from the server when it opens, so `takesGuests` gives it no Planner, build, investigation or builder lease whatever its labels say (a machine reporting `role:copier` gets none either, copier or not); `leaseCopier` refuses a machine that ever held a runner or builder lease (`runner_key`/`leased_at` set, or a `builder_leases` row). It asks `POST /api/connector/fork-copy` (`copierMachine`): Chopin ends copies past their time (`expireForkCopies`, also in `cleanSessions`), re-checks the starter's repository read through the App (`forkerReads`, fail closed with a Chat notice), leases one copy per fork and one per machine ever (`leaseCopier`, unique indexes; `expires_at` is `statement_timestamp()` plus `COPY_MS`, never this process's clock), and, after the keys and SAS are made, reads the copy again as its last check (`openCopy(machineId, tokenHash)`: the copier's token still the asking one, unrevoked and unspent, `leftMs` by storage's clock less the read's own time, and `signerRevoked` for the saved point's signer gone or revoked, in one read), deletes `askedAs` so `route` reads nothing after it, and answers the source disk key + `r` SAS, the fork's disk key + `rcw` SAS, the base key + `r` SAS, the fork's record at generation 0, `turn` `copy-ID`, `copyOf` (G's attestation fingerprint), and `expiresInMs` (storage's time left), nothing else. A copy past its time or whose saved point's signer is revoked is ended there (`copyEnded`, `409 fork-copy-ended`). The saved point's signer is checked as a wake checks it (row missing or `snapshot_signer_revoked_at` set means revoked, held `FOR SHARE`) at `leaseCopier`, in `copiesWaiting` (a revoked one waits on no copier), at hand-out, and in `endCopy`; the fork's wake answers `409 snapshot-signer-revoked` for it, with a Chat notice, instead of waiting. `POST /api/connector/fork-copy/report` records generation 1 only where `verifyCheckpoint` with `copyOf` passes (a checkpoint's `copyOf` must equal what is expected, so none elsewhere), its digest is G's, and the store's head is that save; `endCopy` spends the copier in the same write, whatever the outcome; an end the copier reports passes its `tokenHash`, checked unrevoked `FOR UPDATE` in that write (none ends otherwise, and `route` reads nothing after it), while the sweep's expiry passes none; it answers the outcome it wrote: a `recorded` ask past `expires_at` by the database's `clock_timestamp()`, read once the copy's, the fork's and the signer's rows are held, ends `expired`, and one whose saved point's signer is revoked ends `failed`, both recording nothing (`409 fork-copy-ended`). The fork's wake answers `503 snapshot-settlement-pending` until the copy is recorded and every copy's machine has `deleted_at` (`forkCopies`).
+- **A pool VM gone (migration 131, `machines.deleted_at`).** `POST /api/pool/machines/:id/deleted` (scaler token only; operators get `403 scaler-required`) records `deleted_at` once, on storage's clock, via `markMachineDeleted`, only for a machine already retired (revoked) or spent (`409 machine-not-retired` otherwise, an exception to `machine-*` meaning 401; `404 pool-machine-not-found` for no such pool machine, a code a server without the route never answers, and `GET /api/connector/version` says `poolMachineDeleted: true`); the scaler calls it once Azure confirms the VM and its disks deleted. What a VM held is known erased only from then.
+- **Starting a document from a saved point (forks).** `POST /api/repositories/:owner/:repository/channels { fork: { document, generation } }` asks `fork.refusal` (`forkRefusal` in `experiments/routes.ts`) before the document is made: `404 snapshot-images-off`, `fork-source-not-found` (another repository's or no document), `saved-point-not-found`, or `409 fork-unavailable` while snapshot encryption is on (no document's key is ever opened for another), for a Windows source, for a source whose chain is `sealed` while encryption is off, or while no unrevoked, unspent pool machine reports `SNAPSHOT_FORK_CAPABILITY` (`snapshot:fork`, a label its connector adds itself). The new document is Linux; `fork.start` (`MachineStore.startFork`, both channel rows locked in id order, `busy` while either is being collected) keeps `SnapshotState.fork { document, chain, record }` pinned to the saved point's base, or the route deletes the document again. While the fork's chain has no head, `beginDocumentCollection` of the source keeps the forked generation as a root (only while the fork's own current chain is the state's: a reset of the fork lets go), `snapshotPlacement` counts it, and `runnerSnapshotStart` makes the Planner wait for an image machine, and, while snapshot images are off, keeps it waiting with a Chat notice (`FORK_IMAGES_OFF`) instead of starting it without the saved point. The wake (`prepareSnapshotWake`) signs the fork's record at generation 0 with the saved point's digest and answers `fork { url, host, credential, chain, generation }`, a read-only (`r`) SAS on the source prefix minted with the wake's own; only a machine reporting `snapshot:fork` gets it (`409 snapshot-fork-unsupported` otherwise, and the Planner waits; while no unrevoked pool machine reports it, the wake is blocked with a Chat notice instead, never a silent wait), and a source gone from the repository or encryption turned on blocks it with a Chat notice (`forkWakeRefusal`). No memory record or key is ever answered for a fork. Its first recorded save drops `fork` for `forkedFrom { document, generation }` (`withoutFork`).
+- **Snapshot data keys (migration 127, `snapshot-store/data-keys.ts`).** A wrapping key (`SNAPSHOT_KEY_VAULT_KEY` or `SNAPSHOT_KEY_FILE`, at most one) is what turns snapshot encryption on; there is no separate switch (needs `SNAPSHOT_IMAGES=on`, else the server won't start; `SNAPSHOT_PREVIOUS_KEY_FILE` only with `SNAPSHOT_KEY_FILE`). `SnapshotKeys.key` makes each document a random 32-byte key per purpose (`disk`, `memory`) on first use and keeps it in `snapshot_keys` only wrapped by `snapshotKeyWrapper`: `SNAPSHOT_KEY_VAULT_KEY` (Key Vault RSA-OAEP-256 over the key and the SHA-256 of its context; an identifier naming a version is refused at start, since wraps follow the newest version) or `SNAPSHOT_KEY_FILE` (AES-256-GCM under an HKDF of a 32-byte secret, the context as AAD), exactly one, never `SESSION_ENCRYPTION_KEY`; the context binds document, purpose and version (`snapshotKeyContext`), so a wrapped key moved to another row doesn't open. The wake route opens the disk key and the base key after the machine, lease and credential checks and the store's grants, and before its final read of the machine's token, the credential and the document (so a credential withdrawn while Key Vault answers hands out nothing), and answers it as `encryption.disk { version, key }` (base64url), never logged; Key Vault trouble answers `503 snapshot-keys-unavailable`. With encryption on, a wake is answered only where the request says `CONNECTOR_SNAPSHOT_KEYS_HEADER: memory`, which the connector sends while swap is off, its private tmpfs key folder is there and its engine reads key files (`keysUnfit`: `409 snapshot-keys-unfit` otherwise, before any key opens; the machine joins `snapshotStartWaiters`, so the Planner waits). The writer-lease holder rewraps up to 500 keys not under today's wrapping key every `SESSION_CLEANUP_MS` (5 minutes, in `cleanSessions`; `rewrap`, CAS on the wrapped bytes; `SNAPSHOT_PREVIOUS_KEY_FILE` opens a rotated local secret's, and the server refuses to start when it holds the same secret as `SNAPSHOT_KEY_FILE`). Keys cascade with their document. With encryption on, `SnapshotStore` gets `documentKey` (main.ts: the document's disk key through `SnapshotKeys.key`): `documentReader` opens each `manifests/*` read under it (`snapshot-store/encrypted-objects.ts`, the engine's HKDF keys and `ATENC2` envelope, checked against objects the engine wrote in `encrypted-objects.test-fixtures.ts`, and against `atomic-encryption-vectors.fixture.json`, which the engine's own functions sealed at the tag of the `@bastani/atomic` version Chopin installs: a test fails while another version is installed, until `bun scripts/snapshot-encryption-vectors.ts ATOMIC_CHECKOUT` makes them again from that version's tag), so acceptance, rollback and loss checks read the plaintext and its SHA-256; a collection opens each kept manifest the same way and keeps each data object by its keyed name (`data/keyed/YY/HMAC`), and keeps everything where the key can't be had (`NO_KEY`) or a manifest doesn't open. Keys and plaintext live for one read or one document's collection, never cached. With encryption on, a wake (`/api/connector/snapshot-store`), a copier's claim and a builder's job are answered only where the request says `CONNECTOR_SNAPSHOT_KEYS_HEADER: memory`, which the connector sends while swap is off, its private tmpfs key folder is there and its engine reads key files (`keysUnfit`: `409 snapshot-keys-unfit` otherwise, before anything is leased or opened). Each repository's base key (migration 130, `snapshot_base_keys`, `SnapshotKeys.baseKey`) is bound to `snapshot_deployment`'s random ID (minted once under the writer fence with the first key of any kind, never where base keys are kept without it: `checkSnapshotDeployment`, run after `storage.health()`, refuses to start then; documents' keys aren't bound to it, so a database from before migration 130 that keeps only them starts) and the repository ID (`snapshotBaseKeyContext`); it goes in a builder's job and a wake's `encryption.base` for that repository alone, and rewraps after the document keys. A builder publishes its base sealed under it (`engineCheckpoint` in `apps/connector/src/base-engine.ts`: `--encryption-key-file`, a 0600 file in a fresh 0700 folder of `host.keys`, removed after; refused, never published plain, unless swap is off, core dumps go to a file, the folder is private in memory and the engine reads key files). `host.keys` is the one folder `connect` made (`snapshotKeyFolder`, handed to `poolBaseBuilder` as `keys`), and a builder that can't keep a key now (`keysInMemory`) lets an encrypted job go as soon as it gets it. With encryption on, a builder whose connector speaks a protocol before `SEALED_BASE_PROTOCOL` (10) is leased nothing (`204`), so no base is ever uploaded unsealed. `/api/connector/base-build/result` opens the descriptor's `ATENC2` envelope with it, and reads the compact image whole by its keyed name and opens it (`sealedDataObject`: its key ID, its GCM tag over its content address and SHA-256, and its plaintext's length and SHA-256), within what is left of `BASE_REPORT_ANSWER_MS` counted from its arrival (`arrivedAt`, before any handover hold), and stopped when its builder goes away or the cut abandons it (`routedRequest` in `handover/requests.ts`, as for `/mcp` and the AI proxy); the route's connection is held `BASE_REPORT_SECONDS` (`http/timeout.ts`, every other route keeps the server's idle timeout), and the connector waits `BASE_REPORT_MS` for the answer. A base not sealed so is refused (`403 attestation-invalid`; Key Vault trouble there answers `503 snapshot-keys-unavailable`). A base report Chopin refuses or never answers is followed by a `{ lease, failed: true }` report, so its lease closes (`reportBase`); a base recorded meanwhile stays. `SnapshotState.sealed` records that a chain started with encryption on; the wake route sets it on a chain with no saved files as encryption is now, and refuses a chain with saved files (head or loss) sealed otherwise (`409 snapshot-encryption-changed`, one Chat notice through `snapshotStartBlocked`). Each sweep keeps the documents it couldn't read (`unreadable()`: `keyUnavailable`, `unopened`, `measuredAt`), logs them in one line, and `GET /api/pool/snapshot-storage` answers them under `unreadable`.
+- **One OS per document (migration 077).** `channels.os_fixed` (`ChannelRecord.osFixed`) marks a document whose Planner has started, and 077 marked every earlier document. `fixOs` (`experiments/routes.ts`) sets it, naming the OS the document runs on now in its needs (the pool default's `os:` label where they named none), when a message reaches its Planner (`plannerStarting` in `main.ts`) and, durably, before any turn starts (`runnerTurnStart`, `unrecorded` where storage can't). A document an agent creates (`create_document` or `orchestrate` `open`, `os` argument, `linux` by default) is fixed from creation, and a replay naming another `os` is `idempotency-conflict`. Once a document is fixed, `ChannelStore.setNeeds` refuses in its own transaction any needs that change its `os:` labels (`refused: "os-fixed"`). Every way of setting needs goes through `setDocumentNeeds` (`experiments/needs.ts`): a list naming no OS keeps the document's, the same OS changes nothing, and another is `os-fixed` (`409` on `PUT /api/documents/:id/needs`). No runner moves a Planner between OSes: a turn's start fixes the OS before its runner's `turn-begin` step reads the needs, so a runner of an OS chosen just before closes (`needs-change`) and the turn waits for one of the OS kept. The composer's OS chip (`chat/os-chip.tsx`) chooses the OS until `session:runner` says `fixed`, then offers a new document on the other OS (`new-document-request.ts`).
+- **One credential gate (`machineMay`, `experiments/machine-may.ts`).** Every place that issues a machine-bound credential or honours a live one asks `machineMay(machine, purpose, documentId?, requester?)`, for each of `CREDENTIAL_PURPOSES` (Planner credential, Planner link, App token, MCP token, AI launch, repository login). `machineMayOf` refuses an unknown or revoked machine and a person's own machine, which Chopin runs nothing on, and lets a pool machine through only for a launch of the document it is leased as the runner of, until it is spent. A pool launch that names no document is refused. The routes' gate also asks the runner state machine for a pool machine (`holds` in `runner-machine.ts`): leased under the launch's key, open or closing, not gone, and with no spend owed (`spending`). While a restart is still reading the runners (`runnersRead`), a credential ask waits; it isn't refused. Each module that issues or honours one (`AiCredentials`, `RepositoryStores`, `MachinePlanners`, `PlannerAttachments`, the MCP token's sources, `launchGitHubToken`) takes the gate as a required dependency, and `main.ts` hands each the connector routes' gate. Storage alone (`machineMayOf`) still says yes inside a runner's spend window, so no module falls back to it. `machine-may-sites.test.ts` parses the server and fails on any read of `revokedAt` or `spentAt`, or any mint or verify call of a purpose's credential store, that doesn't reach `machineMay` within its own file and isn't named in its exceptions, each with a reason. `Machines.spent(id)` ends outright everything a spent machine was handed, through its issuers. A runner's spend step does this in its `revoke-credentials` effect (`revokeRunner`), before the spend is written, and is retried if any issuer fails.
+- **Lost machines, quiet Planners, restarts, and room hand-backs.** A pool machine whose last connection ends is waited for `POOL_RUNNER_RECOVERY_MS` while nothing of its document began on its runner, as a boot's one-shot `--install-service` connection hands over to its service's, or after its connector said goodbye (`disconnect_workspace`, sent as it stops, a service restart included: `farewells`, `saidGoodbye`). The one test is `awaitsConnection(state, farewell)`: `nothingStarted` (open, not read back after a restart, no Planner attached or held there, no build or investigation claimed there: `RunnerFacts.claimed`, read from what each run is, never through a connection), or a goodbye with the runner live, away, not gone, not being spent, and no build or investigation there. After a goodbye, `waitedFor` first ends the builds and investigations there (the runner's `runs-lost` step: `requeue-or-report` with `kind: "run"` and one `end-run-copy` each), since they ran under the stopped connector's process; its Planner then waits, and `poolPlannerMachine` keeps it placed there (`mayWait`). A connection that goes silent (expiry) or is revoked says no goodbye, so a machine where anything began is lost at once. `onEnded` decides it first on every way a connection ends (graceful `disconnect`, which awaits it, a revocation, an expiry), observing the runner (`waitedFor`), before it stops anything: a machine waited for keeps its Planner, `settlePool` doesn't move it, the sweep doesn't end its investigation, and `givenBack` puts what a connection of it that ended was given (builds and investigations) back in line for its next connection; past the recovery time the runner's tick finds it gone. A runner's start deadline doesn't run while its machine is away. When a pool machine drains, disconnects, or is ended by Chopin (revoked), work it took from the line that it had not started returns to the line at its place (`again = true`, ahead of items asked for in the same millisecond) for another pool machine. A lost machine ends a running build with `MACHINE_LOST` and clears the Planner's placement and hold. A Planner that never attached can retry the pending start; an idle one waits for new work. A Planner is placed for whoever asked first while it had no host. A Planner idle for `POOL_PLANNER_YIELD_MS` (5 minutes) yields its room to waiting work. A Planner holding a reply, an open question, or kept work counts as in use even before anyone opens its document after a restart. A draining machine still runs `settlePool` to end whatever it let go of. After a server restart, no build or investigation starts until earlier waiting work is restored (`connections.restoring`), and `recoverPool` / `claimPool` skip revoked machines, read every machine's restored holds and live/recently-expired `planner_credentials` (including credentials issued in the same millisecond as startup), and hold every Planner out of admission until its machine reconnects and keeps it or `POOL_RECOVERY_MS` (2 min) passes and its copy there ends. A build a machine claimed with no room to start (`NO_ROOM`) goes back in the line at its place (`unclaimBuild`), ending its copy there first. Machines list newest paired first; `machines.guestsUpdate` flags older Linux connectors that do not send `chopin-connector-guests: 1`.
+
+### Provider waits and failure reasons
+
+- **Who waits on a model provider:** Unattended runs (builds, rebuilds, investigations) wait out a provider's `Retry-After` up to 10 minutes (`UNATTENDED_RETRY_DELAY_MS` / Atomic `httpIdleTimeoutMs`, written to the run's `settings.json` by `agentAiEnvironment`). Interactive Planner turns keep Atomic's 60-second limit. Longer waits fail immediately and never exceed `httpIdleTimeoutMs`.
+- **What leaves the machine:** Raw provider errors can echo keys or URL credentials. The connector sends Chopin only a fixed-set reason (`packages/protocol/agent-failure.ts`: rate limited, quota/usage limit, sign-in/key refused, provider unavailable, request too large, output limit, refused by model, or other), plus HTTP status (`100`–`599`), Chopin's assigned provider/model (never trusting the agent's provider name), and `retryAt` when available. Kind is classified from `atomic-acp` error data (`retryAfterMs`, `status`) before text; raw words stay in the connector terminal and run journal.
+- **Planner and job failures:** `reasonOf` (`apps/server/src/chat/turn-failure.ts`) populates `TurnFailure.detail`, transcript failure lines, job `reason`, and Decision card write-up failures strictly from the same fixed set (`failureReason(…, "reply")`). Raw model/provider output goes only to server logs through `textOutput`. Only the Atomic adapter's `ProviderFailure` attaches HTTP status, provider/model, and `retryAt`; any other harness's failure is classified by its words alone. Chopin's own messages (`ChopinTurnError`, interruptions, `ReplyFailedError`) stay verbatim.
+- **Type-level enforcement (`ClassifiedReason`):** Every stored, broadcast, or rendered failure reason requires `ClassifiedReason` (`packages/protocol/agent-failure.ts`): `TurnFailure.detail`, `failureEntry`, `ConversationPlan.Job.reason`, `JobOutcome.reason`, card `writeup.reason`, `BuildRequest.error`, failed `BuildEnding.error`, and `chat.interruption`. Only `failureReason` and `chopinWords` produce it; never pass wire input, saved rows, or model/provider/agent text to `chopinWords`.
+- **Reasons people read (`packages/protocol/reasons.ts`):** Every reason Chopin gives for where a session runs, why it isn't running, or why a run ended has a stable code and its words in one table per surface: `REFUSALS` (`Session.Failure.reason` beside `planner-not-attached`; rows are `{ why, todo }`, composed by `refusal`/`refusalWords` as "{why}, so this message wasn't sent. {todo}"), `START_REASONS` (`PlannerStartFailure.code` and `.reason`; `startFailureSaid` reads it), `NOTICES` (Chat notices), `RUN_REASONS` (stored build and investigation reasons; `reasonOf` reads a stored one back to its code, through `LEGACY` for past words), `RUNNER_REASONS` (`Session.Runner.reason`) and `AGAIN_REASONS` (`PlannerAttachment.again`). Clients read codes, never words. Nothing else writes these words: `apps/server/src/reasons-sites.test.ts` reads the server's and protocol's syntax trees and fails on a code outside its table, a `planner-not-attached` refusal without a reason, or a reason's words written anywhere else; `reasons.test.ts` fails on a refusal without both parts, a row asking a person to (re)connect a machine, calling one fresh, or promising a refused message is kept, and a stored sentence `reasonOf` can't read.
+- **Re-classifying external and stored text:** Connector reports (`report_implementation_build`, `fail_experiment`) and saved rows (`savedJobs`, build `error`, failed investigation/prototype `progress`) run through `classifyIncoming` (`apps/server/src/incoming-reasons.ts`), keeping only exact Chopin/connector sentences (`isFixedReason` + optional `Try again at <ISO time>.`, `isConnectorReason`, or caller lists like `BUILD_REASONS`/`JOB_REASONS`) and classifying anything else while logging masked words. Connector-authored messages use `Told` (`apps/connector/src/told-chopin.ts`); `told-chopin.test.ts` checks the server keeps every one, so adding a sentence without an allowlist entry fails CI. Planner start failures send only kind and checked exit/signal `how` (`@chopin/protocol/planner-start`). What a launch that failed to start last printed (`lines`, `@chopin/protocol/launch-lines`: at most 5 `{ source: "launcher" | "backend", text }` of 1–300 chars, sent only where the Planner credential or a run's claim says `takesLines`) is checked by `launchLines` (built on the protocol's `LAUNCH_LINE_TEXT`, the pattern `isLaunchLines` uses) and only logged, once per accepted report and scrubbed again by the protocol's `scrubbedLaunchLine`, the connector's own scrubber (`logLaunchLines` in `apps/server/src/launch-lines.ts`): never stored, shown or classified. Token shapes are one pattern for both sides, `SECRET_TOKEN` in `@chopin/protocol/secret-text`, which `chat/activity.ts` masks with; `launch-lines.test-fixtures.ts` is the hostile corpus both sides' tests run. Restored Chat entries are not re-classified.
+- **Reset times:** `retryAt` (epoch ms) is kept on failed builds (`BuildRequest.retryAt`, when claimed with `takesRetryAt`), Planner `TurnFailure`, and build Chat entries (`Chat.Entry.retryAt`). Clients display it in local time (`"Try again at 3:45 PM"`) and hold Retry, Build plan, Build, and `chat:retry` (`retryTarget`) until then. Remote machine Planners send text only (no `retryAt`). Atomic's own retry-limit text is stripped (`withoutRetryLimit`).
+
+### Isolated agent sessions (MXC sandboxes and Windows sessions)
+
+- **Pool machines only:** Every machine `chopin` runs is a pool machine of the server's (`chopin connect`; `--pool` is taken and changes nothing), and every launch on it is a guest launch (`apps/connector/src/guests.ts`): its own folder in `<base>/guests/<launch>/`, its own clone made with its own token, removed as it ends and swept at the next start. There are no registered checkouts, owner launches, spare Planners, `chopin update`, `pair` or `service` commands; the state folder is `CHOPIN_HOME` alone.
+- **Mandatory single seam:** Every agent process (ACP runs, Planners, agent checks) runs isolated through `Sandbox.spawn` (`apps/connector/src/sandbox.ts`): on Linux in an MXC sandbox of its own (`lxc-exec` over bubblewrap, `apps/connector/src/mxc-sandbox.ts`), where `vmSpec` (`apps/connector/src/launch-spec.ts`) decides what a launch is given (see [Linux MXC sandboxes](docs/sessions/linux.md)); on Windows in its own Windows isolation session (`apps/connector/src/windows-sandbox.ts`, see [Windows sessions](docs/sessions/windows.md)). There is no process-sandbox or unsandboxed fallback. Unsupported hosts are refused by `chopin connect` before consuming a key; paired hosts report `/api/connector/capability` (`machines.vm_problem`). The server requires protocol 8 and `runsAgentsApart` (`microvmsOnly` in `experiments/routes.ts`). Never spawn agents outside the seam; unit tests use `testing/host-sandbox.ts` and `testing/chopin-on-host.ts` (excluded from compiled binaries).
+- **Tools, folders, and clones:** On Linux, each agent's install recipe runs once as `chopin`'s user into a read-only tools folder (`<base>/mxc/tools/<key>`, with the pinned Node.js); `chopin init` builds them at image time. A launch gets the machine's program folders read-only, its token folder read-only, its own agent state and working folder, and the MCP bridge, never home, `chopin`'s state, or another launch's folders. On Windows, each recipe builds a verified read-only tools directory, and `windows-sandbox.ts` seals `chopin`'s own launch and Planner folders through ACLs. Host Git runs solely through `apps/connector/src/git-host.ts` (never inside agent-written trees), and host writes never follow a launch's symbolic links (`realDirectory`, `writeOwn`).
+- **Networking and reliability:** Launches egress only through the allow-list proxy (a network namespace whose firewall passes only the relay to it on Linux; HNS compartment and helper relay on Windows) and reach the machine's loopback only as an allow-listed `host.chopin.internal:<port>`. A Planner's folder (`<base>/guests/planners/<document>.disk`) goes after the Planner leaves the machine. `stateDirectory` resolves symlinks, and older-connector refusals never name releases before `NVX_RELEASE`.
+- **Resource pool and Windows status:** `resourcePool` (`apps/connector/src/resources.ts`) sizes each launch on admission (memory limit minus 1 GiB overhead), queues up to 10 minutes for room, and never stops running agents when limits lower. On Linux, the pool enforces shared caps in one cgroup v2 under `chopin`'s own delegated `systemd` user service, never dividing another unit's cgroup. On Windows, the session helper holds each session to its size with a Windows job object (`apps/session-helper/src/jobs.rs`), joined through `chopin-session-helper launch` and a 250 ms sweep, and scales active launch jobs together to enforce the pool limits (`windowsCap`). The run MCP bridge runs inside the launch on its tools' Node. See [Isolated agent sessions](docs/sessions/README.md), [Linux MXC sandboxes](docs/sessions/linux.md), [Windows sessions](docs/sessions/windows.md), and [Sandbox](docs/chopin-cli.md#sandbox).
 
 ## Conversation and Planner addressing
 
-The web composer uses `packages/protocol/address.ts` to translate `@chopin` into
-`Chat.Send.to = "planner"`; ordinary messages use `to = "room"`. A person addresses Chopin with
-an `@chopin` mention in the draft's words, typed, chosen in the `@` menu, or written at the caret
-by the composer's sparkle button or Command+J (`apps/web/src/chat/ask-chopin.ts` holds its rules);
-the composer draws no other state for it, and the message on the wire is its words. A person
-alone in the document (`alone` in `apps/server/src/chat/initiative.ts`: no other writer has it
-open, spoke in the last two minutes or is typing) is talking to Chopin: the server takes their
-room message as one to the Planner, with no silence window or judgment, and their draft says
-_Message chopin_. The wire
-destination is authoritative on the server. Do not describe `@chopin` as a server
-authorization boundary: a custom write-authorized client can send an explicit
-Planner destination without a mention.
+### Addressing and solo Chat
 
-Nothing a person sends is ever held for the Planner. A message to it starts a turn
-when none is running; while one runs it is posted to the transcript and
-acknowledged at once and given to that turn (`PlannerSession.steer`, through the
-harness's own mid-run input: Atomic's `steer`, a `steer` frame to a remote client
-that offered `steer-turn`), which reads it at its next step as `@handle: text`, in the
-same turn. Steering takes the same write access as starting a turn: `chat:send` is
-checked before `Chat.send`, so a reader cannot steer. A background job never makes a
-person wait: a message to the Planner (or an `invoke_planner` message) while a job's turn
-runs, or while one is being handed the Chat, is acknowledged at once and the job gives way
-(`preempt` in `apps/server/src/chat/service.ts`). Its turn is stopped and starts the
-person's turn as it ends; a write its own tool has under way finishes first and stands as its
-result, and with none it goes back to pending, its attempts unspent, and runs again when that
-turn's end wakes the queue. One job (kind and target) gives way at most three times in a row;
-the next run is let finish, with the person's turn right behind it. A turn a person started, or
-one Chopin started for a Build or a comment, is never preempted. A harness that cannot take
-input mid-run (the Copilot SDK) refuses a message while a turn runs with `planner-busy`:
-"chopin can't take messages while it works on this machine. Stop it to ask now." (the server
-log names the harness). A machine that is away,
-in its hand-over window before the client resumes ("Still connecting to @mona's machine, so
-this message wasn't sent. Send it again in a moment."), or with none attached, refuses it with
-the connection's own words (`planner-not-attached`),
-mid-turn too; for a machine that is away they say the message was not sent and to send it again
-when the machine is back, and never that it is kept (the machine's own work is; the message is
-not). Under `HARNESS=remote` a message to the Planner, or a Retry, from a person a launch would
-give no provider (no Copilot access and no API key, read from `AiCredentials.available` with
-nothing stored) is refused with `no-ai-account` before anything is saved: "chopin needs an AI
-account to answer, so this message wasn't sent. Add one, then send it again.", or, where GitHub
-couldn't be asked about their Copilot access and they have no key, that the check couldn't finish
-(`ai/account-check.ts`), never that they have no subscription. Their accounts changing while they
-are read is a passing trouble. A message sent while a turn is being stopped or finishing, or while one of Chopin's
-own turns is being handed the Chat, has no session to be given to; it is acknowledged at once
-and starts the next turn as that one winds down (`windingDown` in `chat/service.ts`), ahead of
-anything waiting. One sent while such a person's turn waits to start is acknowledged at once and
-given to that turn once it can take one (`chat.following`); a harness that takes no input
-mid-run refuses it with `planner-starting` and words that ask for no Stop ("chopin is about to answer
-another message and can't take more while it works on this machine. Send yours again once it has
-answered."). None is answered as a passing trouble, so no message waits in its browser's outbox
-behind another. A stopping process (`holdStarts`) keeps no such message: it refuses one in silence
-for the browser to send to the next process, and says in Chat that Chopin did not read any it had
-already kept for a turn it will not start. If the
-turn ends before it can read the message, an idle Chat starts a turn for it and any other
-says plainly that Chopin did not read it. A comment note, an `invoke_planner as system` call
-and a task draft need a turn of their own, so a running turn refuses them before anything is
-saved. Only Chopin's own scheduling still waits for the running turn (or, for a job, a person's), in `chat.waiting`:
-background jobs and server-authored instructions nobody typed (initiative, readiness,
-decision follow-ups). `planner_deferred_turns` is no longer written or read;
-at start the writer-lease holder closes any row an earlier release left open
-(`deferredTurns.retire`), so a message it held stays in its Chat as an ordinary one that no
-Planner took. The table and its rows are kept, and no migration was added.
+- `packages/protocol/address.ts` translates `@chopin` into `Chat.Send.to = "planner"`; ordinary messages use `to = "room"`. Users address Chopin through typed `@chopin`, the `@` menu, the sparkle button, or Command+J (`apps/web/src/chat/ask-chopin.ts`); the wire message carries the words verbatim.
+- When a writer is alone in the document (`alone` in `apps/server/src/chat/initiative.ts`: no other writer has it open, spoke in the last 2 minutes, or is typing), room messages route straight to the Planner with no wait or classifier check, and the placeholder reads _Message chopin_.
+- The wire `to` field is authoritative on the server; never describe `@chopin` as a server authorization boundary (a custom write-authorized client can send `to = "planner"` without a mention).
 
-A message to the Planner leaves the composer at once. The browser shows it from
-its outbox (`apps/web/src/chat/delivery.ts`) as the person's own, saying Sending (never
-waiting, queued or a clock), until the server's entry for the same request ID arrives; from
-then it carries no mark. The outbox holds a message only for the browser's own connection:
-it sends one message at a time, oldest first, once the current connection's transcript has
-arrived, and only to a server that acknowledges sends. When `planner-not-attached`,
-`planner-busy`, `planner-starting` or `no-ai-account` refuses a send and the composer holds no newer draft, the
-typed text (with its mention, references and staged files) returns to the composer draft and
-chopin says why in a row only that person sees, placed at the time it was said
-(`chat/quiet-note.tsx`, with How to fix where the machine has something to fix, and a link to
-AI accounts for `no-ai-account`; in a thread, which holds its draft until it is sent, the words
-stay in its draft and `no-ai-account` has the same row there), and for
-`planner-busy` while Chopin works the one button offers Stop so the person can stop Chopin and
-send it (`planner-starting` keeps Send, so it cannot stop the other person's turn);
-when a newer draft was already typed, or another refusal rejected the message, it says
-"Couldn't send" on the message with Try again and Delete (which act on the outbox alone, since
-the server kept nothing), and not while the page's offline bar
-shows. A refusal with a passing reason is not a refusal of the message: a storage, room,
-authorization or AI-account-read trouble that will pass (`temporarily-unavailable`). The browser keeps the message sending and sends it again, in order
-and with the same request ID, in a moment. Only a refusal with neither code is final, and so
-are `planner-busy`, `planner-starting`, `planner-not-attached` and `no-ai-account`. One the server kept, though the commit's answer
-was lost, is answered with its first answer when the same request is sent again, and is given
-to a turn once.
+### Steering and the durable message queue
 
-Chat and every thread read in the order things happened: by `ts`, then by the server's `seq`.
-The server appends entries and never gives one an earlier second than the entry ahead of it, and
-gives each a sequence (its clock in milliseconds, or one more than the last it gave out) past every
-entry and history before it (`appendEntries` in `apps/server/src/chat/chronology.ts`). A thread's
-entry that Chat holds too is stamped once against both transcripts when it enters the thread,
-raising both transcripts' last sequence, and its copy into Chat keeps that time and sequence and
-takes its place by them. Each `chat:history` and opened thread carries `seq`, at least every entry
-it holds and smaller than any appended after it; it gives out no number, and a Retry's removal
-moves the last sequence past what it took out (`takeOut`). That last sequence is saved with the
-transcript (the sidecar's `transcriptSeq`, a thread's `last_seq`), so a restart whose clock is
-behind gives out no sequence a browser has seen. An entry saved before sequences existed
-keeps its stored place among those of its second. The browser (`transcript-state.ts`) places an
-entry by time and sequence, merges two copies of one entry by what the server only adds (text while
-it streams, images; reactions by `reactionsSeq`; a tool call is reported whole, with a fixed
-`order` among its entry's calls and a growing `rev`, so the larger `rev` wins and the calls keep
-the server's order), keeps a `chat:delta`
-past the text's end, and a tool or reaction frame for an entry not yet shown, until they fit,
-ignores a history older than one applied, drops an entry a history lacks though its `seq` covers
-it, and remembers what a Retry removed. So every frame and history, applied in any order, more
-than once, or after a reconnect, leaves the server's transcript (`transcript-replay.test.ts`).
-What only the browser has (a message still sending, the quiet note, a local notice under its send)
-joins the server's entries by its own time, after the entries of its second, in `group()`
-(`chat/chronology.ts`), so turn offsets still count the server's entries.
+- **Always sendable:** Sending to the Planner while it works is never dropped. If idle with an empty queue, it starts immediately. If a turn runs with an empty queue and a steerable harness (`atomic`, or `remote` with `steer-turn`), it posts, acknowledges immediately, and steers through `PlannerSession.steer` (`@handle: text` at the next step). On a remote Planner running per-person launches, only the running turn's own person can steer it; anyone else's message waits in line. Otherwise (non-steerable harness, stopping/finishing turn, background job, server-owned turn, or non-empty queue), it posts, acknowledges immediately, and joins `Chat.queue` (`apps/server/src/chat/message-queue.ts`).
+- **Priority and races:** Human messages run FIFO ahead of `orchestrate instruct` (`place`), ahead of Chopin's own turns (`chat.waiting`: background jobs, server instructions, saved Decision turns). Each runs as its sender's `activeRequest` (an MCP caller's or orchestrated request is read as written; never interrupted by orchestrated instructions, #1028; carrying only its sender's rights, #1027). A steer racing with turn end falls back into the queue at its send position while `givingCount`/`lining` hold later items. A steer handed to a machine whose answer is lost or refused is never re-sent (at-most-once): its entry shows `unconfirmed` (_"chopin may not have read this."_ with **Send again**); `invoke_planner` reports `unknown`. Steering and queuing check `chat:send` write access before `Chat.send`. Waiting human messages preempt background jobs (`preemptJob`: active writes finish, unstarted jobs return to pending with attempts unspent, max 3 consecutive preemptions per job kind/target).
+- **Storage (`chat_queue`, migration 059):** Transcript entries carry only queue placement (`queued: { rev, position }`). Private turn context (sender, login session, focus, orchestrating doc, repo) lives in `chat_queue` (`ChatQueueStore`), written under the writer lease before the entry marks queued and deleted after the entry records start or let-go (`staleRows` retries failed deletes so orphan rows never start work). `Chat.restore` rebuilds main and thread queues separately (thread copies in Chat queue only in their thread); `Chat.resume` starts them on open, remote attach (`plannerAttachments.onChange`), and startup (`chatQueue.channels`, `resumeWaitingChats` in `main.ts`).
+- **Queue holds, edits, and limits:** Away machines (or ones not yet back in their handover window) and stopping processes (`holdStarts`, answering nothing so browsers retry on the successor) hold the line without dropping items. Only archiving (`letGoQueued`, silent on delete) or lost write access (`Room.writes`, `chat/sender-access.ts`) lets queued messages go with a Chat notice. Transient access-check errors hold only that sender's messages (`queued.held`, 30 s doubling to 10 min, dropped after 24 h; any writer can remove them) without blocking others. Archiving during a racing steer triggers `lineClosed`. Queued work keeps the room loaded (`queueHold`). Senders can edit (`chat:edit-queued`, plain text, keeping files and updating the entry's delivery record to match the new words) or cancel (`chat:cancel-queued`) until start. Unattached/away (`planner-not-attached`), `no-ai-account`, >50 waiting (`queue-full`), and busy-turn refusals for comment notes / `invoke_planner as: "system"` / task drafts fail before saving. `planner_deferred_turns` is retired on startup (`deferredTurns.retire`, table kept, no migration).
 
-A reply that fails is retried on the same message (`chat:retry`), never as a new one. Only the
-message's sender may, while its failure is the latest Planner turn and asking again can help. The
-server takes the failed attempt out of the transcript (the failure notice and every agent entry
-the attempt wrote, `retryTarget` in `apps/server/src/chat/retry.ts`), saves that, tells the room
-with `chat:removed`, and runs the message's turn as it began: the agent reads the message once and
-nothing of the attempt. An Atomic session branches back to its leaf before the attempt; a remote
-client that offered `retry-turn` is told `message` and `retry` to drop the attempt from what it
-keeps ([Retrying a failed turn](docs/agent-connection.md#retrying-a-failed-turn)). A Retry the
-server refuses keeps the failure banner and its Retry, with the refusal's words in it, and a link
-to AI accounts for `no-ai-account` (`refusedRetryView` in `apps/web/src/chat/failure.ts`).
+### Outbox delivery and refusals
 
-`instruction()` strips the mention before model input. Recent room messages that
-did not address the Planner still enter a bounded backscroll for the next turn.
-`implementation:draft` from Build also starts an explicit Planner turn: the
-server writes the instruction from the plan, rechecks write access as for
-`chat:send`, records only a system notice of who asked, and keeps one live draft
-per document. An MCP
-`invoke_planner` call posts its instruction as the caller's member message and
-runs under the channel's existing Planner owner; only a caller with a live
-browser login can claim an unowned channel. With `as: "system"`, an automatic
-follow-up limited to the document's creator or its Planner's holder and to 10
-an hour, it goes through `instruct()` and records only a system notice instead.
+- Messages leave the composer immediately while keeping it live. The browser outbox (`apps/web/src/chat/delivery.ts`) displays _Sending_ until the matching request ID arrives, then _Queued_ / _2nd in line_ (`queuedLabel`, layout-only, never a glyph) while waiting, then _Started_ with timestamp. The outbox sends one message at a time per connection after transcript history has arrived, and only to a server that acknowledges sends.
+- When `planner-not-attached`, `queue-full`, `planner-busy`, `planner-starting`, or `no-ai-account` refuses a send and no newer draft exists, text, mentions, references, and staged files return to the composer beside a private row (`chat/quiet-note.tsx` with **How to fix** or AI accounts link; **Stop** for `planner-busy`, **Send** for `planner-starting`). If a newer draft exists or another final error occurred, the outbox item shows _"Couldn't send"_ with **Try again** and **Delete** (suppressed while offline bar shows). `temporarily-unavailable` retries automatically with the same request ID; duplicate commits return the first answer and start at most one turn.
 
-`Chat.Send.focus` names the child a member has open. The server resolves it
-against storage and treats it as context, never as an authorization grant. A
-child has no Chat: a comment sent to Chopin inside a child, and an
-`invoke_planner` call naming a child, run on the root's Chat with that child as
-focus, and the turn answers in the child's thread.
+### Chronology and transcript replay
 
-Under `copilot-sdk` the Planner is a custom agent, not a general coding
-agent; under `atomic` it is a full Atomic session. Either way its turn runs
-through `HarnessAgent.stream()` from `@ai-sdk/harness`; the conversation stays
-active until the returned stream finishes. An interrupted turn is never
-replayed automatically because it may already have made durable tool changes.
+- Chat and threads order by `ts`, then server `seq` (`appendEntries` in `apps/server/src/chat/chronology.ts`). `transcriptSeq` and `last_seq` advance monotonically and save in storage so clock-skewed restarts never reuse sequences. Thread entries mirrored into Chat stamp once across both, `chat:history` carries `seq` without minting one, and `takeOut` advances past Retry removals.
+- The browser (`transcript-state.ts`) places entries by `(ts, seq)` and merges additive fields (`text`, images, `reactionsSeq`, whole tool calls by fixed `order` and growing `rev`). It buffers out-of-order `chat:delta`, tool, and reaction frames, ignores stale histories, drops entries absent from a covering history, and tracks Retry removals so any replay order converges (`transcript-replay.test.ts`). Local-only items join by time after same-second server entries in `group()` without shifting server turn offsets.
+- **History in pages (`chatPages=1`, `apps/server/src/chat/pages.ts`, `history-pages.ts`):**
+  - Browsers sending `chatPages=1` receive the newest 200 entries (`chat:history` with `more`) and request older pages through `chat:page` on the document queue.
+  - The browser tracks its lowest loaded `(ts, seq)` (`low`, advancing to each page's first entry even if empty so no page requests twice); the server slices strictly before `low` (never by ID order, preserving list order for legacy sequence-less entries). Live frames earlier than `low` wait for their page; after reconnect, shown entries stay marked `stale` and refresh page by page; failed asks retry after `RETRY_MS` or on a new history.
+  - Older rows mount above existing rows (`newest-first.ts`) without triggering own-message scroll, and manual scroll anchoring preserves the reader's position at `scrollTop === 0`. Reaching the top triggers at most one page per user upward action (user scroll moving the top message down, wheel, pointer, touch, or `Home`/`PageUp`/`ArrowUp` at top)—never from layout shifts, growing messages below, or Chat's own scrolls. Only one request runs at a time, clearing its guard when its commit lays out (`history-pages.ts`); empty/undrawn pages continue loading. Scrollable message lists stay keyboard-focusable (`tabIndex`, named "Messages" / "Thread messages"), preserving pinned toolbars on focus while releasing on pointer press.
+  - Exception: a pane too short to scroll auto-loads pages until scrollable or complete. Jump links (`until`) fetch `UNTIL_CONTEXT` entries before the target (landing at the nearest drawn row before an undrawn entry). Verified by `transcript-pages.test.ts`, `e2e/chat-history-pages.e2e.ts`, and `e2e/chat-history-jumps.e2e.ts`.
+- Chat applies `chat:delta` and `chat:tool` frames, in Chat and in threads, once per animation frame (`chat/live-frames.ts`, `chat/frame-batch.ts`). A hidden tab, which runs no frames, applies them on a timer, and at most 256 wait. Everything else applied to the transcript or the threads (a history, a message, a turn's end, a failed tool call, a thread snapshot, Stop) first applies what waits, so each takes its frames in the order they arrived.
+- `group()` also leaves out an agent entry that has nothing to draw: no words as `MessageMarkdown` draws them (`drawsMarkdown`), and no work, pictures, files, reactions, or thread. Anything that points at an entry by its id (a compaction, a research offer, a source jump) goes through `rowsOf`, which gives the row the entry is drawn at, the nearest drawn row before it, or the top. `canAnchor` alone chooses a turn's anchor, in grouping and in `transcript-state.ts`, and takes only an entry that draws and stays drawn as it streams.
+
+### Retries, child focus, and turn execution
+
+- **Retries (`chat:retry`):** Sender-only while the failed turn is latest. `retryTarget` (`apps/server/src/chat/retry.ts`) removes the failure notice and attempt entries (`chat:removed`) and replays cleanly, giving the turn again first what the room said and what threads told it that the failed attempt took (`givenBackscroll`, the notes' `given`). A turn whose prompt never reached its model (on a remote Planner, before its client sent any frame of it) gives them back for the next turn instead. Atomic branches back to its prior leaf, and `retry-turn` remote clients drop failed state for `message`. Refused retries keep the banner and Retry button (`refusedRetryView` in `apps/web/src/chat/failure.ts`).
+- **Instructions and child focus:** `instruction()` strips the mention before model input; recent room messages enter bounded backscroll. `implementation:draft` rechecks write access, posts a system notice, and keeps one live draft per document. MCP `invoke_planner` posts as the caller under the existing owner (claiming unowned channels only with a live browser login); `as: "system"` is limited to creator/owner at 10/hour through `instruct()`. `Chat.Send.focus` resolves against storage as context only (never authorization); child comments to Chopin and child `invoke_planner` calls run on the root's Chat with that child in focus and answer in the child's thread.
+- **Stream execution:** Under `copilot-sdk` the Planner is a custom agent, not a general coding agent; under `atomic` it is a full Atomic session. All harnesses stream through `HarnessAgent.stream()` (`@ai-sdk/harness`), staying active until stream completion. Interrupted turns may have made durable writes, so they're never replayed automatically, except as the restart rules in [Collaboration](#collaboration) allow.
 
 ## Questions, comments, and anchors
 
-Question submission claims the shared draft with `claimSubmit()`, then stages
-the document, authoritative record, and copied question maps inside the room
-lock. Publish the candidate only after its fenced commit and invoke the returned
-`Store.stage()` finalizer afterward. A failed commit releases the claim and keeps
-the accepted draft available for retry. Planner asks and cancellation follow the
-same persistence-before-publication ordering.
-
-A decision's definition is frozen except for appended options. Any writer may
-send `question:option` to add one while the question is open (at most 10 options,
-no case-insensitive duplicate label). The server changes the sidecar record, the
-open entry, and the plan `Option` projection together under the plan queue,
-commits, and only then acknowledges and broadcasts `question:option-added`. The
-client's `key` makes a retry return the same option. Shared drafts need no
-rewrite: an option has a register only once someone selects it. New free-text
-custom answers are not offered; an existing `custom` draft or answer still
-renders and derives.
-
-Anchors combine Yjs relative positions with canonical block digests. A position
-survives surrounding edits; a digest can recover one unique block after a move
-or epoch replacement. Ambiguous matches must orphan rather than guess. The safe
-ordering is to rebase against the old document before a server-authored edit.
-Scoped decision-prose jobs follow that ordering. The ordinary `edit_plan` tool
-still reconciles first and remains a recovery gap.
-
-The browser starts a comment from a bounded quote locator, selected length,
-offset hint, and block indices, not an unbounded copy of selected text. The
-server resolves the locator and mints relative positions. It handles stale or
-ambiguous passages conservatively, but does not yet enforce every client-side
-size and ordering bound on custom wire input.
-
-A comment thread is resolved or reopened through `comment:resolve` and
-`comment:reopen`. Both change only the sidecar record and persist before they
-are acknowledged or broadcast; reopening must also drop the store's recent
-resolution tombstone, which otherwise refuses replies. Resolved threads leave
-`comment:sync` and `plan:anchors` and are not rebased, except one whose Planner
-turn recorded a result: it stays synced and rebased so the left margin can mark
-what it wrote. Reopening recovers the passage. Accepted and dismissed threads are legacy persisted states: nothing
-creates them, but accepted `<Decision>` rows and their result anchors remain.
-
-Question and comment relationships have four deliberate states: pending,
-linked, deliberately empty, and orphaned. Preserve the distinction. Empty means
-the Planner reviewed the decision and intentionally linked no prose; orphaned
-means a former target can no longer be identified safely.
+- **Fenced persistence:** Question submission claims the shared draft with `claimSubmit()`, stages document, record, and question maps under the room lock, commits, publishes, and invokes `Store.stage()`'s finalizer (failed commits release the claim and keep the draft). Planner asks and cancellations follow the same commit-before-publish ordering.
+- **Options:** A decision's definition is frozen except appended options (`question:option` while open: max 10 options, no case-insensitive duplicates; updates sidecar, open entry, and `Option` projection together under the plan queue, then broadcasts `question:option-added`, idempotent on client `key`). Shared drafts need no rewrite; new free-text `custom` answers are not offered (existing ones still render).
+- **Anchors and comments:** Anchors pair Yjs relative positions with block digests; ambiguous matches orphan rather than guess. Rebase against the old document before server-authored edits (scoped decision-prose jobs do this; `edit_plan` still reconciles first as a known gap). Browser comments submit bounded quote locators resolved server-side (custom wire bounds are not yet exhaustively enforced). `comment:resolve` and `comment:reopen` persist before broadcasting (reopening clears the resolution tombstone); resolved threads leave `comment:sync`/`plan:anchors` unless a Planner turn recorded a result. A person's edit that leaves an open thread no text (its passage covers no characters, or none of its blocks is left, and nothing its turns wrote is still there) resolves it in the same commit as the edit (`Comments.settle`, `removed: true`, keeping the passage and quote from before the edit) and then broadcasts `comment:resolved`; a later edit that brings those words back into its blocks, such as an undo, reopens it (`room.recoverPassage`, `comment:reopened`). Clients show an open thread only while some of its anchors resolve to text; there is no list of comments that lost their passage. Accepted/dismissed threads are legacy read-only states.
+- **Relationship states:** Preserve all four deliberate states: `pending`, `linked`, `deliberately empty` (Planner reviewed and linked nothing), and `orphaned` (target lost).
 
 ## Planner-created documents
 
-The Planner's `create_document` host tool (every harness) opens one top-level
-document per piece of work, each with its own Chat, Decisions, and Planner.
-Only a turn driven by a person's message (in Chat or a thread) may call it:
-that person is the creator, and their live browser login is rechecked for write
-access as for `chat:send`. Turns nobody typed and background jobs are refused.
-
-`create_document` reuses MCP's draft validation and
-creation transaction (`createDocument` in `apps/server/src/mcp/hosted.ts`),
-keeping the creating document's repository and base branch with a
-source-scoped idempotency key and no per-turn or hourly cap. The creating
-document's model choice is saved in the same transaction
-(`CreateChannel.modelChoice`), so retries never overwrite a choice made since.
-Retries compare against the recorded base and post the linked Chat line only if
-the first call could not save it. The document is stored before the sidebar,
-the asking Chat's linked line (`Entry.document`), or its optional first
-instruction (posted as the creator's message, as `invoke_planner` does) hear of
-it.
-
-Each created document records its parent in `ChannelRecord.createdFrom`
-(migration 054; cleared when the parent is deleted, keeping the child). The
-`orchestrate` abstraction (`apps/server/src/agent/orchestrate.ts`,
-`orchestrate-index.ts`) is offered both as a Planner host tool (under the same
-member-turn permissions as `create_document`) and as an MCP tool on `/mcp`, and
-reaches only unarchived top-level documents in the same repository whose
-`createdFrom` is this document:
-
-- `open`: creates up to 20 documents at once, each with `create_document`
-  semantics (forbidden under launch MCP tokens).
-- `list`: returns each created document's link, Planner state (`working`,
-  `idle`, `stopped`), open Decisions count, and build state.
-- `decisions`: reads filtered decision snapshots and document-wide counts across
-  all or named (`targets`) created documents (`readDecisions` in
-  `apps/server/src/questions/read-decisions.ts`, shared with MCP `read_document`).
-- `answer`: settles one open or reopened decision on a created `target` document
-  through the shared atomic `answerDecision` core (`service-submit.ts` + durable
-  idempotency in `mcp/decisions.ts`), with full Planner handoff parity.
-- `instruct`: posts one instruction as the person's message to all or named
-  (`targets`) created documents, starting stopped Planners and steering/nudging
-  live working Planners (`steered: true`) when supported.
-- `build`: starts (or drafts-then-starts, retries, or rebuilds) created
-  documents through the shared `startPlanBuild` core (`tasks/start-build.ts`,
-  shared with browser routes and MCP `build_plan`).
-- `index`: writes or updates a table under `## Documents created from this one`
-  (`open`, `list`, `answer`, and `build` refresh an existing table; unchanged
-  tables are not rewritten).
-
-Limits: documents created before migration 054 have no `createdFrom` link and
-are invisible to `orchestrate`; the index refreshes only when `open`, `list`,
-`answer`, `build`, or `index` runs; `list`, `decisions`, `instruct`, `build`,
-and `index` cover up to 200 created documents. See
-[Creating documents](docs/hosted-agent.md#creating-documents) and
-[Connect a local coding agent](docs/local-agent-mcp.md#orchestrating-created-documents-with-orchestrate).
+- **`create_document`:** Opens a top-level document per workstream on any harness, allowed only on human-initiated turns (Chat/thread message, or browser Decision Save within `SAVER_TTL_MS` = 1 h in memory through `answerInstruction` in `apps/server/src/questions/answer-turns.ts`). Batched Saves act for the earliest still-standing human saver; background jobs, MCP/`orchestrate` answers, and post-restart Saves are refused. Queued typed messages never expire (rechecking `Room.writes` on start; waits >1 day show _waited since …_).
+- **Creation transaction:** Reuses `createDocument` (`apps/server/src/mcp/hosted.ts`), inheriting repository, base branch, and `CreateChannel.modelChoice` with source-scoped idempotency and no per-turn cap. Retries compare against the recorded base and post the linked Chat line only if the first call could not save it. The document persists before notifying sidebar, Chat (`Entry.document`), or posting optional first instructions.
+- **`orchestrate` (`apps/server/src/agent/orchestrate.ts`, `orchestrate-index.ts`):** Available as Planner host tool (same permissions as `create_document`) and `/mcp` tool, reaching only unarchived same-repo top-level documents with matching `ChannelRecord.createdFrom` (migration 054; cleared when parent deletes). Separate from nested children (`parentChannelId`, `UnknownChild` in `chat/children.ts`):
+  - `open`: up to 20 docs at once (forbidden on launch MCP tokens), each with its own `os` (`linux` by default), fixed from creation.
+  - `list`: link, `os`, Planner state (`working`, `idle`, `stopped`), open Decisions count, build state.
+  - `read`: paged read-only view (`offset`, `limit`, `column`) under archive hold.
+  - `decisions`: filtered snapshots and counts (`readDecisions` in `apps/server/src/questions/read-decisions.ts`).
+  - `answer`: atomic `answerDecision` (`service-submit.ts` + `mcp/decisions.ts`) with Planner handoff parity.
+  - `instruct`: never steers into a running turn. It interrupts non-human turns (`interrupted: true`) and queues behind human turns, decision-delivery turns, or earlier same-doc instructions in `chat.queue` (humans jump ahead; Chopin turns stop max 3× in a row). `INTERRUPT_MS` leaves an unended stop as `pending: true` (`interrupt-pending`); instructions mark turns `Chat.Orchestrated`, survive closes/restarts, and drop only on archive.
+  - `build`: uses shared `startPlanBuild` (`apps/server/src/tasks/start-build.ts`).
+  - `index`: updates `## Documents created from this one` (auto-refreshed by `open`/`list`/`answer`/`build` only when changed).
+- **Limits:** Pre-054 documents lack `createdFrom`; `list`, `decisions`, `instruct`, `build`, and `index` cover up to 200 created documents. See [Creating documents](docs/hosted-agent.md#creating-documents) and [Orchestrate created documents](docs/mcp-tools.md#orchestrate-created-documents-with-orchestrate).
 
 ## Research requests and child documents
 
-Conversation research offers are distinct from research requests. With
-`CONVERSATION_PLAN=on`, decision and research classifiers process saved messages
-independently. The research offer's original source and execution identity never
-change when its Chat placement moves. Human brief edits are shared CRDT patches;
-Start seals the latest server-accepted brief and persists its delivery intent
-before publication. See [Research offers from Chat](docs/conversation-research.md).
-
-Typing `/research` starts one parent-scoped durable request from the exact brief.
-A pending request is an inline card, not a channel: it has no URL, sidebar row,
-Conversation, or Decisions. Failure, cancellation, and explicit retry preserve
-the request identity; observational reads must not restart terminal work.
-
-Successful reconciliation validates the complete report and atomically creates
-an initialized ordinary child channel plus the request link. Publication must be
-idempotent and persistence must precede the ready card or nested navigation row.
-A child owns ordinary document and Decisions state. It has no Chat: its root's
-Chat and Planner reach it through the child tools, and a root message carries the
-open child as `focus`. Startup clears any conversation a child stored earlier,
-except one its decision records still cite, which is kept and logged but never
-served. V1 does not offer child research, Background Work, implementation/tasks,
-or grandchildren.
-
-The server retains `research_workspaces`, turns, messages, and historical chat
-references as staging and compatibility internals. Do not present them as a
-standalone report, thread, navigation child, or confirmation flow.
+- **Offers vs. requests:** Under `CONVERSATION_PLAN=on`, decision and research classifiers run independently. A research offer keeps its original source and execution identity when moved in Chat; human brief edits are CRDT patches, and Start seals the brief and persists delivery intent before publication (see [Research offers from Chat](docs/chat.md#research-offers-from-chat)).
+- **`/research` lifecycle:** Starts one parent-scoped durable request from the exact brief as an inline card (not a channel—no URL, sidebar row, Chat, or Decisions). Failure, cancellation, and retry keep request identity; observational reads must never restart terminal work.
+- **Child publication:** Reconciliation validates the report and atomically creates an initialized child channel plus request link (idempotent, commit before ready card or sidebar row). Children have Document and Decisions but no Chat (reached through root Chat + child tools + `focus`). Startup clears legacy child chats unless still cited by decision records (kept and logged, never served). V1 has no child research, Background Work, builds, or grandchildren. Retain `research_workspaces`, turns, messages, and legacy chat refs as staging internals only.
 
 ## Implementation graphs
 
-The hosted Planner's graph tools remain technically available in any channel
-after plan readiness checks pass. That does not make child implementation a
-supported product workflow: the child surface exposes no tasks or implementation
-destination. The ordinary MCP read path exposes graphs for MCP-created documents. A browser
-plan can approve and dispatch a graph through the owner-paired ACP connector;
-its run-scoped bridge exposes the document and lifecycle reporting tools. The
-Planner cannot approve, lock, or start a graph. See docs/local-launcher.md.
-
-Open or reopened decisions never block a build. **Build plan**, **Build** and
-**Retry** go ahead: the coding agent builds on its best judgment, reads each
-unanswered decision as `unapprovedDecisions` (in `read_implementation` and
-`read_rebuild`), and is told to put that list in the body of every pull request
-it opens. The decisions stay open and answerable once the active build releases
-its lock; building never answers or closes one.
-
-A person's press is the approval. **Build plan** approves and starts the
-drafted graph. Once a build has delivered, with or without `LIVE_BUILD`, a
-rebuild appends its tasks as an approved, completed graph version from the
-coding agent's report, with no separate review: without `LIVE_BUILD` that
-approval is the person pressing **Build** (or **Retry**) on the changes, which
-the server refuses while accepted comments await plan changes or required
-investigations are open, but never for an open decision; under
-`LIVE_BUILD` it is the Build plan press that made the document live.
-
-An approved graph binds one plan revision, graph version, and graph revision.
-`start_implementation` atomically claims those values and locks the graph. Task,
-pull-request, blocker, revision, and verification transitions persist before
-publication. Active implementation prevents plan and decision mutations that
-would invalidate the claim.
-
-The run claim is logical, not authorization-bound to the original coding agent.
-Any admitted repository writer who knows the run ID can submit lifecycle
-transitions. Do not describe the claimant as an exclusive security principal.
-
-Keep graph counters separate from Yjs epoch, document sequence, plan revision,
-and storage revision. See [Experimental implementation lifecycle](docs/implementation-lifecycle.md).
+- **Scope:** Graph tools remain technically callable in any channel after readiness checks, but child documents expose no Build UI. The ordinary MCP read path exposes graphs for MCP-created documents. Browser plans approve and dispatch graphs through the paired ACP connector; the Planner cannot approve, lock, or start a graph (see [Running builds on the pool](docs/implementation-lifecycle.md#running-builds-on-the-pool)).
+- **Draft/ready gate:** Plans marked draft or edited after ready block every build through `planningReadiness` (`apps/server/src/tasks/plan-graphs.ts`, state types in `plan-state.ts`), rechecked inside the locked commit step of `queueBuild` and `queueRebuild` (`apps/server/src/tasks/builds.ts`)—put any new build gate there, never only in pre-commit callers. A plan never marked builds as before. Conversely, `applyPlanState` refuses `draft` (`building`) while any build or rebuild is queued, starting, or running (see [Draft or ready to build](docs/implementation-lifecycle.md#draft-or-ready-to-build)).
+- **Open decisions and model choice:** Open or reopened decisions never block builds (`unapprovedDecisions` in `read_implementation` and `read_rebuild` passes to the agent to document in PRs). Building never answers or closes a decision; open decisions remain answerable after the active build releases its lock. Builds inherit the document's Chat `modelChoice` and apply it through ACP `session/set_config_option` (`apps/connector/src/build-model.ts`), falling back to the agent default when unsupported.
+- **Approval and rebuilds:** Clicking **Build plan** approves and starts the drafted graph. Rebuilds append completed graph versions without separate review (approved by **Build**/**Retry**).
+- **Machine build queue (`Connections` in `apps/server/src/experiments/connections.ts` and `PoolQueue` in `pool-queue.ts`):** Every build waits in Chopin's single line (`PoolQueue`), served in `fairOrder` (`experiments/fair-share.ts`) in turn by person (longest-since-served first through `Turns`, each person's oldest first), under optional operator caps (`POOL_RUNS_PER_USER` across the pool, unset = no cap). After admission to a pool machine, concurrency follows `chopin-connector-builds` (default 1); returning an unclaimed slot undoes its turn and puts the build back in the line at its place. Allocate slots only through `take` or `hold`, never directly. Every admission to a machine runs under its lock (`Connections.admitting`). Restarts block run starts (`recovering` / `restoring`) until `channels.building()` restores earlier waiting builds; release slots through `release(document, machineId)` under the document lock.
+- **Claiming and counters:** `start_implementation` atomically locks `(planRevision, graphVersion, graphRevision)`. Transitions persist before publication, and active builds lock plan/decision mutations. Run claims are logical (any admitted writer with `runId` can report)—do not treat the claimant as an exclusive security principal. Keep graph counters separate from Yjs epoch, document sequence, plan revision, and storage revision (see [Experimental implementation lifecycle](docs/implementation-lifecycle.md)).
 
 ## Editor invariants
 
 ### Tables
 
-- The first row is always the header row. A table has no independent header flag.
-- Import normalizes merged cells into the rectangular subset supported by the
-  editor. Export remains valid even if Lexical temporarily exposes a span.
-- Tables are limited to 100 rows and 20 columns in the shared dialect.
-- Empty paragraphs in cells render as the visible placeholder, so a new cell is
-  immediately editable.
-- Row and column rails use viewport-fixed overlays outside the editor's clipped
-  container. Keep the overlay tree pointer-transparent except for controls.
-- A move through a merged span may normalize to the original rectangle and is a
-  valid no-op, not a failed operation.
+- The first row is always the header row (no independent header flag).
+- Import normalizes merged cells into the supported rectangular subset; export stays valid even if Lexical exposes a span. Limit: 100 rows × 20 columns.
+- Empty cell paragraphs render as visible placeholders so new cells are immediately editable.
+- Row/column rails use viewport-fixed overlays outside the clipped editor container (pointer-transparent except controls). Moves through merged spans may normalize to a valid no-op.
 
 ### Code and diff blocks
 
-- Code in a named language is coloured on Lexical's canonical code node itself,
-  with CSS Custom Highlights (`widgets/code-paint-plugin.tsx`): ranges over its
-  own text, never DOM written into Lexical. Diff previews are derived React views
-  beside the canonical node. Do not mount a second editor or write highlighted
-  DOM into Lexical.
-- An unnamed fence is plain text. Never guess a language from content.
-- Invalid `patch` content temporarily falls back to plain code rendering without
-  changing the stored language. Repairing the text restores the diff view.
-- A diff preview is non-editable derived UI. The current Enter handler requires a
-  Lexical range selection inside the canonical code block; do not assume a key
-  event focused only on the preview will return to the source.
-- Enter in a code block is always a line break. Escape, Mod+Enter and the arrows
-  at its end leave it (`widgets/code-keys.tsx`); a paste into it is inserted as
-  raw text, because Lexical's own paste makes each line a paragraph.
-- Wrap lines is the word `wrap` in the fence's info string (`` ```ts wrap ``), outside any
-  quoted value; `codeWraps` and `withCodeWrap` in the dialect read and write it. A fence
-  without it is never rewritten. Full width is channel metadata (`channels.full_width`),
-  set through `PATCH /api/channels/:id` and announced with `session:channel`, not
-  document content: it has no Yjs history and is not undone by the editor.
+- Named languages highlight directly on Lexical's canonical code node through CSS Custom Highlights (`packages/editor/src/widgets/code-paint-plugin.tsx`), never writing highlighted DOM into Lexical or mounting a second editor. Diff previews are derived non-editable React views beside the node.
+- The paint walks the document only as it starts and once as each grammar arrives; after an update it paints only the code blocks Lexical marked dirty and those whose element or text nodes changed (Lexical draws a block's element again without marking it, as a remounted editable does), and walks again when `trustsMarks` finds the update's marks don't cover what it changed (`setEditorState`, `setRootElement`), or once when a grammar that failed to load is due to be asked for again (a second after its first failure, four after its second, never after its third).
+- Register colour ranges only for code blocks within a screen of the reader (`watchNearness` in `packages/editor/src/widgets/near-viewport.ts`): Chromium re-checks every registered highlight range after any DOM change, so registering a long document's every block made each keystroke pay for colours off screen (`e2e/code-paint-near.e2e.ts`).
+- Unnamed fences are plain text (never guess language). Invalid `patch` falls back to plain code until repaired.
+- Enter in a code block inserts a line break; Escape, Mod+Enter, and end arrows exit (`packages/editor/src/widgets/code-keys.tsx`); paste inserts raw text. Enter on a diff preview requires a Lexical selection in the canonical node.
+- Code wraps; plain text keeps its layout. Wrap lines, on by default, turns wrapping off for one code or diff block with the bare word `nowrap` in the fence info string (`codeScrolls` / `withCodeScroll` in dialect; untouched if absent). The retired word `wrap` means nothing; a block keeps it until Wrap lines is pressed on it, when `withCodeScroll` drops it. A fence named as plain text never wraps and offers no Wrap lines. Full width is channel metadata (`channels.full_width` through `PATCH /api/channels/:id` and `session:channel`), outside Yjs history.
+
+### Work per update
+
+- Every keystroke is an editor update, so update listeners must cost what the update changed, not the document's length. Plugins that draw something per node of a kind (previews, callout headings, tab strips, columns, tables) keep their list with `registerNodeList` / `useNodeList` (`packages/editor/src/node-list.ts`), which re-reads only the nodes an update marked and keeps unchanged values as the same objects; never walk the whole document in an update listener.
+- A pick reads only its node's own fields (including its parent pointer, which a move rewrites) and its subtree; read anything else (the selection, a sibling) separately, as callouts read the caret.
+- `trustsMarks` (`packages/editor/src/trusts-marks.ts`) checks each update marked every node it changed; a state put back with `setEditorState` is read whole. `node-list.test.ts` holds each list to a whole walk over random edits, undo and redo.
+- Memoize the views drawn for those nodes on the list's values and their elements (`useElements`: Lexical draws a block anew, value unchanged, when it reconciles everything again, as when the root element is put back), and keep callbacks passed to them and through `widgetsPlugin` stable; `e2e/typing-work.e2e.ts` counts what a keystroke renders.
 
 ### Change marks and presence
 
-- Planner changes broadcast only after the Yjs update that created their target
-  nodes.
-- Added and moved marks attach to live block elements. Removed marks use a gap
-  between surviving blocks; no empty tombstone node is inserted into the
-  document.
-- A Planner cursor and a change mark are separate. The cursor points after the
-  final changed block even if that block is outside the current viewport.
-- Change marks are broadcast decoration, not durable server history. A client
-  retains at most 50 unseen marks until they enter the viewport, the editor is
-  cleared, or the epoch changes.
-- Refresh Awareness with `setLocalState`, not only a field mutation, when the
-  visible user profile changes after connection.
+- Broadcast Planner change marks only after the Yjs update creating their nodes. Attach added/moved marks to live blocks and removed marks to surviving gaps (no empty tombstones).
+- Planner cursors and change marks are separate (cursors point after the final changed block even offscreen). Marks are ephemeral broadcast decoration (max 50 unseen per client until visible, cleared, or epoch change).
+- Refresh Awareness with `setLocalState` (not only field mutation) when a user's visible profile changes after connect.
 
 ### Related prose
 
-Hover highlights every related block. Click scrolls to the first related block
-and pins the set briefly. Only one pin may exist, and clearing a pin must remove
-the exact highlight object that created it. CSS Highlights are shared by name,
-so merge ranges from all mounted editors before replacing a registry entry.
+Hover highlights all related blocks; click scrolls to the first and pins briefly. Only one pin may exist, and clearing must remove its exact highlight object. Merge ranges from all mounted editors before updating shared CSS Highlight entries.
 
 ## Failure traps
 
 ### Collaboration
 
-- A Lexical node present in the dialect but missing from server collaboration
-  registration can throw inside a Lexical listener and silently stop sync.
-  Current `registry.test.ts` coverage is narrower than an all-node headless
-  Lexical/Yjs round trip; add that regression coverage when extending the
-  registry.
-- Lexical may report listener failures without throwing from the transaction.
-  Capture editor errors explicitly when correctness depends on detecting them.
-- Open the document on provider connection, not only editor mount. Otherwise a
-  late initial socket connection never requests state.
-- A draft edit must not leave the queue until its acknowledgement. Dropping it
-  after `send()` loses edits on disconnect.
-- Rebuilds and reconnects must replay unacknowledged updates only when the epoch
-  is still compatible.
-- Shutdown closes every socket with 1012 (`OpenSockets.stopForRestart()`) before
-  `server.stop(true)`, whose own 1001 reads as a loss. The browser takes 1012 as a
-  quiet restart and a probe's 4xx as a refusal only with `x-chopin-refusal: 1`
-  (or a 401); answer any new refusal of `/ws` or `/ws/sidebar` through
-  `refused()` so a proxy's 4xx cannot be mistaken for it. A request waiting when
-  the 1012 arrives rejects as `WireLost` with `restarting` set; only a caller whose
-  request carries its own identity, as `chat:send` does, may send it again quietly.
-  For `RESTART_QUIET_MS` after a 1012 `Wire` raises no `onOutage`, so the page's one
-  offline bar stays away (it waits ten seconds more, `OFFLINE_BAR_GRACE`, as Slack's does,
-  and the Planner's machine is never drawn in Chat), and every other surface that speaks of a lost connection
-  waits `useConnectionNotice(lost, wire.restarting)`; a new one must honour both. What the
-  page draws holds through that quiet too (`readsConnected` for Build plan and the editors'
-  controls, `quietRestart` for Chat's hint and composer): a control that comes and goes with the
-  connection must not change for a restart, and `e2e/handover.e2e.ts` samples them.
-- The cut has a fixed order (`apps/server/src/handover/cut.ts`, held by its test): readiness
-  off for the whole unready window while everything is still served, then the listener stops,
-  in-flight requests finish, edits stop and commit, link state is persisted, the lease is
-  released, and only then do clients hear `session:restarting` and lose their sockets. A
-  process answers nothing after it releases the lease, and refuses nothing it was routed.
-  Before SIGTERM's cut it keeps serving and starts no new Planner turn. Do not move a step
-  across the release or the listener stop, and do not make readiness depend on a query.
-  `Chat.close` waits for every send already admitted before it marks the Chat closed, so a
-  message being saved at the cut is saved and answered; a `chat:send` that reaches a closed Chat
-  of a stopping process (`holdStarts`) is answered with nothing, never "chat is closed", because
-  its browser sends it again to the next process and must not show it as one that could not be
-  sent.
-- Room opening and closing share the document lifecycle lock. Opening waits for
-  an active close; eviction forgets the room only after runtime shutdown and
-  persistence complete. Preserve that ordering.
-- Sidecar restoration currently drops an invalid optional implementation graph
-  instead of rejecting the whole sidecar. Do not generalize that fail-open
-  behavior to other durable fields.
+- Every Lexical node in the dialect must register in server collaboration; missing nodes throw silently inside Lexical listeners. Extend `registry.test.ts` with round-trip coverage when adding nodes.
+- Lexical may report listener errors without throwing from transactions—capture editor errors explicitly.
+- Open the document on provider connection, not only editor mount, so late initial connections request state.
+- **Early document open:** A page loaded at a document's address opens the room's `Wire` and sends `plan:open` before the room mounts (`apps/web/src/early-room.ts`). The `Wire` holds every frame until `RoomWorkspace`'s last effect calls `release()`, and holds the reply and everything after it until the provider calls `takeOpen().done()`, or `again()` when the reply is the whole document of another epoch than the kept copy it is showing, which offers that reply to the editor rebuilt for it (call `again()` before the rebuild, or the rebuilt editor asks a second time and the held frames stay held). A provider that takes an early open starts from its `copy`, the one whose state vector the open sent, never from its own cache's. A listener for what the open sends (Chat's history, comments, cards) must subscribe in the commit that first sets `wire`, or it misses those frames on this path (`e2e/early-room.e2e.ts`).
+- Keep draft edits queued until acknowledged; replay unacknowledged updates on reconnect/rebuild only if the epoch matches.
+- **One send window for every edit (`packages/editor/src/provider.ts`):** Typed edits, the outbox replayed after an open, and resent copies share one window: what may still wait in the server's intake, every copy counted, stays within `WINDOW_FRAMES` (64) frames and `WINDOW_BYTES` (4 MiB) (`#room`). That keeps an editor pasting through a slow save below the server's intake limit (`INTAKE_FRAMES` 256, `INTAKE_BYTES` 16 MiB, then `4429`). An edit that doesn't fit waits at the end of the queue in the order it was made. Nothing goes on a connection (`Transport.generation`) until its open has replayed the outbox, an open sends the outbox in the order the edits were made (a merged entry is as old as its first part), and an edit the server refused outright stops the queue until the next open, so the server never gets an edit before the ones it builds on. Past 64 MiB unsaved (`PAUSE_BYTES`), the provider reports `paused` and the editor takes no input, with `SavingPausedNotice` saying why, until less than 48 MiB (`RESUME_BYTES`) is unsaved; nothing typed is dropped. `registerSaveLimits` (`packages/editor/src/save-limits.ts`) locks the editor the moment it pauses, before React renders. `registerSync` hands each local Lexical update to Yjs only if its update stays within `MAX_UPDATE_BYTES`, at most: each node written anew (new, or moved, as the binding rewrites it) with all beneath it, as its JSON plus `NODE_BYTES`; the text a changed text node inserts; changed properties in full; and what it deletes: the Yjs items a removed node holds, or that hold the letters a text node loses, at `DELETED_BYTES` (20) each, or, when that could be too much, as Yjs encodes their runs; otherwise the editor goes back to its previous state before Yjs has it, and `PasteTooLargeNotice` says so. The load run's editor (`scripts/deploy-under-load/client.ts`) mirrors the window, not the pause.
+- The browser keeps each opened document (`apps/web/src/document-cache.ts`) only while the provider is synced with an empty outbox, so a kept copy never holds an unacknowledged edit. Apply a kept copy under the provider's origin before the first open (any other origin sends it back whole as an edit), and never to a document of another epoch.
+- **Restart quietness:** Shutdown closes sockets with `1012` (`OpenSockets.stopForRestart()`) before `server.stop(true)` (`1001`). Route `/ws` and `/ws/sidebar` 4xx refusals through `refused()` (`x-chopin-refusal: 1`) so proxy 4xx responses are not mistaken for app refusals. `1012` rejects waiting requests with `WireLost` (`restarting: true`); only idempotent callers (like `chat:send`) retry quietly. For `RESTART_QUIET_MS` after a `1012`, `Wire` raises no `onOutage`; the offline bar then waits `OFFLINE_BAR_GRACE` more. The Planner's machine is never drawn in Chat. Every new surface that reports a lost connection must honor both `RESTART_QUIET_MS` and `useConnectionNotice(lost, wire.restarting)`, and controls that depend on connection state (`readsConnected`, `quietRestart`) must not change because of a restart (`e2e/handover.e2e.ts`).
+- **Fixed shutdown cut (`apps/server/src/handover/cut.ts`):** Before SIGTERM's cut, the server keeps serving and starts no new Planner turn. At the cut, keep this exact order: readiness off for the full unready window while serving → stop listener → finish in-flight requests → stop and commit edits → persist link holds → release writer lease → send `session:restarting` and close sockets. Never answer after lease release, refuse routed work before release, move steps across listener stop or lease release, or make readiness query PostgreSQL.
+- **Turn handover at the cut:** Remote `turn-handover` turns finish active writes (never stopped half way), drop subsequent frames unanswered, and write the checkpoint into `planner_link_holds` before lease release (`Chat.handTurnOver`, `RemoteSession.handOver`). If the checkpoint write fails, the process ends the turn itself and aborts the client. The next process takes the turn out of the hold row before showing the hold, holds Chat busy (`Chat.restore`), answers the client's `resume` only then, and applies frames after the cursor once. A turn the client resumed before this process's harness took it is handed on as it came (`Chat.taking`, `RemoteSession.handOnAdopted`).
+- **Link shutdown and non-handed turns:** After `PlannerAttachments.shutdown` starts (which `freeze` also runs first), links stop periodic access checks, and any check already under way only fails—never refusing the client—so the next process decides. Any non-handed turn is cut; a cut human message re-queues once (`requeueCut`: retry if read-only `READ_TOOLS`, Atomic session continuation if writes ran, else Retry). `Chat.restore` records that a restart interrupted any reply it ends part way. `Chat.close` drains admitted sends; sends hitting a stopping closed Chat (`holdStarts`) return nothing (never "chat is closed") so the browser retries on the successor.
+- An update still pending when an editor's root element is taken away or put back (`setRootElement`) is committed with no dirty marks, so `@lexical/yjs` never sends it: the editor shows it and the shared document never gets it. Never let a live collaborative editor's root come and go: give every lazy component inside a workspace a `<Suspense>` of its own, or its first load suspends the boundary above the editor, hides it and puts its root back (`e2e/research-child-surface.e2e.ts`, a child that fails to load).
+- Room open/close share the document lifecycle lock (open waits for close; eviction removes the room only after shutdown and persistence finish).
+- **Opening before the Chat is read:** When a document stores Chat in `chat_entries`, `Service.open` answers `plan:open` as soon as the document restores and loads `chat_entries` in parallel (`capture()` refuses while `plan.transcriptPending` is set so nothing saves early). The browser stays editable during this window: incoming frames queue in arrival order (`inTurn`, max `INTAKE_FRAMES` before closing with `4429`) and wait for the full room (`admitFrame`), rechecking state without awaiting between checks (`letIn`). Typing and cursor presence frames are dropped while opening. If opening fails after answering, the socket closes (`1011`) and any in-flight answer is rejected (`answerOpen`).
+- **A tab that overflows the intake waits (`apps/server/src/socket/overflowed.ts`):** After the intake closes a socket with `4429`, its tab is answered `503` with `Retry-After` until 60 s after its last overflow. A tab here is the person, the sign-in, the document, the page's `build`, and, from pages that send it, the page load (`page`). At most 8 tabs a person and 10,000 in all are kept. A page's connection retries a `503` with backoff, keeps its unsent edits, and shows **Reconnecting**; nothing is refused or reloaded. A reloaded page sends a new `page`, so it connects at once.
+- **One loader for stored documents:** Anything outside `apps/server/src/storage/` reads a stored document through `Service.loadStored`, which takes the transcript from its rows where they are current (`transcript-rows.test.ts` fails otherwise). A raw `collaboration.load` gives a sidecar without its Chat there.
+- Sidecar restoration drops an invalid optional implementation graph fail-open—do not generalize that to other durable fields.
 
 ### Harness and Planner
 
-- Chat consumes `HarnessAgent.stream()` as AI SDK `TextStreamPart`s; `translate()`
-  in `apps/server/src/chat/service.ts` projects each part. A `tool-call` naming a
-  tool outside the Planner's active tool set aborts the turn and logs a boundary
-  failure rather than trusting adapter-internal filtering alone.
-- Permission and approval refusals arrive as `tool-output-denied` or
-  `tool-approval-request` stream parts, not a separately shaped event; render the
-  refusal from that part rather than a guessed top-level field.
-- The Copilot SDK adapter (`apps/server/src/harness/copilot-sdk/adapter.ts`) still
-  reads raw Copilot SDK events and keeps its own live tool check against session
-  metadata. Treat that as adapter-internal behavior, not a property every harness
-  in `HARNESS` shares.
-- A host tool's return value is what its model reads: the Copilot SDK, Atomic and an
-  attached client show it as is, or as one line of JSON for an object, and `HarnessAgent`
-  applies a tool's `toModelOutput` only when a turn ends. `read_plan` and `read_child`
-  return their structured view, and each real harness in `harnesses.ts` is wrapped by
-  `withModelOutput` so its model reads them as text of at most `READ_BYTES` bytes, paged
-  with `next:`; Atomic's MCP adapter silently drops the middle of text over 20 KiB. A new
-  `HARNESS` must be wrapped too.
-- The GitHub MCP tools reached through `apps/server/src/harness/github-tools.ts`
-  come from a remote server that can change its offered tool count. Diagnose by
-  required names and denied capabilities, not literal counts.
-- `HARNESS_AUTH` values that fall back to a host-logged-in subscription (for
-  example `auto`) are refused at startup unless the server binds only to a
-  loopback interface, so an operator's own subscription is never lent to every
-  admitted writer on a public deployment.
-- `AGENT=off` prevents hosted agent turns but does not disable local MCP and
-  does not currently remove every Planner label from the UI.
-- A success callback for persisted sidecar work is not optional. Calling it
-  after persistence prevents durable transcript state from being dropped.
+- `translate()` (`apps/server/src/chat/service.ts`) projects `HarnessAgent.stream()` `TextStreamPart`s; any `tool-call` outside the active tool set aborts the turn and logs a boundary failure.
+- Render permission/approval denials from `tool-output-denied` / `tool-approval-request` stream parts rather than guessed top-level fields.
+- Copilot SDK raw-event checks (`apps/server/src/harness/copilot-sdk/adapter.ts`) are adapter-internal, not guaranteed across every `HARNESS`.
+- Wrap every real `HARNESS` in `harnesses.ts` with `withModelOutput` (`toModelOutput` only runs at turn end in `HarnessAgent`) so `read_plan`, `read_child`, and `orchestrate read` paginate at `READ_BYTES` with `next:` (Atomic's MCP adapter silently truncates text over 20 KiB).
+- Remote GitHub MCP tool counts (`apps/server/src/harness/github-tools.ts`) vary—diagnose by required names and denied capabilities, not counts.
+- `HARNESS_AUTH` modes falling back to host logins (for example, `auto`) are refused at startup unless bound to loopback.
+- `AGENT=off` disables hosted Planner turns but keeps `/mcp` enabled and leaves some Planner labels in the UI.
+- Always invoke persistence success callbacks after durable commits so transcript state is not dropped.
+- Remote clients may stream host tool input under the model's ID and call it under another (`#streamed` in `apps/server/src/harness/remote/link.ts` reconciles them). Stops let active `edit_plan`/`edit_child` writes settle (`editSignal` in `apps/server/src/agent/document-ops.ts`), and `cutOff` explains unfinished calls.
 
 ### Browser and editor
 
-- Keep one React owner for derived code or diff previews. Mounting a second owner
-  over the same node causes race-driven cleanup and remounting.
-- While a pane edge is dragged, `apps/web/src/pane-drag-skip.ts` leaves the document's
-  far tables and code blocks and Chat's far rows out of layout (`content-visibility: auto`
-  on blocks marked `data-drag-skip`, only while the page carries `data-pane-dragging`).
-  A geometry read inside such a block lays it out again for the read, so code that
-  measures on every resize step must not reach into far blocks. Mark only blocks far
-  from the window: with every block marked, the browser stopped anchoring the reader's
-  scroll position. A Playwright trace snapshot reads every element and can take seconds
-  on a page in that state, so the browser tests that drag long documents run with
-  `trace: "off"`.
-- Reach `localStorage` and `sessionStorage` only through `@chopin/editor/browser-storage`
-  (`safeLocalStorage`, `safeSessionStorage`); `scripts/check-storage.ts` in `bun run ci`
-  refuses any other use but `index.html`'s guarded theme script. A browser that blocks site
-  data throws from the getter itself, a full store from a write and a damaged one from every
-  call, and one unguarded read kept the page from rendering. A write the browser refuses holds
-  for the page, and nothing tells the person. lib0, which Yjs loads, reads storage as it loads;
-  `patches/lib0@<version>.patch` guards that read, and the same check fails once lib0 moves
-  past the patched version, which Bun would otherwise drop without a word.
-- Native `<select>` option values must remain globally unique, including the
-  empty sentinel.
-- Add both MDXEditor's selected-cell class and Lexical's selected-cell theme
-  class when replacing table theme styles.
-- Tailwind transform utilities can overwrite each other on fixed overlays. Use
-  explicit transforms when two axes must compose.
-- Geometry and scroll APIs are browser-owned behavior. Test them in Playwright,
-  not a synthetic DOM.
-- When route state changes rapidly, derive asynchronous results from stable
-  request identity and ignore stale responses.
+- Keep one React owner per derived code/diff preview node to avoid mount/cleanup races.
+- Chat's message rows are always `content-visibility: auto` (`apps/web/src/chat/overlay-scrollbar.css`), so a row far from the pane is neither laid out nor painted until the reader comes near it. Its containment clips the row's paint and pointer hits to its box plus `overflow-clip-margin`, which must be a plain length (Chromium drops a `calc()` there and leaves no margin): keep what a row draws past its box (shade, toolbar) inside that margin, and portal menus and pickers. A trace snapshot lays far rows out again, so keep `trace: "off"` on E2E tests that time a long Chat.
+- During pane drag (`apps/web/src/pane-drag-skip.ts`), the document's far tables and code blocks and Chat's far rows that are not messages get `data-drag-skip` (`content-visibility: auto` at the height they had, while `data-pane-dragging` is set); Chat's message rows need no mark, being always `content-visibility: auto` with their remembered height. Never read geometry inside far blocks on resize steps, never mark near blocks (breaks scroll anchoring), and keep `trace: "off"` on long-document drag E2E tests.
+- **Do not apply `content-visibility: auto` to far document blocks during initial open:** Trying it (#1109) saved ~100 ms on a 235k-character plan, but estimated heights and lifting containment broke section-anchor jumps, stranded comment margin chips, cancelled active smooth scrolls, prevented margin collapse through lists/blockquotes, and caused visible jumps when tall viewports or zero-height decision cards exposed skipped blocks on the first screen. Keep `data-drag-skip` strictly for pane drag.
+- Chat renders a message's row only when that message changes: `Transcript` groups through `makeGroupCache` (`apps/web/src/chat/group-cache.ts`), which hands back the previous Message and Group objects that still say the same, and `MessageGroup` and `MessageBody` are memoized. Keep every other prop they get the same object while it means the same (`useSteadyFields`, `useSteadyCallback`, `useMemo` in `chat.tsx`), or each streamed word renders every row again (`e2e/chat-long-transcript.e2e.ts` counts them).
+- Keep the document's grid ancestors (`.content-swap-stack`) sized by their own box, not their content (`grid-template-rows: minmax(0, 1fr)`): a content-sized row made every keystroke lay the whole document out again, recalculating the styles of the container-query roots inside it, worst with tables (`e2e/typing-layout.e2e.ts` counts those recalculations).
+- Access `localStorage` and `sessionStorage` solely through `@chopin/editor/browser-storage` (`safeLocalStorage`, `safeSessionStorage`), enforced by `scripts/check-storage.ts` in `bun run ci` (except `index.html`'s guarded theme script). Blocked site data throws from the getter, a full store throws from writes, and a damaged store throws from every call; a refused write holds silently for the page. Keep `patches/lib0@<version>.patch` in sync when upgrading `lib0` so Bun does not drop the patch silently.
+- Keep native `<select>` option values globally unique (including empty sentinels).
+- Include both MDXEditor's and Lexical's selected-cell classes when styling tables.
+- Use explicit CSS `transform` on fixed overlays when composing two axes (Tailwind transform utilities can overwrite each other).
+- Test geometry and scroll behavior in Playwright, not synthetic DOMs. Guard rapid route transitions with stable request IDs and discard stale responses.
+- A Chat message that streams is parsed in parts (`chat/streamed-blocks.ts`): each finished top-level block once, and only the block being written as text arrives. It is cut only where micromark reads the next block exactly as at the start of a text, which is narrower than CommonMark (after indented code it reads `7) x` as text), and not at all when a link definition or a picture makes blocks read together. A new remark plugin that reads across top-level blocks, or a parser upgrade, must keep `streamed-blocks.test.tsx` passing: it draws every prefix of generated streams both ways and compares them.
+- A document's `updatedAt` moves with every save and arrives in `session:channel` every few keystrokes; nothing shows it, and the room's, its host's and the sidebar's copies only compare it to keep the newest. Each copy keeps the newest time in a ref ahead of its state (set wherever the state is, never from it during render) and renders only when something shown changed (`onlyTimeChanged`, `onlyDocumentTimeChanged`); the room still tells the host and sidebar every frame, so an older read landing later loses to it (`e2e/save-time.e2e.ts`).
 
 ### Deployment and tests
 
-- `compose.local.yaml` publishes application and PostgreSQL ports on all host
-  interfaces. It is development-only; do not document it as a safe public
-  deployment.
-- Coolify preview variables that must remain late-bound use direct `${NAME}`
-  references. A `${NAME:-default}` can be resolved from production before the
-  preview environment is attached.
-- The deploy that overlaps two processes needs a proxy that checks `/api/health/ready`
-  actively and holds requests; `deploy/overlap` is a local reference, not a production
-  file. A stopped Compose slot's name does not resolve, so a deploy script waits for the
-  proxy to see the new slot before it stops the old one (`scripts/overlap.ts` does).
-  `scripts/deploy-under-load.ts` is the many-client version, run by hand or from the
-  `deploy under load` workflow and never as part of `bun test`; strict invisibility is switched
-  on only after it passes on the built image.
-- The Docker image expects internal port 8787. Changing `PORT` alone breaks its
-  health check and routing assumptions.
-- Bun wrapper processes can outlive a failed child. The development and E2E
-  supervisors kill process groups explicitly; production managers should run
-  the server command directly and restart after any unexpected exit.
-- Playwright reuses a server when its probe returns success. The E2E runner does
-  not currently preflight application ports 8788, 8789, and 8792, or the fake
-  GitHub MCP server's 8797, so stop developer processes on those ports before
-  running the suite.
-- Accessible-name matching is substring-based by default. Use `exact: true` when
-  controls share labels such as `Plan` and `Plan comment`.
-- Mac Playwright uses `Meta` rather than `Control` for editor shortcuts.
+- `compose.local.yaml` publishes app and PostgreSQL ports on all host interfaces—development-only, never a public deployment config.
+- Coolify preview variables that must stay late-bound use bare `${NAME}` (not `${NAME:-default}`).
+- Overlapping deploys require active `/api/health/ready` checks and request holding (`deploy/overlap` is a local reference, not production). Wait for proxy DNS discovery of the new Compose slot before stopping the old one (`scripts/overlap.ts`). Run `scripts/deploy-under-load.ts` manually or through the `deploy under load` workflow, never in `bun test`; switch on strict invisibility only after it passes on the built image.
+- The Docker image assumes internal port `8787`; changing `PORT` alone breaks health checks and routing.
+- Bun wrappers can outlive failed children; dev/E2E supervisors kill process groups explicitly, and production managers should run the server directly with restart-on-exit.
+- Stop local listeners on ports `8788`, `8789`, `8792`, and `8797` before running `bun run e2e` (Playwright reuses responding servers without preflighting those ports).
+- Playwright accessible-name matchers are substring-based; pass `exact: true` for overlapping labels (`Plan` vs `Plan comment`). On macOS, Playwright editor shortcuts use `Meta` instead of `Control`.
 
 ## Testing strategy
 
 Use the narrowest layer that exercises the behavior:
 
-- **Unit and domain tests** cover parsing, serialization, graph transitions,
-  permissions, documents, questions, comments, and pure editor logic.
-- **Provider contract tests** run the shared storage suite against memory and
-  real PostgreSQL, including process lifecycle and fencing.
-- **Browser and system integration tests** cover OAuth/session flows, repository
-  authorization, HTTP routes, WebSockets, persistence, reconnection, navigation,
-  browser layout, selection geometry, scrolling, and visual editor interaction.
-
-`bun test` has no DOM. Do not add `happy-dom` or `jsdom` to simulate layout,
-selection, scroll, `IntersectionObserver`, CSS Highlights, or browser event
-ordering. Extract pure state machines for unit coverage and use `*.e2e.ts` for
-the browser adapter.
-
-The E2E fake GitHub replaces GitHub's network responses only. OAuth state,
-session persistence, admission, repository checks, channel routes,
-WebSockets, storage, and the web application are production implementations.
-
-Prefer role and accessible-name selectors. Avoid classes, generated Lexical
-keys, and geometry-derived selectors unless geometry is the behavior under test.
+- **Unit and domain tests (`bun test`):** parsing, serialization, graph transitions, permissions, documents, questions, comments, and pure editor logic. `bun test` has no DOM—do not add `happy-dom` or `jsdom` for layout, selection, scroll, `IntersectionObserver`, CSS Highlights, or browser event ordering; extract pure state machines for unit tests and use `*.e2e.ts` for browser adapters.
+- **Provider contract tests (`bun run test:postgres`):** shared storage suite against memory and real PostgreSQL, including process lifecycle and fencing.
+- **Browser and system integration (`bun run e2e`, `bun run design:behavior`):** OAuth/session flows, repo authorization, HTTP routes, WebSockets, persistence, reconnection, navigation, layout, selection geometry, scrolling, and visual editor behavior. The E2E fake GitHub mocks network responses only—auth, sessions, storage, and UI are production code. Prefer role and accessible-name selectors over classes, generated Lexical keys, or geometry-derived selectors (unless geometry is under test).
 
 ## Coding conventions
 
@@ -1019,35 +387,40 @@ keys, and geometry-derived selectors unless geometry is the behavior under test.
 - Add comments only for non-obvious constraints or failure modes.
 - Update protocol declarations before or with both client and server behavior.
 - Keep storage mutations idempotent and persistence-before-publication.
-- Do not add compatibility paths without a concrete persisted-data or external
-  consumer requirement.
-- Use current terminology: **Planner** for the hosted agent, **coding agent** for
-  an external MCP client, **GitHub App for Chopin** for deployment identity, and
-  **room** only for the live server representation.
-- Use **document** for the authored product artifact. Use **plan** only for a
-  planning-specific workflow, a literal UI label, or an implementation name such
-  as `plan:*`, `read_plan`, and `planRevision`.
+- Do not add compatibility paths without a concrete persisted-data or external consumer requirement.
+- Terminology: **Planner** (hosted agent), **coding agent** (external MCP client), **GitHub App for Chopin** (deployment identity), **room** (live server representation only), **document** (authored product artifact; use **plan** only for planning workflows, literal UI labels, or implementation names like `plan:*`, `read_plan`, `planRevision`).
 
-Run `bun run fix` after code edits and inspect its changes. For documentation,
-run `bun run ci` and validate relative links with exact casing.
+Run `bun run fix` after code edits and inspect its changes. For documentation edits, follow [Local style](#local-style). Run `bun run ci`; its `scripts/check-docs.ts` step checks the docs against the code. It fails when a doc names a link, anchor, repository path, `bun run` script, `chopin` command or option, MCP tool, environment variable, quoted interface copy, or pinned version that the code doesn't have, and when a guide leaves out a `chopin` option, exit code, MCP tool, or environment variable that the code has. Each failure names the doc line, the code it compared with, and the fix. Add an entry to its `EXCEPTIONS` only with the reason it's true.
+
+### Local style
+
+Chopin splits writing rules by surface:
+
+- **Interface copy** (every word rendered in the web app, including the reasons in `packages/protocol/reasons.ts`): [`apps/web/DESIGN.md`](apps/web/DESIGN.md) governs.
+- **Documentation** (docs pages, READMEs, CLI help text, and PR descriptions): the [technical-documentation skill](https://github.com/bastani-inc/atomic/tree/main/packages/subagents/skills/technical-documentation) bundled with Atomic (`skill://technical-documentation`) governs, with the following Chopin rules taking precedence:
+  - **Terminology:** The terminology list under [Coding conventions](#coding-conventions) (**Planner**, **coding agent**, **GitHub App for Chopin**, **room**, and **document** rather than **plan**) overrides word-list rule W7.
+  - **Spelling:** Use American English (W8), except `cancelled`, which is Chopin's house form (W8 deferred for `cancelled` only). Mixed British forms (`colour`, `behaviour`) in prose are findings; code identifiers and CSS stay untouched.
+  - **Headings:** Use sentence case (S1 agrees with local style).
+  - **Simplified Technical English:** Write documentation in ASD-STE100 Simplified Technical English (STE) as well as the skill. When STE and the skill do not agree, use the stricter rule. STE overrides V8, so do not use contractions. Obey these STE limits:
+    - Write a maximum of 20 words in a procedure sentence and 25 words in a descriptive sentence.
+    - Give one instruction in each sentence, and write each instruction as a command.
+    - Use the active voice.
+    - Do not use phrasal verbs (`set up`, `fill in`) or contractions (`don't`, `can't`).
+    - Use one term for each concept. Do not use an -ing form as a verb.
+    - Write a maximum of six sentences in a paragraph.
+    - Design records, such as `docs/hosted-endpoints-design.md`, keep their original wording, as published changelog history does. STE applies only to the status note at their top.
+
+Copy this line into an audit report's `**Local style guide:**` field:
+
+`AGENTS.md#local-style` and `apps/web/DESIGN.md` — interface copy (including `packages/protocol/reasons.ts`) follows `apps/web/DESIGN.md`; Chopin terminology overrides W7; `cancelled` is the house form (W8 deferred for `cancelled` only); S1 agrees; ASD-STE100 STE applies on top of the skill, the stricter rule wins, and STE overrides V8 (no contractions).
 
 ## Diagnostics
 
-When a disposable Planner session is created, diagnostics report available tool
-names and the external GitHub MCP contribution. Counts vary with SDK and remote
-MCP versions. A healthy boundary includes Chopin's document tools (currently
-plan-named), `create_document`, `orchestrate`, child document tools, repository tools, and allowed pull-request
-tools, and excludes ambient capabilities such as `bash`, filesystem access, URL
-fetch, host Git, issues, and unrestricted search. The exception is an `atomic`
-Planner session, which deliberately adds Atomic's builtins and coding tools but
-withholds `intercom` from its turns (a Chat thread's adds `tell_chat_planner`); its
-summary and research worker sessions must still show only their own tools.
-
-Treat a missing required tool or an unexpected ambient tool as a security or
-configuration failure even when the overall count looks plausible.
+When a disposable Planner session starts, diagnostics report available tool names and GitHub MCP tools (counts vary with SDK and remote MCP versions). A healthy `copilot-sdk` boundary includes Chopin's document tools, `create_document`, `orchestrate`, child document tools, repository tools, and allowed PR tools, while excluding ambient capabilities (`bash`, host filesystem, URL fetch, host Git, issues, unrestricted search). Under `HARNESS=atomic`, Planner turns allow `FULL_PLANNER_TOOLS` (read/find/search/web/ask/codemode + `tell_chat_planner` in threads + operator `chopin.plannerTools`) and block `bash`, `edit`, `write`, `kill`, `subagent`, `todo`, and `intercom`, while summary and research workers stay strictly isolated. Treat a missing required tool or an unexpected ambient tool as a security or configuration failure even when total counts look plausible.
 
 ## Environment-specific guides
 
 - [exe.dev remote development](docs/exe-dev.md)
 - [PR preview testing](docs/preview-testing.md)
 - [Local coding-agent MCP](docs/local-agent-mcp.md)
+- [Chopin MCP tool reference](docs/mcp-tools.md)

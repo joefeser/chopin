@@ -3,6 +3,10 @@ import { createJustBashNetworkSandboxSession } from "@ai-sdk/sandbox-just-bash";
 import { registerCredential } from "../harness/harnesses";
 import { registerRemotePlanner } from "../harness/remote/registry";
 
+import type { Payer } from "../ai/payer";
+import type { WorkerKind } from "../harness/remote/registry";
+import type { JobExecutionCredential } from "./registry";
+
 export type WorkerSandbox = Awaited<ReturnType<typeof createJustBashNetworkSandboxSession>>;
 type Destroyable = { destroy(): PromiseLike<void> };
 
@@ -18,6 +22,16 @@ export type WorkerSession<Session> = { session: Session; close(): Promise<void> 
  */
 export function workerModel(configured: string): string {
 	return configured || "attached-client";
+}
+
+/**
+ * The model a worker asks its session for: the one its payer's own accounts run (`model` on its
+ * credential), where it runs on a person's accounts, else `configured`.
+ */
+export function runModel(credential: JobExecutionCredential, configured: string): string {
+	return credential.kind === "active-planner" && credential.model
+		? credential.model(configured)
+		: configured;
 }
 
 async function openAbortable<T extends Destroyable>(
@@ -48,15 +62,25 @@ export async function openWorkerSession<Session extends Destroyable>(
 		maxAiCredits: number;
 		aborted: Promise<never>;
 		openSandbox?: () => Promise<WorkerSandbox>;
+		/**
+		 * Who asked for the work, whose AI accounts its models run on under `HARNESS=remote`. A worker
+		 * nobody asked for runs no model there.
+		 */
+		payer?: Payer;
+		/** The worker's job, named in the log of the session it runs in. */
+		job?: WorkerKind;
 	},
 ): Promise<WorkerSession<Session>> {
 	let openSandbox = options.openSandbox ?? (() => createJustBashNetworkSandboxSession());
 	let sandbox = await openAbortable(openSandbox(), options.aborted);
 	let sessionId = crypto.randomUUID();
 	let release = registerCredential(sessionId, options.token, options.maxAiCredits);
+	let payer = options.payer;
 	let unregister = registerRemotePlanner(sessionId, {
 		channelId: options.channelId,
 		isolated: true,
+		kind: options.job ? `worker:${options.job}` : "worker",
+		...(payer ? { payer: () => payer } : {}),
 	});
 	let session: Session | undefined;
 	let close = async () => {

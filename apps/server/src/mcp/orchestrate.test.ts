@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { Admission } from "../auth/admission";
 import { Machines } from "../auth/machines";
 import { Sessions } from "../auth/session";
-import { Connections } from "../experiments/connections";
+import { Connections, POOL_OWNER } from "../experiments/connections";
 import { GitHubError } from "../github/client";
 import { handler } from "../mcp";
 import * as edit from "../plan/edit";
@@ -15,9 +15,12 @@ import { implementationGraphs } from "../tasks/plan-graphs";
 import { createBuildStarter } from "../tasks/start-build";
 import { openPlan } from "../testing/plan";
 import { hosted } from "./hosted";
+import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { INDEX_HEADING } from "../agent/orchestrate-index";
+import { reading } from "../document-reading.test-fixtures";
 
 import type { HostedAuth } from "../auth/routes";
+import type { Connection } from "../experiments/connections";
 import type {
 	GitHub,
 	GitHubTokenGrant,
@@ -85,6 +88,9 @@ class FakeGitHub implements GitHub {
 		return { id: `U_${token}`, login: token, avatarUrl: "https://github.test/avatar" };
 	}
 	async organizationMembership() {
+		return undefined;
+	}
+	async teamMembership() {
 		return undefined;
 	}
 	async repositories(): Promise<RepositoryPage> {
@@ -156,29 +162,23 @@ describe("MCP orchestrate tool end-to-end", () => {
 			storage,
 			github,
 			sessions: new Sessions(storage, true, clock),
-			machines: new Machines(storage, clock, { origin: config.origin, clientId: config.clientId }),
+			machines: new Machines(storage, clock, {}),
 			admission: new Admission(config, github, () => clock().getTime()),
 			clock,
-			pairings: {},
 		};
 
 		let connections = new Connections();
-		connections.open(
-			{
-				id: "M_alice",
-				owner: "U_alice",
-				login: "alice",
-				autoRun: false,
-				protocol: 8,
-			},
-			"Alice laptop",
-			[{
-				repositoryId: source.repositoryId,
-				repository: `${source.repositoryOwner}/${source.repositoryName}`,
-				branch: "main",
-				commit: HEAD,
-			}],
-		);
+		/** The pool's line, as `takers` gives it: builds wait there for a pool machine. */
+		let pool: Connection = {
+			id: POOL_CHOICE,
+			owner: POOL_OWNER,
+			login: "Chopin pool",
+			machineId: POOL_CHOICE,
+			label: "Chopin pool",
+			checkouts: [],
+			anyRepository: true,
+			about: { guests: true },
+		};
 
 		let openDocPlan = async <T>(
 			id: string,
@@ -215,25 +215,49 @@ describe("MCP orchestrate tool end-to-end", () => {
 			withPlan: openDocPlan,
 			connections,
 			connector,
+			takers: async () => [pool],
+			// The App reads the repository's head.
+			sourceFor: async () => ({
+				repositoryId: source.repositoryId,
+				repository: `${source.repositoryOwner}/${source.repositoryName}`,
+				branch: "main",
+				commit: HEAD,
+			}),
 		});
 
 		let invocations: PlannerInvocation[] = [];
 		let plannerAnswers: Array<{ channelId: string; id: string; generation: number }> = [];
-		let mcp = handler(
-			hosted(auth, { lease: () => opened.lease }, {
-				invokePlanner: async input => {
-					invocations.push(input);
-					return undefined;
-				},
-				onPlannerAnswer: (channelId, id, generation) => {
-					plannerAnswers.push({ channelId, id, generation });
-				},
-				startBuild: input => starter.startPlanBuild(input),
-			}),
-		);
+		let adapter = hosted(auth, { lease: () => opened.lease }, {
+			invokePlanner: async input => {
+				invocations.push(input);
+				return undefined;
+			},
+			onPlannerAnswer: (channelId, id, generation) => {
+				plannerAnswers.push({ channelId, id, generation });
+			},
+			startBuild: input => starter.startPlanBuild(input),
+		});
+		let mcp = handler(adapter);
+		// A Planner's call made in no live turn of its session: made as nobody, with its launch's reach.
+		let nobody = handler({
+			...adapter,
+			caller: async request => {
+				let caller = await adapter.caller(request);
+				return caller && {
+					...caller,
+					launch: {
+						unpaid: true,
+						repository: (owner: string, name: string) =>
+							github.repository(caller.oauthToken, owner, name),
+						allows: () => true,
+						hasCommit: async () => false,
+					} as never,
+				};
+			},
+		});
 
-		let call = async (args: Record<string, unknown>, token = "alice") => {
-			let res = await mcp(
+		let call = async (args: Record<string, unknown>, token = "alice", through = mcp) => {
+			let res = await through(
 				new Request("https://chopin.test/mcp", {
 					method: "POST",
 					headers: {
@@ -250,12 +274,33 @@ describe("MCP orchestrate tool end-to-end", () => {
 			);
 			return await res.json() as {
 				result?: {
+					content?: Array<{ type: string; text: string }>;
 					structuredContent?: Record<string, unknown>;
 					isError?: boolean;
 				};
 				error?: { code: number; message: string };
 			};
 		};
+
+		let listed = await mcp(
+			new Request("https://chopin.test/mcp", {
+				method: "POST",
+				headers: { authorization: "Bearer alice", "content-type": "application/json" },
+				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+			}),
+		);
+		let tool = ((await listed.json()) as {
+			result: {
+				tools: Array<
+					{ name: string; description: string; inputSchema: { properties: object } }
+				>;
+			};
+		}).result.tools.find(item => item.name === "orchestrate")!;
+		expect(tool.description).toContain("`read` reads one created `target` document's revision");
+		expect(tool.description).toContain("not one nested in it");
+		expect(Object.keys(tool.inputSchema.properties)).toEqual(
+			expect.arrayContaining(["target", "offset", "limit", "column"]),
+		);
 
 		// 1. open two created documents
 		let openedRes = await call({
@@ -346,6 +391,25 @@ describe("MCP orchestrate tool end-to-end", () => {
 		expect(edit.source(opened.plan)).not.toContain("Unrelated");
 		expect(edit.source(opened.plan)).not.toContain("Grandchild");
 
+		// A document created from it since leaves the table behind. Listing as nobody leaves the table as
+		// it was; listing as a person refreshes it.
+		await storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: source.repositoryId,
+			repositoryOwner: source.repositoryOwner,
+			repositoryName: source.repositoryName,
+			title: "Payments",
+			createdBy: "U_alice",
+			createdFrom: source.id,
+			now: NOW,
+		});
+		let tabled = edit.source(opened.plan);
+		let quietly = await call({ id: source.id, operation: "list" }, "alice", nobody);
+		expect(quietly.result?.isError).toBeUndefined();
+		expect(edit.source(opened.plan)).toBe(tabled);
+		expect((await call({ id: source.id, operation: "list" })).result?.isError).toBeUndefined();
+		expect(edit.source(opened.plan)).toContain("Payments");
+
 		// 3. decisions across created documents (read-only allowed even for pull-only caller!)
 		github.push = false;
 		let decs = await call({
@@ -370,6 +434,39 @@ describe("MCP orchestrate tool end-to-end", () => {
 				}),
 			]),
 		});
+		// read: one created document as the Planner's read_plan gives it, in parts, for a reader too
+		let read = await call({ id: source.id, operation: "read", target: authDoc.url });
+		expect(read.result?.isError).toBeUndefined();
+		expect(read.result?.structuredContent).toMatchObject({
+			ok: true,
+			operation: "read",
+			target: { id: authDoc.id, title: "Auth", url: authDoc.url },
+			document: { id: authDoc.id },
+			source: expect.stringContaining("Handle sign-in."),
+			questions: [{ id: authCardId, status: "open", questions: ["Which OAuth provider?"] }],
+		});
+		let part = await call({
+			id: source.id,
+			operation: "read",
+			target: authDoc.id,
+			offset: 1,
+			limit: 2,
+		});
+		let page = reading(part.result!.content![0]!.text);
+		expect(page.fields).toMatchObject({ document: authDoc.id, title: "Auth", url: authDoc.url });
+		expect(page.source).toBe("# Auth\n\n");
+		expect(page.next).toEqual({
+			id: source.id,
+			operation: "read",
+			target: authDoc.id,
+			offset: 3,
+		});
+		for (let target of [unrelated.id, grandchild.id]) {
+			let refused = await call({ id: source.id, operation: "read", target });
+			expect(refused.result?.isError).toBe(true);
+			expect(refused.result?.structuredContent).toMatchObject({ code: "target-not-created" });
+		}
+
 		// Pull-only caller refused for mutating operations
 		let pullAnswer = await call({
 			id: source.id,
@@ -484,5 +581,11 @@ describe("MCP orchestrate tool end-to-end", () => {
 		});
 		// Index refreshed automatically with building state!
 		expect(edit.source(opened.plan)).toContain("| building");
+
+		// An archived created document is no longer read.
+		await storage.channels.archive({ id: billingDoc.id, now: NOW, lease: opened.lease });
+		let archived = await call({ id: source.id, operation: "read", target: billingDoc.id });
+		expect(archived.result?.isError).toBe(true);
+		expect(archived.result?.structuredContent).toMatchObject({ code: "target-not-created" });
 	});
 });

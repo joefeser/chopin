@@ -10,8 +10,8 @@
  *
  * Only one of them is ever drawn, and quietly, as Slack does: the room's socket lost for a while,
  * as the thin offline bar (`offlineBar`). Catching up and coming back draw nothing, and the
- * Planner's machine is presence on the machine button and on chopin, with its story in the
- * button's menu. Every phase is still said once to a screen reader (`connectionSpeech`).
+ * Planner's machine is presence on chopin, with its story in chopin's note's How to fix. Every
+ * phase is still said once to a screen reader (`connectionSpeech`).
  *
  * Kept apart from React so the rules can be tested without a page, and so that none of them can
  * be misread in a deploy: a restart the page is waiting out in silence arrives here as a socket
@@ -36,9 +36,9 @@ const BACK_ONLINE = "Back online.";
 const KEPT_GOING = "Back. The reply kept going.";
 const FINISHED_AWAY = "Back. The reply finished while you were away.";
 const IN_SYNC = "Your changes are synced";
-const MACHINE_BACK = "The machine is back.";
-const MACHINE_KEPT_GOING = "The machine is back. The reply kept going.";
-const MACHINE_REPLY_ENDED = "The machine is back. The reply ended while it was away.";
+const MACHINE_BACK = "This session's machine is back.";
+const MACHINE_KEPT_GOING = "This session's machine is back. The reply kept going.";
+const MACHINE_REPLY_ENDED = "This session's machine is back. The reply ended while it was away.";
 const NOTHING_NEW = "Nothing new while it was away.";
 
 /** How long the resumed words stay before the banner goes. */
@@ -94,7 +94,7 @@ export type ConnectionFacts = {
 	current: boolean;
 	/** The reply the transcript shows running. */
 	turn: string | undefined;
-	/** How many messages the transcript holds. */
+	/** How many messages have arrived in the transcript (`TranscriptState.arrived`). */
 	messages: number;
 	/** The Planner's own connection, as the page words it, where the banner tells it. */
 	planner: PlannerStatus | undefined;
@@ -106,7 +106,7 @@ export type ConnectionFacts = {
 	/**
 	 * The room's own word, on this socket, is that the Planner is attached. `planner` being
 	 * undefined says nothing of it: the status is also withheld until its machine is known, and
-	 * hidden for a person whose machine button tells it, so only this is a return.
+	 * hidden where a pool runner was released, so only this is a return.
 	 */
 	plannerAttached?: boolean;
 	/**
@@ -135,15 +135,15 @@ export type ConnectionMemory = {
 export const INITIAL_MEMORY: ConnectionMemory = {};
 
 /**
- * The Planner's state where the page speaks of it. A person with the machine button has no machine
- * to be told about: the button, bare of its dot, already says so, and `none` is not something that
- * changed. Every other state is news, for everyone.
+ * The Planner's state where the page speaks of it. On a document with a pool runner, a Planner that
+ * runs nowhere is one whose runner was released while idle: its next turn takes another, so `none`
+ * is not something that changed. Every other state is news, for everyone.
  */
 export function plannerForBanner(
 	status: PlannerStatus | undefined,
-	hasMachineButton: boolean,
+	onRunner: boolean,
 ): PlannerStatus | undefined {
-	return status?.kind === "none" && hasMachineButton ? undefined : status;
+	return status?.kind === "none" && onRunner ? undefined : status;
 }
 
 function plural(count: number, one: string, many: string): string {
@@ -382,8 +382,12 @@ export function connectionSpeech(
 			said: `${view.text} ${view.caught}`.trim(),
 		};
 	}
+	// The Planner's state is news when its words change, not its numbers: a place in line moving up,
+	// or a time it is kept until, is said once, with the state.
 	let key = view.layer === "planner"
-		? `${view.phase}:${view.layer}:${view.plannerKind}:${view.plannerMove ?? 0}`
+		? `${view.phase}:${view.layer}:${view.plannerKind}:${
+			view.text.replace(/\d+(?:st|nd|rd|th)?/g, "#")
+		}:${view.plannerMove ?? 0}`
 		: `${view.phase}:${view.layer}`;
 	if (view.layer !== "planner") {
 		return key === previous.key ? undefined : { spoken: { ...previous, key }, said: view.text };

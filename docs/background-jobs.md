@@ -1,102 +1,78 @@
 # Background jobs and workers
 
-Chopin's background system runs durable, versioned work outside the shared
-Planner conversation. A job may execute ordinary code or open one or more
-isolated harness worker sessions. The code calls the durable unit a **background
-job**; this document uses **worker** for the disposable execution session. A
-worker is not a child Planner turn, coding agent, or runtime plugin.
+This guide explains the durable PostgreSQL background job framework of Chopin. It tells how to register a new job definition, how public web search stays isolated from private documents, and how to test background jobs. It is for contributors who add or maintain asynchronous server work. For live Planner sessions, see [Hosted agent (Planner)](hosted-agent.md). For database tables, see [Storage and persistence](storage.md).
+
+The background job system of Chopin runs durable work that can be tried again, in PostgreSQL, outside the live Planner chat session. Each job runs plain TypeScript, or one or more new, disposable AI sessions (**workers**).
 
 > [!IMPORTANT]
-> The registry is a closed, code-owned allowlist. Persisted rows name a
-> registered job type and version; they never contain executable code. Adding a
-> job requires a source change and deployment.
-
-This guide covers the generic job framework, how to register a new definition,
-and the worker boundaries used by generated document descriptions and research requests.
-See [Hosted agent](hosted-agent.md) for the Planner conversation and
-[Storage](storage.md) for the broader durable model.
+> Only job types registered in the source code of Chopin can run. Database rows store a job type name, a version, and validated JSON input. They never store executable code. A new job type needs a code change and a deploy.
 
 ## Vocabulary
 
-| Term                            | Meaning                                                                                            |
-| ------------------------------- | -------------------------------------------------------------------------------------------------- |
-| Definition                      | The code-owned `JobDefinition` for one `type@version`.                                             |
-| Job                             | One durable request, including normalized input and lifecycle state.                               |
-| Target                          | The semantic resource a job updates, such as one document or one internal research attempt.        |
-| Target generation               | The newest request for a target. A newer generation supersedes older active work.                  |
-| Attempt                         | One job claim. Credential or capacity failure may prevent its executor from starting.              |
-| Failure                         | An attempt that consumes retry budget. `failures`, not `attempts`, is compared with `maxAttempts`. |
-| Claim generation                | A fencing counter that prevents an expired or cancelled worker from publishing late output.        |
-| Artifact                        | The immutable, validated JSON result written only when a job completes.                            |
-| Worker                          | A disposable execution context, optionally backed by an isolated harness session.                  |
-| Background-job channel revision | The invalidation counter for job mutations in one channel, separate from each job's revision.      |
+The following table defines the core terms of the background job subsystem:
 
-Keep these counters separate from the Yjs epoch, document sequence, plan
-revision, storage revision, research request revision, and implementation
-graph counters.
+| Term              | Meaning                                                                                               |
+| ----------------- | ----------------------------------------------------------------------------------------------------- |
+| Definition        | The `JobDefinition` in code for one `TYPE@VERSION` pair (job type name and integer version).          |
+| Job               | One persisted work row in PostgreSQL, with normalized input and a status.                             |
+| Target            | The resource that the job updates, for example a document or a research request.                      |
+| Target generation | A version number for each target. A newer generation cancels older unfinished work.                   |
+| Attempt           | One claim by a runner. It can end before the execution, if credentials or capacity are not available. |
+| Failure           | An attempt that counts against `maxAttempts`.                                                         |
+| Claim generation  | A fencing token that blocks expired or cancelled workers from late writes.                            |
+| Artifact          | Validated JSON output that does not change, committed one time at completion.                         |
+| Worker            | A disposable run session, optionally with one isolated AI model session.                              |
+
+Job counters are independent of the document editing counters. These are the Yjs epoch, the document sequence, the plan revision, the storage revision, the research revision, and the task-graph counters.
 
 ## Architecture
 
+The following diagram shows how schedulers, routes, `JobService`, PostgreSQL, `JobRunner`, and isolated AI workers interact:
+
 ```mermaid
 flowchart LR
-	E[Scheduler, user route, or domain service] --> S[JobService]
+	E[Scheduler, route, or service] --> S[JobService]
 	S -->|validate, normalize, fingerprint| P[(PostgreSQL)]
 	P -->|fenced claim| R[JobRunner]
 	R --> C[Credential resolver]
 	C --> X[Registered executor]
-	X -->|optional disposable session| A[Harness worker]
-	X -->|progress| P
+	X -->|optional disposable session| A[Isolated AI worker]
+	X -->|progress updates| P
 	X -->|candidate artifact| S
-	S -->|validate and settle| P
-	P --> I[job:changed invalidation]
-	P --> D[Optional domain reconciliation]
+	S -->|validate and commit| P
+	P --> I[job:changed notification]
+	P --> D[Optional domain projection]
 ```
 
-The main boundaries are:
+Four components divide the queueing, the persistence, and the execution:
 
-- `JobRegistry` stores every supported definition version and selects the
-  highest version for new work.
-- `JobService` owns origin checks, canonical JSON, byte limits, fingerprints,
-  enqueueing, control mutations, artifact validation, and publication hooks.
-- `BackgroundJobStore` owns durable state transitions, target generations,
-  claims, progress, and artifacts.
-- `JobRunner` polls and wakes for work, resolves credentials, enforces
-  concurrency, heartbeats claims, executes definitions, and handles retries and
-  shutdown.
-- A definition's executor owns the actual work and any worker-specific
-  capability boundary.
+- **`JobRegistry`:** Holds all registered versions, and selects the highest version for new jobs.
+- **`JobService`:** Enforces the caller `origins`, canonical JSON, size caps, idempotency, supersession, artifact validation, and `publish()` hooks. Always put jobs in the queue through `JobService`, never through `storage.jobs.enqueue()`.
+- **`BackgroundJobStore`:** Does atomic, fenced PostgreSQL transitions.
+- **`JobRunner`:** Claims pending rows, resolves credentials, enforces concurrency limits, renews heartbeats, runs executors, and handles retries and shutdown.
 
-Product code should enqueue through `JobService`, not call
-`storage.jobs.enqueue()` directly. The raw storage port enforces persistence
-invariants but does not know registry versions, origins, codecs, or byte limits.
+## Register a job definition
 
-## Registration checklist
+To add a new durable background job type, do these steps:
 
-1. Choose a stable lowercase type and start at version 1.
-2. Define strict, deterministic input and artifact codecs.
-3. Select only the origins an actual caller needs; enforce authorization at the
-   route, socket, scheduler, or tool boundary.
-4. Select `active-planner` or `none` deliberately. For a user-triggered
-   `active-planner` job, establish or validate ownership before enqueueing.
-5. Set timeout, failure budget, aggregate AI-credit metadata, and byte limits.
-6. Declare fixed progress stages without private or model-generated text.
-7. Implement execution with cancellation, deadlines, and bounded cleanup.
-8. For model work, use fresh audited workers and structured result tools.
-9. Add a publication hook only when completion needs a freshness gate.
-10. Register every supported version in `apps/server/src/main.ts`.
-11. Add an explicit scheduler, route, domain service, or Planner tool that
-    enqueues through the matching `JobService.enqueue*()` method.
-12. Choose stable target and idempotency keys; do not pre-prefix the target.
-13. Add idempotent domain reconciliation if completion creates related state.
-14. Add explicit browser or Planner projection only when required.
-15. For new domain persistence, add and register a migration, update both
-    adapters, and extend the shared storage contract.
-16. Test codecs, origins, authorization, retries, cancellation, credentials,
-    publication, storage contracts, and every exposed UI path.
+1. Choose a lowercase hyphenated `type` name, and start at `version: 1`.
+2. Write strict `input` and `artifact` codecs that accept only the exact expected keys and plain JSON.
+3. Allow only the caller `origins` that are necessary (`scheduler`, `planner`, or `user`). Enforce the authorization at routes or tools.
+4. Choose `credential: "active-planner"` (uses the Planner owner of the document) or `"none"`.
+5. Set `timeoutMs`, `maxAttempts`, `maxAiCredits`, `maxInputBytes`, and `maxArtifactBytes`.
+6. Declare fixed `progress` stage labels: 1–32 labels, each of 160 characters at most. Put no private text and no model text in them.
+7. In `execute()`, obey `execution.signal` and `execution.deadline`. Clean up resources in `finally`.
+8. For AI work, open new isolated workers with structured output schemas.
+9. Optional: Add a `publish()` hook only when the completion needs an external freshness gate.
+10. Register each supported version explicitly in `apps/server/src/main.ts`. Chopin does not scan folders.
+11. Put jobs in the queue through `enqueueScheduler()`, `enqueuePlanner()`, or `enqueueUser()`. Give a `targetKey` that has no prefix, and a deterministic `idempotencyKey`.
+12. Keep domain observers idempotent. Callbacks in memory are not a durable queue.
+13. Optional: Add browser serialization (`apps/server/src/jobs/browser.ts`) only if the UI shows the job. Jobs are hidden by default.
+14. Write tests for codecs, permissions, retries, cancellation, claim loss, credentials, and publication.
 
 ## Definition contract
 
-A registered definition has this shape:
+Each registered definition implements the `JobDefinition` TypeScript type:
 
 ```ts
 type JobDefinition<Input extends JsonValue, Artifact extends JsonValue> = {
@@ -121,102 +97,19 @@ type JobDefinition<Input extends JsonValue, Artifact extends JsonValue> = {
 };
 ```
 
-`JobRegistry` validates definitions when the process starts:
+Definitions obey these validation, versioning, and idempotency rules:
 
-- types and progress stages use lowercase hyphenated identifiers;
-- versions and limits are positive safe integers;
-- labels and descriptions are nonblank;
-- at least one origin is declared, with distinct members of `scheduler`,
-  `planner`, and `user`;
-- credential mode is `active-planner` or `none`;
-- progress, when present, has 1 through 32 code-owned labels, each at most 160
-  characters;
-- only one definition may claim a particular `type@version`.
+- **Strict codecs:** They refuse unknown fields, normalize strings deterministically, and enforce size limits. They return plain JSON, with no `undefined`, `Date`, `NaN`, `Infinity`, or cycles. Jobs without AI also need a positive `maxAiCredits`.
+- **Versioning:** When you change the form of the stored input or artifact, add a new version. Keep the old version registered while saved pending, paused, or running rows can refer to it.
+- **Idempotency and supersession:** These rules apply:
+  - `JobService` adds the `TYPE:` prefix of the job to `targetKey` automatically.
+  - A repeat of `(channelId, idempotencyKey)` with identical normalized input returns the existing job (`repeated: true`).
+  - A different input, target, origin, or version returns a conflict.
+  - A new `idempotencyKey` for the same `targetKey` increases the target generation, and cancels older unfinished jobs.
 
-`label` and `description` are catalog metadata. They do not create or label a
-browser surface automatically.
-
-### Strict codecs
-
-Input and artifact codecs are security and compatibility boundaries. They
-should:
-
-- accept exact fields and reject unknown ones;
-- normalize deterministically;
-- enforce semantic, collection, and string bounds;
-- return plain JSON only;
-- reject `undefined`, dates, class instances, accessors, sparse arrays,
-  non-finite numbers, and cyclic values;
-- validate provenance and relationships rather than trusting model output.
-
-`JobService` canonicalizes JSON before and after the input codec. Object keys are
-sorted, nesting is bounded, UTF-8 bytes are measured, and the normalized form is
-used in the idempotency fingerprint. Settlement applies the same process to the
-artifact codec.
-
-Changing a persisted contract normally requires a new definition version. Keep
-old versions registered while durable pending, paused, or running rows can still
-reference them. New enqueue requests use the highest registered version; the
-runner and settlement always resolve the exact persisted version.
-
-## Minimal definition
-
-The following skeleton shows a non-model job. Real codecs should usually be more
-specific than these examples.
+The following example shows a minimal job definition without AI:
 
 ```ts
-import { JobExecutionError } from "./registry";
-
-import type { JsonValue } from "../storage/model";
-import type { JobDefinition } from "./registry";
-
-type ExampleInput = {
-	resourceId: string;
-};
-
-type ExampleArtifact = {
-	resourceId: string;
-	result: string;
-};
-
-async function analyze(
-	resourceId: string,
-	signal: AbortSignal,
-	deadline: Date,
-): Promise<string> {
-	if (signal.aborted || Date.now() >= deadline.getTime()) {
-		throw new Error("analysis stopped");
-	}
-	return `Analyzed ${resourceId}`;
-}
-
-function record(value: JsonValue): Record<string, JsonValue> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) {
-		throw new Error("expected object");
-	}
-	return value;
-}
-
-function input(value: JsonValue): ExampleInput {
-	let item = record(value);
-	let resourceId = typeof item.resourceId === "string" ? item.resourceId.trim() : "";
-	if (Object.keys(item).length !== 1 || !resourceId || resourceId.length > 128) {
-		throw new Error("invalid example input");
-	}
-	return { resourceId };
-}
-
-function artifact(value: JsonValue): ExampleArtifact {
-	let item = record(value);
-	if (
-		Object.keys(item).length !== 2
-		|| typeof item.resourceId !== "string"
-		|| typeof item.result !== "string"
-		|| item.result.length > 4_000
-	) throw new Error("invalid example artifact");
-	return { resourceId: item.resourceId, result: item.result };
-}
-
 export function exampleDefinition(): JobDefinition<ExampleInput, ExampleArtifact> {
 	return {
 		type: "example-analysis",
@@ -233,579 +126,167 @@ export function exampleDefinition(): JobDefinition<ExampleInput, ExampleArtifact
 			maxInputBytes: 8 * 1024,
 			maxArtifactBytes: 16 * 1024,
 		},
-		input: { parse: input },
-		artifact: { parse: artifact },
+		input: { parse: parseExampleInput },
+		artifact: { parse: parseExampleArtifact },
 		async execute(execution) {
 			await execution.progress("analyze", "started");
-			if (execution.signal.aborted) {
-				throw new JobExecutionError("analysis-cancelled");
-			}
-			let result = await analyze(
-				execution.input.resourceId,
-				execution.signal,
-				execution.deadline,
-			);
+			if (execution.signal.aborted) throw new JobExecutionError("analysis-cancelled");
+			let result = await analyze(execution.input.resourceId, execution.signal, execution.deadline);
 			await execution.progress("analyze", "completed");
-			return artifact({ resourceId: execution.input.resourceId, result });
+			return parseExampleArtifact({ resourceId: execution.input.resourceId, result });
 		},
 	};
 }
 ```
 
-Even a credential-free definition currently needs positive `maxAiCredits`.
-That field is catalog metadata, not proof that AI is used.
-
-## Register a definition
-
-Definitions are assembled explicitly in `apps/server/src/main.ts`:
-
-```ts
-let definitions: JobDefinition[] = [];
-if (config.backgroundJobs) {
-	definitions.push(exampleDefinition());
-}
-let jobRegistry = new JobRegistry(definitions);
-```
-
-There is no directory scan or plugin discovery. Register every version that may
-still have durable work:
-
-```ts
-definitions.push(exampleDefinitionV1(), exampleDefinitionV2());
-```
-
-Registration alone does not schedule work or create an API. Add an explicit
-enqueue path using the intended origin method:
-
-```ts
-let result = await jobs.enqueueUser({
-	channelId,
-	type: "example-analysis",
-	targetKey: resourceId,
-	idempotencyKey: `example-analysis:${requestId}`,
-	input: { resourceId },
-});
-```
-
-Choose the origin method deliberately:
-
-| Method               | Intended caller                                 |
-| -------------------- | ----------------------------------------------- |
-| `enqueueScheduler()` | A code-owned scheduler or coordinator.          |
-| `enqueuePlanner()`   | A Planner tool or Planner-origin domain action. |
-| `enqueueUser()`      | An explicit authenticated user action.          |
-
-Callers do not supply an origin field. The service stamps it and checks that the
-definition permits it.
-
-Origins record how work entered the system; they are not authentication or
-authorization. A browser route must still authenticate the session, enforce
-Origin, admission, repository node identity, and role. Planner tools and
-schedulers must enforce their own trusted ingress before calling `JobService`.
-
-The caller supplies the semantic target without the job type prefix.
-`JobService` changes `resource-id` into
-`example-analysis:resource-id`. Supplying an already-prefixed target would
-produce `example-analysis:example-analysis:resource-id`.
-
-### Idempotency and supersession
-
-An idempotency key is unique within a channel. Reusing it with the same
-fingerprint returns the original job with `repeated: true`; reusing it with
-different normalized input, origin, target, version, or availability conflicts.
-
-A new idempotency key for the same target increments the target generation and
-supersedes older pending, paused, or running generations. Older terminal rows
-remain durable, but consumers must reject artifacts whose target generation is
-no longer current.
-
-Use request identity for idempotency and resource identity for the target. Do
-not generate both from the current time.
-
 ## Durable lifecycle
+
+A job row moves only through these allowed status transitions:
 
 ```text
 pending -> running
-pending/running -> paused
+pending / running -> paused
 paused -> pending
-running -> pending       retry or process recovery
+running -> pending              (retry or crash recovery)
 running -> completed
 running -> failed
-pending/paused/running -> cancelled
-pending/paused/running -> superseded
+pending / paused / running -> cancelled
+pending / paused / running -> superseded
 ```
 
-The lifecycle is:
-
-1. `JobService` resolves the current definition, validates origin and input,
-   computes the fingerprint, and enqueues under the writer fence.
-2. Storage advances the target generation, supersedes older active work, and
-   inserts a pending row before `job:changed` is published.
-3. `JobRunner` polls globally and wakes immediately for local pending changes.
-4. Storage claims current pending work with `FOR UPDATE ... SKIP LOCKED`, or
-   reclaims an expired running claim.
-5. The runner resolves the exact persisted definition version and parses the
-   persisted input again.
-6. The runner resolves any required credential, stores only token-free binding
-   metadata, and applies global and per-owner concurrency.
-7. The executor receives cloned input, credential, abort signal, deadline, and
-   progress callback.
-8. `JobService` validates the candidate artifact and runs any publication hook.
-9. Fenced storage atomically marks the job completed and inserts its immutable
-   artifact.
-10. Generic and domain-specific invalidations happen only after persistence.
-
-The default runner uses global concurrency 2, per-owner concurrency 1, a
-30-second claim TTL, a 10-second heartbeat, one-second polling, exponential
-retry up to five minutes, and a 10-second shutdown grace period.
-
-### Claims and late output
-
-Every claimed mutation must match the channel, job ID, process claim owner,
-claim generation, unexpired claim, and current target generation. Cancellation,
-supersession, owner revocation, timeout, or shutdown clears or invalidates that
-claim. A worker may continue briefly if it ignores cancellation, but its late
-progress and artifact cannot commit.
-
-`claim_owner` identifies the runner process, not the Planner owner or an
-authorization principal.
-
-### Attempts and retries
-
-`attempts` increments on every claim. `failures` increments only when a retry
-consumes failure budget. Despite its name, `JobLimits.maxAttempts` is currently
-compared with `failures`.
-
-Credential rotation, owner capacity, shutdown, and similar recovery paths may
-requeue without increasing `failures`. A `JobExecutionError` supplies a safe,
-code-owned durable reason; an unclassified executor failure becomes
-`attempt-error`.
-
-Definitions must honor both `execution.signal` and `execution.deadline`, and
-must clean up disposable resources in `finally`. Fencing protects persistence;
-it does not stop leaked external work.
-
-### Progress and diagnostics
-
-Progress stages must be declared by the definition. The executor can append
-`started` and `completed`. The runner makes a best-effort `interrupted` append
-while it still owns the claim; cancellation, supersession, or claim loss may
-leave no interruption entry. Storage retains at most 32 entries.
-
-Stage IDs, labels, and reason codes are durable and browser-visible. Structured
-diagnostics are bounded but log-only. Neither category may contain:
-
-- prompts or model prose;
-- query text or private document content;
-- source URLs or provider payloads;
-- credentials, paths, or raw errors.
-
-Use `JobExecutionError` for a bounded durable machine reason and optional
-operator diagnostic. It accepts at most 20 boolean, nonnegative integer, or
-token-like string diagnostic fields. Unknown browser reasons are deliberately
-rendered as a generic interruption.
-
-Executors can also report bounded operational snapshots through
-`execution.diagnostic()`. The runner retains a validated copy for the current
-attempt and reports it on timeout as well as ordinary failure. Late snapshots
-after cancellation or timeout are ignored. These snapshots are log-only; they
-must not contain source text, search queries, URLs, or credentials.
-
-Public research reports setup, session opening, model waiting, and search-call
-boundaries. Search-call counts distinguish a model that has not invoked search
-from an outstanding search or a model that has received results. Each web-search
-tool invocation has a three-minute limit, including authorization, and passes its
-abort signal to the MCP client. The upstream tool runs an AI research agent rather
-than a raw search, so valid cited responses can take more than a minute. Its local
-tool description and query schema ask for one focused natural-language question
-per call. One evidence attempt budgets its calls against the attempt deadline:
-it starts at most four calls, refuses a new one (with a tool result telling the
-model to submit) when under 90 seconds remain, and clamps each call's timeout to
-the time left minus a 30-second margin so the model can still submit. A call that
-times out or errors counts as a failed call and the attempt continues; the attempt
-fails with `web-search-failed` only when no call succeeded. A stalled
-authorization check still ends the attempt with
-`web-search-authorization-timeout`. Search calls are counted after authorization.
-A partial result is never published after the deadline; the model must submit
-before it. A failed call is logged for the operator and recorded in the
-diagnostic as its `webFailure` classification only; upstream error text is
-never copied. The evidence attempt
-deadline is `RESEARCH_EVIDENCE_TIMEOUT_MS` (ten minutes by default), and the
-job retries once (two attempts, each with its own worker session capped at 30 AI
-credits, so the job may spend 60). The deadline is wall-clock from the runner's
-claim; heartbeats and lease renewal do not depend on it. Use the host wrapper's
-search counters for live progress: the harness can buffer tool lifecycle
-callbacks until the completed step is published.
-
-Before any call, the stage connects to the endpoint and lists its tools. A failure there ends
-the attempt with a reason that separates what Chopin can tell apart: `web-search-credential-rejected`
-when the endpoint answered HTTP 401 or 403, `web-search-not-offered` when it answered without a
-`web_search` tool, and `web-search-unavailable` for anything else. The diagnostic's `webFailure`
-carries the same classification as a call failure, with `connect` or `tools` in place of the call
-phase (`local:connect:mcp-client:http:401`, `local:tools:missing-tool`), and `webFailureDurationMs`
-is how long setup ran before it failed. The `elapsedMs` of the `connecting-web` snapshot is when
-that phase began, so it does not show how long the attempt took. Setup has sent no query, so its
-failure log line, unlike a call failure's, also names the credential type (`ghu_` or `gho_` by
-prefix, never the token) and the client's error name and message, collapsed to one line, with
-token-shaped text and `Bearer` values masked and clipped to 160 characters. That line is
-console-only; the durable reason and the diagnostic still carry no upstream text. See
-[Self-hosting](self-hosting.md#troubleshooting) for what an operator can do about each reason.
-
-## Publication hooks
-
-A definition may delay completion with `publish()`:
-
-```ts
-async publish({ job, artifact, commit }) {
-	if (!await stillCurrent(job, artifact)) {
-		throw new Error("target changed before publication");
-	}
-	await commit();
-}
-```
-
-The hook runs after artifact validation but before settlement. It must call and
-normally await `commit()` exactly once while the hook is active. A hook that
-does not commit leaves the attempt uncompleted; a late or second commit is
-rejected. If the hook commits and then throws, the durable completion remains
-authoritative and the service logs the hook error.
-
-Use a publication hook only when completion needs an external freshness or
-serialization guard. `document-summary@1` uses one to hold the document mutation
-gate and recheck revision and source hash. Ordinary jobs settle directly.
-
-The generic service publication callback sends only a background-job channel
-revision invalidation. A separate domain service may observe a completed job and
-persist its own projection. That reconciliation must be idempotent and
-recoverable on a later read because observer delivery is not a durable queue.
-
-## Credentials and ownership
-
-`credential: "active-planner"` means the job uses the channel's existing
-Planner owner and Copilot entitlement. The runner resolves ownership through
-`ActiveOwnerBindings`; it never claims ownership itself. An explicit product
-action may establish ownership before enqueueing. Without an available owner,
-the job pauses as `owner-unavailable`.
-
-Resolution and later revalidation check the process-local session, credential
-revision, ownership generation, instance admission, repository node identity,
-GitHub App installation, repository write role, and expiry. Definitions must
-never copy the GitHub token into input, artifacts, progress, diagnostics, or
-PostgreSQL. A durable claim binding contains only the owner session ID, owner
-generation, credential revision, and repository ID.
-
-`credential: "none"` skips owner resolution. The current server still disables
-the entire runner when `AGENT=off`, so a credential-free definition does not run
-under that flag without a deliberate change to the main runner gate.
-
-## Model-backed workers
-
-Do not reuse the Planner conversation session. Every worker stage runs its own
-`HarnessAgent` with a fresh, disposable session. A `HarnessAgent`'s `output`
-schema is fixed per agent, not per turn, so the four research stages — public
-evidence, private document analysis, private report synthesis, and private
-answer synthesis — each get their own named agent with its own result schema;
-`summaryAgent` is a fifth, for document descriptions, and `researchBriefAgent`
-prepares Chat research offers in its own no-tool session. Generated document
-descriptions reuse one disposable session across multiple bounded chunk and
-reduction turns; every other stage submits one bounded structured result.
-
-### Private worker
-
-A private stage's agent declares an empty tool set and empty `activeTools`, so
-its session has no MCP server, web search, URL fetch, repository tool, shell,
-filesystem, host Git, skill, or plugin. The only way it can finish is by
-returning output that matches its `output` schema.
-
-### Public research worker
-
-Only the public evidence agent binds a host `web_search` tool, reached through
-`createMCPClient` against GitHub MCP's `web_search` toolset, and lists it as
-its only `activeTools` entry. Never give one agent both private document
-context and public web capability.
-
-The public evidence worker receives only the submitted brief. An isolated
-no-web document-analysis worker receives the brief and parent-document
-snapshot. A separate isolated no-web report-synthesis worker receives the
-brief, normalized public evidence, and the private findings from document
-analysis.
-
-Accepted public sources must be canonical public HTTPS URLs observed in
-successful web-search citation or typed-resource metadata. Bare URLs in model
-prose do not establish provenance. Chopin never follows, resolves, or fetches a
-source URL, and generated reports may cite only URLs retained in normalized
-evidence. This validates provenance, not factual accuracy or page safety.
-
-### Executor-owned limits
-
-`JobLimits.maxAiCredits` is not centrally enforced by `JobRunner`. It describes
-the maximum aggregate AI credits for one job attempt, so a model-backed
-executor must register per-harness-session limits whose possible total does
-not exceed it. The Copilot SDK adapter keeps a credit-limited harness session
-on one SDK session across its turns and refuses a later turn that would require
-different native settings or a new credit window. All document-description
-chunks and reductions share its 64-credit limit. Each research stage uses a
-fresh 30-credit session; the two initial answer stages fit the 60-credit job
-limit. Keep definition metadata and adapter settings synchronized.
-
-Always recheck `credential.authorize`, observe credential and job abort
-signals, and destroy the harness session in `finally`.
-
-## Current definitions
-
-| Definition            | Production trigger                      | Persisted input                                                                      | Worker boundary                                                                                |
-| --------------------- | --------------------------------------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
-| `document-summary@1`  | Open, edit, restore, or MCP persistence | Revision, source hash, generator version, and `output:"description"`; not the source | Private worker; source loaded at execution and publication rechecks current revision/hash      |
-| `research-evidence@1` | Immediate research request              | Internal workspace, initial turn, exact submitted brief                              | Public evidence agent bound to a host `web_search` tool, no other tools                        |
-| `research-answer@1`   | Completed evidence                      | Parent document snapshot, evidence, and internal compatibility history               | Two no-web private agents with structured output for analysis and report synthesis             |
-| `research-brief@1`    | New or updated Chat research offer      | Offer generation, selected Chat sources, decision snapshots, and prior brief         | Private structured worker; no tools; source IDs and offer generation checked before projection |
-
-`document-summary@1` remains the only durable definition version; there is no
-`document-summary@2`. New V1 requests carry the output marker and use the
-idempotency key `description-v1:<plan revision>:<source hash>`. The distinct
-request identity means an unchanged document whose existing V1 artifact is a
-legacy summary is eligible for lazy description generation.
-
-The V1 codecs still read markerless legacy inputs and their `summary` artifacts.
-Those artifacts remain available through Background Work, but the catalogue
-projector ignores them. A new marked artifact instead carries
-`output:"description"` and one physical line identifying the document's type,
-purpose, and subject, for example `PRD for ...`, `RFC about ...`, or `Plan for
-...`. The description retains the broad 4,000-codepoint and 16 KiB artifact
-safety limits. A blank canonical source produces `Empty document` without a
-model call.
-
-Scheduling is lazy rather than a database-wide backfill. Canonical edits
-debounce new work; opening or restoring a document ensures work for its current
-source; MCP creation and replay schedule after persistence. Execution requires
-that channel's active Planner owner, so work pauses without an available owner.
-There is no unattended scan that establishes owners or regenerates every stored
-document.
-
-After a marked job completes, an idempotent projector writes the description to
-channel catalogue metadata with the source plan revision and hash, generator
-version, source job ID, projection timestamp, and an independent description
-revision. The previous description remains visible and searchable while newer
-work is pending or failed. Projection does not advance collaboration revision or
-channel `updatedAt`, so it does not change list recency.
-
-Allowed origins are broader than current callers: the document-summary
-definition permits scheduler and planner; research definitions permit user and
-planner. Current production enqueue paths use scheduler for descriptions and
-user for research execution.
-
-Generated descriptions and legacy document-summary artifacts are not the
-reserved Planner transcript summary or an MCP creation `brief`. They are not
-injected into a later Planner turn automatically. Descriptions are untrusted
-model output. The Planner may explicitly call `list_background_jobs` and
-`read_background_job`, and must treat the returned artifact as untrusted
-evidence.
-
-## Research request orchestration
-
-The public product has one immediate research request; the database and service
-retain `research_workspaces`, turns, and messages as internal staging and
-historical-reference compatibility:
-
-1. An inline card or current Planner turn persists the exact brief, one initial
-   turn, attribution, and stable request identity.
-2. The same action establishes the channel's Planner owner when needed and
-   enqueues `research-evidence`; there is no draft or confirmation step.
-3. The evidence worker receives only that exact brief, with no private document
-   context, and may derive or refine the queries it sends to web search.
-4. Completed normalized evidence causes an idempotent `research-answer`
-   enqueue.
-5. The answer job captures current canonical parent-document context. It first
-   runs an isolated no-web document-analysis worker, then a separate isolated
-   no-web report-synthesis worker with the resulting private findings and
-   normalized public evidence.
-6. A complete report artifact is validated and converted to canonical MDX.
-7. One fenced storage transaction creates an initialized ordinary child channel
-   and links it to the request. Only then does the card become ready and the
-   child enter navigation.
-
-Failure or cancellation publishes no child. Explicit retry clears only terminal
-initial job links under optimistic guards, preserves the request and brief, and
-starts a new evidence generation. Reconciliation runs after completion and on a
-later request read, so interruption cannot require a second child or a manual
-repair.
-
-Here, **private** means not disclosed to public web search. Internal staging
-rows, selected compatibility projections, and artifacts are readable through
-authorized server paths. Normalized job input is persisted but omitted from the
-inline card projection. Private worker material is still sent to the hosted
-model inference service, through the configured harness, under the active
-owner's credential.
-
-## Archive and deletion
-
-Archiving a document suspends its description coordinator, cancels any pending
-description debounce, and prevents new description scheduling. It does not
-blanket-cancel background jobs already admitted for that channel. New research requests and
-explicit retries are blocked while archived, but already-started evidence and
-answer jobs may settle, and their idempotent request reconciliation may still
-persist. Publication rechecks that the parent is active, so an archived parent
-does not gain a child.
-
-Permanent deletion has a stronger boundary. The runner first blocks new claims
-for the channel while description scheduling remains suspended, aborts its active
-attempts, cancels every pending, paused, or running job, and waits a bounded
-grace period. The server then closes the live plan before atomically deleting
-the archived channel. Claim fencing rejects any late worker progress or
-artifact, and an eligible channel delete cascades job targets, jobs, artifacts,
-and internal research staging. A parent with a child and a child linked from a
-published request are deliberately not eligible for deletion.
-
-## Storage and retention
-
-The generic schema supports a new standalone job type without a migration:
-
-- `background_job_channels` stores the independent background-job channel
-  revision;
-- `background_job_targets` stores current target generations;
-- `background_jobs` stores requests, state, claims, normalized input, progress,
-  and sanitized failure reason;
-- `background_job_artifacts` stores one immutable completed result per job.
-
-A migration is needed only when the job adds domain-specific durable records or
-links, as research request staging does. When changing `StorageAdapter`, update the
-model, port, memory adapter, PostgreSQL adapter, migration, migration registry in
-`apps/server/src/storage/postgres/migrations.ts`, migration tests, and shared
-contract suite together. Never edit an applied migration; checksums make that a
-startup error. See [Storage](storage.md#postgresql-schema) for the table map.
-
-Job summaries omit input, fingerprint, idempotency key, and claim binding. This
-does not make input ephemeral: normalized input is stored in PostgreSQL. For
-example, document-description input omits document source, while research-answer
-input deliberately persists the captured source snapshot. Store only material
-the workflow needs and document its retention boundary.
-
-There is no current pruning policy for jobs, artifacts, or internal research
-staging while their parent document remains stored. Cancellation prevents child
-publication; it does not erase input or history. Deleting a document is the
-exception: it cancels the document's jobs first and removes that channel-owned
-state, its children's included.
-
-## Browser and Planner integration
-
-The current browser has no generic Background Work destination. Research status
-is deliberately projected through the inline request card: queued, searching,
-analyzing, writing, publishing, ready, failed, or cancelled, plus discovered
-sources and safe errors where available. The card uses request create, detail,
-cancel, and retry routes and refreshes after `research:changed`.
-
-The server retains `job:list`, `job:get`, `job:cancel`, and `job:changed`
-for internal and compatibility consumers. Repository readers may list and read.
-Cancellation requires current write access and is restricted to active,
-user-origin research evidence and answer jobs.
-
-A newly registered type receives no browser surface automatically. Add or update
-these when a domain projection is needed:
-
-- subject extraction in `apps/server/src/jobs/service.ts` and both job storage
-  adapters;
-- safe browser serialization and cancellation rules in
-  `apps/server/src/jobs/browser.ts`;
-- protocol declarations in `packages/protocol/job.d.ts`;
-- domain HTTP state and invalidations when the job belongs to a larger workflow.
-
-The Planner can list and read jobs, but has no generic enqueue, pause, resume,
-cancel, or artifact-trust capability. A domain-specific Planner tool must still
-respect the job origin, authorization, disclosure, and persistence boundaries.
+Each job has four runtime phases:
+
+1. `JobService` validates the origin and the input, and supersedes older generations for the target. It inserts a `pending` row under the writer lease before it sends `job:changed`.
+2. `JobRunner` claims rows with `FOR UPDATE ... SKIP LOCKED`, and claims expired running claims again. These are the defaults:
+   - Global concurrency `2`, and concurrency `1` for each owner.
+   - A claim time to live (TTL) of 30 seconds, a heartbeat of 10 seconds, and a poll interval of 1 second.
+   - Exponential backoff up to 5 minutes, and a shutdown grace of 10 seconds.
+3. Each write from a running job checks the channel, the job ID, and `claim_owner`. It also checks the claim generation, an unexpired lease, and the current target generation. As a result, late output from cancelled or expired attempts cannot commit.
+4. `attempts` counts each claim. `failures` counts only errors that use `maxAttempts`. These rules apply:
+   - Recoverable states (credential rotation, capacity limits, shutdown) go back into the queue, and do not increase `failures`.
+   - Throw `JobExecutionError` for safe reason codes, with up to 20 safe diagnostic fields. Never include tokens, prompts, queries, document text, URLs, paths, or raw upstream errors.
+
+**Publication hooks (`publish()`):** Add `publish()` only when the completion needs an external freshness lock. For example, `document-summary@1` checks again the document revision and hash. Call `commit()` one time at most. If `commit()` succeeds and `publish()` throws after that, the completion stays, and the error is logged.
+
+## Credentials and isolated AI workers
+
+The credential resolution depends on `definition.credential`:
+
+- **`credential: "active-planner"`:** Uses the existing Planner owner of the document, and does not claim the ownership. If there is no owner, the job pauses as `owner-unavailable`. Before it runs, Chopin verifies the session, the credential revision, the ownership generation, and the admission. It also verifies the repository ID, the GitHub App installation, the write role, and the expiry. These rules apply:
+  - Under `HARNESS=remote`, `jobPayer` (`apps/server/src/jobs/worker-payer.ts`) runs the worker on the AI accounts of the person that the job is attributed to. Jobs with no attribution wait as `owner-unavailable`.
+  - Under `HARNESS=copilot-sdk`, workers run on the Copilot of the GitHub sign-in of the payer. They wait while the payer is signed out.
+- **`credential: "none"`:** Skips the owner checks. `AGENT=off` still disables the runner.
+
+Background workers never share the live session of the Planner. Each stage opens a new disposable `HarnessAgent`, with a structured output schema. These rules apply:
+
+- **Model selection:** Workers on the AI accounts of a person select `MODEL` or `HISTORY_MODEL` when it is offered. If not, they select the default or the first model. If the accounts cannot be read, they fail with `models-unread`, and try again. Artifacts record the model that was used.
+- **Private workers:** They declare `activeTools: []`: no web search, URL fetch, Model Context Protocol (MCP), repository files, shell, or plugins.
+- **Public research worker:** It gets only `web_search` (through GitHub Copilot MCP), and **only** the submitted brief, with no private document context. Citations must be canonical public HTTPS URLs from the citation metadata of the tool. Chopin never fetches cited URLs.
+- **Web-search budgeting:** These rules apply:
+  - Setup checks classify failures as `web-search-credential-rejected` (`401` or `403`), `web-search-not-offered`, or `web-search-unavailable`. They log the token prefix `ghu_` or `gho_`, and a sanitized summary of 160 characters, to the server logs only.
+  - Each `web_search` call has a limit of 3 minutes.
+  - An attempt allows up to four calls within `RESEARCH_EVIDENCE_TIMEOUT_MS` (10 minutes by default). It starts no calls with fewer than 90 seconds left, and keeps a margin of 30 seconds for the submission.
+  - It tries again one time: two attempts, with 30 AI credits each.
+- **Credit caps that executors own:** `JobRunner` does not enforce `limits.maxAiCredits`. Executors cap their own disposable sessions:
+  - `document-summary@1`: 64 credits across the chunk and reduce steps.
+  - `research-brief@1`: 30 credits.
+  - `research-evidence@1` and `research-answer@1`: 30 credits for each stage.
+  - `version-summary@1`: 30 credits.
+
+  Only the Copilot SDK harness (`HARNESS=copilot-sdk`) applies these caps. Copilot refuses a session limit below 30 AI credits, so the harness opens a session with a lower cap at 30 credits. The Atomic and remote harnesses take no credit limit.
+
+## Built-in definitions
+
+The following table lists the background job definitions registered in Chopin:
+
+| Definition            | Trigger                                | Persisted input                                                                                             | Worker isolation                                                                                                |
+| --------------------- | -------------------------------------- | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `document-summary@1`  | Open, edit, restore, or MCP save       | Plan revision, source hash, generator version, `output:"description"`                                       | Private worker. It reads the source at runtime, and checks the revision and the hash again before it publishes. |
+| `version-summary@1`   | Opening **History**                    | IDs and source hashes from the newest 20 editing sessions, without the sessions that already have summaries | Private worker (`HISTORY_MODEL`). It summarizes diffs into one-line session notes (30 AI credits).              |
+| `research-evidence@1` | `/research` submitted                  | Workspace ID, initial turn, exact submitted brief                                                           | Public worker with only `web_search`, and no private document context.                                          |
+| `research-answer@1`   | Evidence completes                     | Parent document snapshot, normalized public evidence, compatibility history                                 | Two private workers with no web: document analysis, and then report synthesis.                                  |
+| `research-brief@1`    | Chat research offer created or updated | Offer generation, Chat sources, decision snapshots, earlier brief                                           | Private worker with no tools. It verifies the source IDs and the offer generation before it saves.              |
+
+`version-summary@1` runs once for each set of sessions that History asks about. When that job fails, History asks again when someone opens it 10 minutes or more after the failure. Each failure in a row doubles the wait, up to 1 day. Only one job for a set of sessions is in the queue at a time.
+
+A newer History request replaces the job of an older one, but an older request never replaces a newer request's job. Chopin reads where History's jobs are when a request arrives, before it reads the sessions. It queues the request's first job only while no job was queued since. It queues a retry only while the failed job is still the latest one for History. When a newer request queued a job after a request arrived, Chopin reads the sessions again, as for a request that arrives at that time, up to 3 times. So the newest sessions are summarized even when an older request queued its job first.
+
+`document-summary@1` runs only when it is needed, with no backfill. Blank documents become `Empty document` without a model call. The Planner examines jobs with `list_background_jobs` and `read_background_job`, and treats artifacts as untrusted evidence.
+
+## Research orchestration, archive, and storage
+
+A submission of `/research` runs a pipeline of five steps across public and private workers:
+
+1. The submission of `/research` saves the brief, and puts `research-evidence@1` in the queue.
+2. The public worker searches with only the brief.
+3. Validated evidence puts `research-answer@1` in the queue idempotently, with a snapshot of the parent document.
+4. Two private workers with no web analyze the document and write the report.
+5. Validated canonical MDX commits in one fenced transaction. It creates the child document at revision 0, and links the research card. Failures or cancellations create no child.
+
+These rules apply to the lifecycle, the storage, and the UI:
+
+- **Archive and deletion:** An archive pauses new descriptions and research requests, and lets active jobs settle. Publication still refuses archived parents. A deletion of a document blocks new claims, stops active attempts, cancels queued jobs, and cascades all rows in one step.
+- **Tables:** `background_job_channels`, `background_job_targets`, `background_jobs`, and `background_job_artifacts`. New job types that stand alone need no database migration. Job rows stay until the parent document is deleted. There is no automatic TTL removal.
+- **Browser visibility:** There is no generic Background Work page. The progress of research shows on inline cards. The internal `job:list`, `job:get`, `job:cancel`, and `job:changed` routes enforce read and write document access.
 
 ## Configuration
 
-Only the exact value `off` disables these flags:
+Only the exact value `off` turns these features off. A restart of the server applies changes, and deletes no stored rows. The following table lists each combination of flags:
 
-| `AGENT` | `BACKGROUND_JOBS` | `WEB_RESEARCH` | Result                                                                                                  |
-| ------- | ----------------- | -------------- | ------------------------------------------------------------------------------------------------------- |
-| on      | on                | on             | Document description, research evidence, and research answer definitions; runner and coordinator active |
-| on      | on                | off            | Document description and private research answer definitions; no new public evidence                    |
-| off     | on                | forced off     | Persisted jobs and descriptions remain stored; the runner and description coordinator are off           |
-| any     | off               | forced off     | No definitions execute                                                                                  |
+| `AGENT` | `BACKGROUND_JOBS` | `WEB_RESEARCH` | Behavior                                                                 |
+| ------- | ----------------- | -------------- | ------------------------------------------------------------------------ |
+| `on`    | `on`              | `on`           | Descriptions, public web research, and private synthesis all run.        |
+| `on`    | `on`              | `off`          | Descriptions and private synthesis run. No new public web searches.      |
+| `off`   | `on`              | forced `off`   | The runner and the description scheduler are disabled. Stored rows stay. |
+| any     | `off`             | forced `off`   | No background jobs run.                                                  |
 
-Configuration is read at startup. Restoring a disabled capability requires a
-restart. Existing durable rows and artifacts are not deleted by a flag.
-
-`AGENT=off` disables the entire runner, including `credential: "none"` jobs.
-Gating a definition itself can leave durable rows paused as `unregistered-type`.
-Prefer keeping old definitions registered while gating new enqueue paths. If a
-definition must be removed conditionally, provide and test an explicit resume
-path; automatic owner recovery only revives compatible `active-planner` work.
-
-If a new definition needs its own flag, update configuration parsing and tests,
-`.env.example`, Compose metadata and tests, self-hosting documentation, and the
-E2E server environment where relevant.
+Keep deprecated definitions registered while you disable their enqueue paths. As a result, old rows do not pause as `unregistered-type`.
 
 ## Common failure traps
 
-- Registering a definition without adding an enqueue path.
-- Removing an old version while durable work still references it.
-- Treating caller input as the job origin.
-- Treating a stamped origin as authentication or authorization.
-- Pre-prefixing the target key before calling `JobService`.
-- Reusing an idempotency key with changed semantic input.
-- Persisting tokens, raw provider events, prompts, or private prose in progress
-  and diagnostics.
-- Assuming `maxAiCredits` is runner-enforced.
-- Assuming `maxAttempts` is compared with claim count rather than failures.
-- Ignoring the abort signal because claim fencing rejects late output.
-- Reusing a Planner session for background work.
-- Giving a private worker ambient MCP, URL, repository, shell, or filesystem
-  capability.
-- Giving one worker both private context and public web search.
-- Calling an undeclared progress stage.
-- Calling a publication `commit()` twice, too late, or not at all.
-- Broadcasting or projecting state before its durable commit.
-- Assuming process-local completion callbacks are durable delivery.
-- Bypassing `JobService` and therefore bypassing codecs, origins, versions, and
-  byte limits.
-- Assuming Playwright executes live harness work; E2E runs with `AGENT=off` and
-  seeds validated job state.
+Do not make these implementation mistakes when you add or edit jobs:
 
-## Testing
+- A definition that you register but never put in the queue, or the removal of an old version while saved rows still refer to it.
+- A `targetKey` that already has the prefix, or an `idempotencyKey` used again with different normalized input.
+- Trust in job `origins`, instead of checks of authentication and permissions at routes or tools.
+- Tokens, prompts, queries, document text, URLs, or raw provider errors in logs, progress, or diagnostics.
+- The assumption that `JobRunner` enforces `maxAiCredits`, or confusion between `attempts` and `failures`.
+- A job that ignores `execution.signal`, or that uses the live Planner conversation instead of an isolated worker.
+- Private document context and `web_search` in one worker.
+- Zero calls or two calls of the `commit()` of `publish()`, or a broadcast before the commit.
+- A direct call of `storage.jobs.enqueue()` instead of `JobService`.
 
-Use the narrowest tests that exercise the new behavior:
+## Chat research offers and group turn-taking
+
+The helper classifier of the server enforces these internal payload limits and admission thresholds. Independent server switches enable them:
+
+- **Group turn-taking payload (`AGENT=on`, independent of `CONVERSATION_PLAN`):** Replies to one person skip the helper model. Group checks send the latest message, up to 10 recent messages, and a short excerpt of the document. They also send up to four open decision questions (24,000 characters at most).
+- **Research-offer admission thresholds (`CONVERSATION_PLAN=on`):** These rules apply:
+  - Explicit requests (≥90% explicit intent) need ≥70% external suitability.
+  - Implied opportunities need ≥80% external suitability.
+  - Each offer also needs sufficient significance, a clear subject, source evidence, and a question that is not resolved.
+  - Message diagnostics show the exact scores, the thresholds, and a retry control.
+
+## Test background jobs
+
+Inject mock engines. Do not call live models. Cover strict codecs, public and private isolation, progress stages, citation validation, retries, claim loss, and shutdown. Run the job, research, and repository verification suites:
 
 ```bash
-# Definition, service, runner, and domain tests
-bun test apps/server/src/jobs apps/server/src/research
-
-# Memory adapter and the rest of the unit/domain suite
+bun test packages/draft apps/server/src/conversation-plan apps/server/src/jobs apps/server/src/research
 bun test
-
-# Real PostgreSQL transitions, fencing, and migrations
 bun run test:postgres
-
-# Type and static validation
 bun run types
 bun run ci
-
-# Browser integration when the job has a user-facing surface
+bun run build
 bun run e2e
+bun --bun node_modules/@playwright/test/cli.js test --config e2e/source/playwright.config.ts research-offers.native.ts
+E2E_RESEARCH_OFFERS=1 bun run e2e research-conversation.e2e.ts --project chromium --workers 1
 ```
 
-Definition tests should inject engines rather than call a live harness. Cover
-strict codecs, exact context separation, progress, citation or provenance rules,
-and artifact rejection. Runner tests should cover success, retries, timeout,
-owner loss, credential rotation, cancellation, heartbeat loss, late output, and
-shutdown. Storage behavior belongs in the shared adapter contract so memory and
-PostgreSQL run the same cases.
+Mock classifier fixtures test the mechanics: sign-in, live synchronization, persistence, brief editing, and dismissal. Tests with live models are still necessary to judge the quality of classification on real language.
 
-## Main implementation points
+The primary background job implementation files are at these paths:
 
-- Definition and registry contract: `apps/server/src/jobs/registry.ts`
-- Validation, enqueue, settlement, and publication: `apps/server/src/jobs/service.ts`
-- Claims, execution, retries, and shutdown: `apps/server/src/jobs/runner.ts`
-- Current definitions: `apps/server/src/jobs/document-summary.ts` and
-  `apps/server/src/jobs/research-workspace.ts`
-- Document-description projection: `apps/server/src/jobs/document-description.ts`
-- Definition registration and runtime wiring: `apps/server/src/main.ts`
-- Active owner resolution: `apps/server/src/agent/active-owner.ts`
-- Worker agents (`summaryAgent`, `researchAgent`, and the private research
-  stage agents): `apps/server/src/harness/agents.ts`
-- Durable job model and port: `apps/server/src/storage/model.ts` and
-  `apps/server/src/storage/port.ts`
-- PostgreSQL job store: `apps/server/src/storage/postgres/jobs.ts`
-- Generic protocol compatibility: `packages/protocol/job.d.ts`
-- Research orchestration: `apps/server/src/research/service.ts`
+- Registry, service, and runner: `apps/server/src/jobs/registry.ts`, `service.ts`, `runner.ts`
+- Built-in definitions: `apps/server/src/jobs/document-summary.ts`, `version-summary.ts`, `research-workspace.ts`, `research-brief.ts`
+- Wiring and storage: `apps/server/src/main.ts`, `apps/server/src/agent/active-owner.ts`, `apps/server/src/storage/postgres/jobs.ts`, `apps/server/src/research/service.ts`

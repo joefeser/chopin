@@ -1,10 +1,13 @@
-import { displayTitle } from "@chopin/dialect";
+import { z } from "zod";
+import { displayTitle, normalizeDocumentTitle, validDocumentTitleText } from "@chopin/dialect";
 import * as Plan from "../plan/service";
 import { mayDeleteDocument } from "@chopin/protocol/document-delete";
 import { documentPath } from "@chopin/protocol/document-url";
 import { MAX_GITHUB_REFERENCES, parseGitHubReferenceKey } from "@chopin/protocol/github-reference";
 
 import { ownOrigin } from "../auth/config";
+import { withOs } from "../experiments/needs";
+import { unreadBody } from "../experiments/unread-body";
 import { GitHubError } from "../github/client";
 import { StorageError } from "../storage/errors";
 
@@ -12,6 +15,7 @@ import { documentTitles } from "./document-title";
 import { isChannelId, newChannelId } from "./id";
 import { documentSlug } from "./slug";
 import { normalizedTitle } from "./title";
+import { retryLater } from "../http/unavailable";
 
 import type { HostedAuth } from "../auth/routes";
 import type { DeleteOutcome, Deleter } from "./deletion";
@@ -138,19 +142,56 @@ function archived(url: URL): boolean | undefined {
 	return true;
 }
 
-async function requestedBody(request: Request): Promise<Record<string, unknown> | undefined> {
+/** The most a document route reads of a request's body. */
+const MAX_BODY_BYTES = 4_096;
+
+/** A request's JSON body, or why it can't be read: there is none, it's too large, or it isn't JSON. */
+async function bodyOf(request: Request): Promise<{ value: unknown } | { refused: string }> {
+	let tooLarge = { refused: `The request body is larger than ${MAX_BODY_BYTES} bytes.` };
 	let length = Number(request.headers.get("content-length") || "0");
-	if (Number.isFinite(length) && length > 4_096) return undefined;
-	let source = await request.text();
-	if (new TextEncoder().encode(source).length > 4_096) return undefined;
+	if (Number.isFinite(length) && length > MAX_BODY_BYTES) return tooLarge;
+	// Its bytes as sent are counted, a byte order mark too, and no more are read than the limit.
+	let chunks: Uint8Array[] = [];
+	let size = 0;
+	for await (let chunk of request.body ?? []) {
+		size += chunk.length;
+		if (size > MAX_BODY_BYTES) return tooLarge;
+		chunks.push(chunk);
+	}
+	let source = new TextDecoder().decode(Buffer.concat(chunks));
+	if (!source.trim()) return { refused: "The request has no body: send its fields as JSON." };
 	try {
-		let value = JSON.parse(source) as unknown;
-		if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-		return value as Record<string, unknown>;
-	} catch {
-		return undefined;
+		return { value: JSON.parse(source) as unknown };
+	} catch (error) {
+		return { refused: unreadBody(error)! };
 	}
 }
+
+async function requestedBody(request: Request): Promise<Record<string, unknown> | undefined> {
+	let read = await bodyOf(request);
+	if (!("value" in read)) return undefined;
+	let { value } = read;
+	return value && typeof value === "object" && !Array.isArray(value)
+		? value as Record<string, unknown>
+		: undefined;
+}
+
+/** What a request to make a document may say: its title, and the OS its Planner runs on. */
+const createdDocument = z.object({
+	title: z.string().refine(validDocumentTitleText, {
+		params: {
+			needs:
+				"can't hold control characters other than tabs and line breaks, unpaired surrogates, or U+FFFD",
+		},
+	})
+		.optional(),
+	os: z.enum(["linux", "windows"]).optional(),
+	/** Another document's saved point the new document's Planner starts from, its files only. */
+	fork: z.object({
+		document: z.string().min(1).max(256),
+		generation: z.number().int().min(1),
+	}).strict().optional(),
+}).strict();
 
 function titleOf(
 	body: Record<string, unknown> | undefined,
@@ -160,13 +201,6 @@ function titleOf(
 	if (body.title === undefined) return { valid: optional };
 	let title = normalizedTitle(body.title);
 	return title !== undefined ? { valid: true, title } : { valid: false };
-}
-
-async function requestedTitle(
-	request: Request,
-	optional: boolean,
-): Promise<{ title?: string; valid: boolean }> {
-	return titleOf(await requestedBody(request), optional);
 }
 
 async function failure(err: unknown, _request: Request, auth: HostedAuth): Promise<Response> {
@@ -184,10 +218,11 @@ async function failure(err: unknown, _request: Request, auth: HostedAuth): Promi
 			: err.failure === "unavailable"
 			? 503
 			: 500;
-		return json(
+		let response = json(
 			{ error: status === 503 ? "storage is unavailable" : "channel storage failed" },
 			status,
 		);
+		return status === 503 ? retryLater(response) : response;
 	}
 	return json({ error: "request failed" }, 500);
 }
@@ -272,6 +307,24 @@ export function registerChannelRoutes(
 		onChannelRenamed?: (channel: ChannelRecord) => void;
 		/** A person created a document. */
 		onChannelCreated?: (channel: ChannelRecord) => void;
+		/**
+		 * Starting a new document's Planner from another document's saved point: `refusal` answers
+		 * before the document is made where it can't, and `start` keeps it on the new document, or
+		 * answers why not. None where this Chopin keeps no saved points.
+		 */
+		fork?: {
+			refusal: (
+				source: string,
+				generation: number,
+				repositoryId: string,
+			) => Promise<Response | undefined>;
+			start: (
+				document: string,
+				source: string,
+				generation: number,
+				by: string,
+			) => Promise<Response | undefined>;
+		};
 		renameChannel?: (id: string, title: string) => Promise<RenameResult>;
 		/** Turns a document's Full width on or off; announced through `onChannelRenamed`. */
 		setFullWidth?: (id: string, fullWidth: boolean) => Promise<RenameResult>;
@@ -287,13 +340,20 @@ export function registerChannelRoutes(
 			| { kind: "invalid"; message: string }
 		>;
 		/**
-		 * Asks for one-line summaries of these sessions; "unavailable" when no Planner owner can
-		 * write them now. Absent when the hosted agent or background jobs are off.
+		 * Asks for one-line summaries of these sessions for `by`, who opened History, on whose AI
+		 * accounts they are written where each person's work runs on their own; "unavailable" when no
+		 * Planner owner can write them now, and "no-ai-account" when `by` has no AI account to write
+		 * them on. Absent when the hosted agent or background jobs are off.
 		 */
 		onVersionSummaries?: (
 			channelId: string,
-			versions: { id: string; sourceHash: string }[],
-		) => Promise<"pending" | "unavailable">;
+			read: () => Promise<{ id: string; sourceHash: string }[]>,
+		) => Promise<{
+			versions: { id: string; sourceHash: string }[];
+			ask: (
+				by: { userId: string; handle: string },
+			) => Promise<"pending" | "unavailable" | "no-ai-account" | "complete">;
+		}>;
 		random?: () => number;
 		references?: GitHubReferences;
 	},
@@ -377,14 +437,43 @@ export function registerChannelRoutes(
 				if (!repo.permissions.push && !repo.permissions.admin) {
 					return json({ error: "repository write access is required" }, 403);
 				}
-				let title = await requestedTitle(request, true);
-				if (!title.valid) {
-					return json({ error: "title must be a string" }, 400);
+				let read = await bodyOf(request);
+				if ("refused" in read) {
+					return json({ error: "invalid-request", message: read.refused }, 400);
 				}
+				let asked = createdDocument.safeParse(read.value);
+				if (!asked.success) {
+					return json(
+						{ error: "invalid-request", message: unreadBody(asked.error, createdDocument) },
+						400,
+					);
+				}
+				// The OS its Planner runs on, the pool's default unless asked for: it may change until its
+				// Planner starts. A fork's is its source's, Linux.
+				let { os, fork } = asked.data;
+				if (fork) {
+					if (!options.fork) {
+						return json({
+							error: "snapshot-images-off",
+							message:
+								"Snapshot images are off on this Chopin, so its Planners keep no saved points. Ask its operator to set SNAPSHOT_IMAGES=on as well as SNAPSHOT_STORE_URL.",
+						}, 404);
+					}
+					if (os === "windows") {
+						return json({
+							error: "fork-unavailable",
+							message: "A document started from a saved point runs on Linux, as its source does.",
+						}, 409);
+					}
+					let refused = await options.fork.refusal(fork.document, fork.generation, repo.id);
+					if (refused) return refused;
+					os = "linux";
+				}
+				let title = asked.data.title === undefined
+					? undefined
+					: normalizeDocumentTitle(asked.data.title);
 				let channel: ChannelRecord | undefined;
-				let candidates = title.title === undefined
-					? documentTitles(options.random)
-					: [title.title];
+				let candidates = title === undefined ? documentTitles(options.random) : [title];
 				for (let candidate of candidates) {
 					try {
 						channel = await auth.storage.channels.create({
@@ -396,11 +485,12 @@ export function registerChannelRoutes(
 							initial: await Plan.initial("", undefined, candidate),
 							createdBy: session.user.id,
 							now: auth.clock(),
+							...(os ? { needs: withOs([], os) } : {}),
 						});
 						break;
 					} catch (err) {
 						if (
-							title.title !== undefined || !(err instanceof StorageError)
+							title !== undefined || !(err instanceof StorageError)
 							|| err.failure !== "conflict"
 						) {
 							throw err;
@@ -408,6 +498,23 @@ export function registerChannelRoutes(
 					}
 				}
 				if (!channel) throw new StorageError("conflict", "could not reserve a generated title");
+				if (fork) {
+					// The source changed since it was checked: the new document goes again, as it was never
+					// shown.
+					let refused = await options.fork!.start(
+						channel.id,
+						fork.document,
+						fork.generation,
+						session.user.id,
+					);
+					if (refused) {
+						await options.onChannelDeleted(channel.id, {
+							id: session.user.id,
+							login: session.user.login,
+						});
+						return refused;
+					}
+				}
 				options.onChannelCreated?.(channel);
 				return json(
 					{
@@ -471,7 +578,7 @@ export function registerChannelRoutes(
 		}
 	});
 
-	/** The document's editing sessions, newest first, for its Activity panel. */
+	/** The document's editing sessions, newest first, each with everyone who edited in it, for Activity. */
 	router.on("GET", "/api/channels/:channelId/versions", async (request, _url, params) => {
 		try {
 			let readable = await readableChannel(auth, request, params.channelId!);
@@ -495,6 +602,7 @@ export function registerChannelRoutes(
 					...(version.authorLogin
 						? { author: versionAuthor(version.authorLogin, version.authorAvatarUrl) }
 						: {}),
+					authors: version.authors.map(author => versionAuthor(author.login, author.avatarUrl)),
 				})),
 			});
 		} catch (err) {
@@ -526,7 +634,9 @@ export function registerChannelRoutes(
 	/**
 	 * Requests summaries for the newest sessions on show that have none, so History can fill its
 	 * rows in. Any reader may ask: it changes no document, and one request per sessions-and-sources
-	 * runs once.
+	 * runs once, on the AI accounts of whoever asked first; a summary written is every reader's.
+	 * One that would run on the asker's accounts, and they have none, is `unavailable` with the
+	 * reason `no-ai-account`.
 	 */
 	router.on(
 		"POST",
@@ -539,11 +649,23 @@ export function registerChannelRoutes(
 				let readable = await readableChannel(auth, request, params.channelId!);
 				if (readable instanceof Response) return readable;
 				if (!options.onVersionSummaries) return json({ state: "unavailable" });
-				let wanted = (await auth.storage.versions.list(readable.id, MAX_SUMMARIZED_VERSIONS))
-					.filter(version => !version.summary)
-					.map(version => ({ id: version.id, sourceHash: version.sourceHash }));
-				if (wanted.length === 0) return json({ state: "complete" });
-				return json({ state: await options.onVersionSummaries(readable.id, wanted) });
+				let channelId = readable.id;
+				let read = async () =>
+					(await auth.storage.versions.list(channelId, MAX_SUMMARIZED_VERSIONS))
+						.filter(version => !version.summary)
+						.map(version => ({ id: version.id, sourceHash: version.sourceHash }));
+				// History's jobs are read as the request arrives, then its sessions: its summaries are queued
+				// only where no request that read its sessions after it has queued its own meanwhile.
+				let summaries = await options.onVersionSummaries(channelId, read);
+				if (summaries.versions.length === 0) return json({ state: "complete" });
+				let session = await auth.sessions.authenticate(request);
+				if (!session) return json({ error: "authentication required" }, 401);
+				let state = await summaries.ask({ userId: session.user.id, handle: session.user.login });
+				return json(
+					state === "no-ai-account"
+						? { state: "unavailable", reason: "no-ai-account" }
+						: { state },
+				);
 			} catch (err) {
 				return failure(err, request, auth);
 			}
@@ -817,7 +939,7 @@ export function registerChannelRoutes(
 			) return json({ error: "repository write access is required" }, 403);
 			// Kept first, so a machine whose Planner of it starts again starts afresh (its disk goes).
 			await auth.storage.channels.markPlannerReset(channel.id, auth.clock());
-			let stored = await auth.storage.collaboration.load(channel.id, auth.clock());
+			let stored = await Plan.loadStored(auth.storage, channel.id, auth.clock());
 			let owner = stored?.agent;
 			if (owner?.ownerSessionId) {
 				await auth.storage.channels.clearAgentOwner(

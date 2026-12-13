@@ -34,6 +34,7 @@ import {
 	$createCodeBlockNode,
 	$createColumnNode,
 	$createColumnsNode,
+	$createDetailsNode,
 	$createImageNode,
 	$createMathNode,
 	$createTabNode,
@@ -52,6 +53,7 @@ import { $createParagraphNode, $createTextNode, $insertNodes } from "lexical";
 import {
 	BulletedListIcon,
 	CheckIcon,
+	ChevronIcon,
 	CodeIcon,
 	ColumnsIcon,
 	DiagramIcon,
@@ -68,6 +70,7 @@ import {
 } from "@chopin/icons";
 
 import { $insertBlock, $leaveForBlock, $openBlock, insertList } from "./block-target";
+import { $caretDetails, OPEN_DETAILS_COMMAND } from "../widgets/details";
 import { askForUrl } from "./url";
 import { placeSurface } from "./placement";
 import { OPEN_INVESTIGATION_COMMAND, OPEN_RESEARCH_COMMAND } from "./research";
@@ -288,6 +291,21 @@ const COMMANDS: SlashCommand[] = [
 		run: placed(editor => insertContainer(editor, () => $createCalloutNode(ulid())), "Callout"),
 	},
 	{
+		id: "details",
+		label: "Disclosure",
+		hint: "A summary line over blocks a reader opens",
+		icon: ChevronIcon,
+		group: "Blocks",
+		keywords: ["details", "toggle", "collapse", "fold", "summary", "expand"],
+		kind: "insert",
+		run: placed(editor => {
+			insertContainer(editor, () => $createDetailsNode());
+			// Open for the person who made it, even once the caret leaves.
+			let made = $caretDetails()?.getKey();
+			if (made) editor.dispatchCommand(OPEN_DETAILS_COMMAND, made);
+		}, "Details"),
+	},
+	{
 		id: "table",
 		label: "Table",
 		hint: "Rows and columns",
@@ -425,7 +443,7 @@ const COMMANDS: SlashCommand[] = [
 	{
 		id: "investigate",
 		label: "Investigate",
-		hint: "Ask your local agent to try it in code",
+		hint: "Have a machine try it in code",
 		icon: InvestigationIcon,
 		group: "Research",
 		keywords: ["investigate", "investigation", "experiment", "spike"],

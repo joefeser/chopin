@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { keyVaultKeyId } from "../azure/key-vault";
+import { UNWRAPPED_FOR_MS } from "../auth/sealing";
 import { createHash } from "node:crypto";
 
 import { AI_LAUNCH_HEADER } from "@chopin/protocol/ai-credentials";
@@ -8,11 +10,14 @@ import { Machines } from "../auth/machines";
 import { Sessions } from "../auth/session";
 import { Router } from "../http/router";
 import { testLease } from "../storage/contract-support";
+import { StorageUnreachable } from "../storage/errors";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { AiCredentials } from "./credentials";
 import { aiProxy, claudeSignInBody } from "./proxy";
 import { githubSignIn, registerAiRoutes } from "./routes";
+import { storedMachineMay } from "../testing/machine-may";
 
+import type { CredentialVault } from "../auth/sealing";
 import type {
 	AiCredentialSummary,
 	AiProviderGrant,
@@ -82,8 +87,9 @@ function chatgptCallback(url: URL, code = "chatgpt-code", clientId = "app_issued
 
 type TokenReply = (fields: Record<string, string>) => Response | Promise<Response>;
 
-async function setup() {
+async function setup(options: { vault?: CredentialVault; writer?: () => boolean } = {}) {
 	let now = new Date("2026-10-09T12:00:00.000Z");
+	let steady = 0;
 	let clock = () => now;
 	let storage = new MemoryStorage();
 	await storage.users.put({ id: "U_mona", login: "mona", avatarUrl: "avatar", now });
@@ -109,13 +115,9 @@ async function setup() {
 		admission: new Admission(config, github, () => now.getTime()),
 		sessions,
 		machines: new Machines(storage, clock, {
-			origin: ORIGIN,
-			clientId: "client-id",
 			key: new Uint8Array(32).fill(9),
-			refresh: async () => grant("ghu_machine"),
 			lease: () => lease,
 		}),
-		pairings: {},
 		clock,
 	};
 	let issued = 0;
@@ -157,9 +159,13 @@ async function setup() {
 	let keyChecks = fake(() => Response.json({ data: [] }));
 	let credentialOptions: ConstructorParameters<typeof AiCredentials>[0] = {
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		key: config.encryptionKey,
+		...(options.vault ? { vault: options.vault } : {}),
+		...(options.writer ? { writer: options.writer } : {}),
 		origin: ORIGIN,
 		clock,
+		monotonic: () => steady,
 		githubToken: githubSignIn(auth),
 		copilotToken: async () => undefined,
 		upstreams: { openai: keyChecks.url, anthropic: keyChecks.url },
@@ -289,10 +295,20 @@ async function setup() {
 		restarted: () => new AiCredentials(credentialOptions),
 		advance(ms: number) {
 			now = new Date(now.getTime() + ms);
+			steady += ms;
+		},
+		/** The wall clock alone moves by `ms`: set back, or a suspend the monotonic clock doesn't count. */
+		step(ms: number) {
+			now = new Date(now.getTime() + ms);
 		},
 		now: () => now,
 	};
 }
+
+type World = Awaited<ReturnType<typeof setup>>;
+
+/** A key version as Key Vault names it, for sign-ins sealed under Key Vault. */
+const KEY_ID = "https://chopin.vault.azure.net/keys/credentials/0123456789abcdef0123456789abcdef";
 
 /** Answers refreshes as a provider that rotates refresh tokens does: a spent one is refused. */
 function rotating(provider: string, extra: Record<string, string> = {}): TokenReply {
@@ -391,6 +407,14 @@ describe("Sign in with ChatGPT", () => {
 				"This address is from another sign-in. Paste the one from the sign-in you just opened.",
 			],
 			[
+				"http://127.0.0.1:1455/auth/callback?error=access_denied&state=another",
+				"This address is from another sign-in. Paste the one from the sign-in you just opened.",
+			],
+			[
+				"http://127.0.0.1:1455/auth/callback?error=access_denied",
+				"This address is from another sign-in. Paste the one from the sign-in you just opened.",
+			],
+			[
 				`http://127.0.0.1:1455/auth/callback?code=c&state=${state}`,
 				"This address has no client ID from ChatGPT. Start again.",
 			],
@@ -458,6 +482,31 @@ describe("Sign in with ChatGPT", () => {
 		expect((await response.json() as { restart?: boolean }).restart).toBe(true);
 		expect(world.chatgptAuth.seen).toHaveLength(0);
 	});
+
+	for (
+		let [how, pass] of [
+			["when the wall clock is set back an hour", (world: World, ms: number) => {
+				world.step(-60 * 60_000);
+				world.advance(ms);
+			}],
+			["across a suspend, which only the wall clock counts", (world: World, ms: number) => {
+				world.step(ms);
+			}],
+		] as const
+	) {
+		it(`lets a sign-in lapse after fifteen minutes ${how}`, async () => {
+			let world = await setup();
+			let url = await world.start("chatgpt");
+			pass(world, 15 * 60_000);
+			let response = await world.finish("chatgpt", world.chatgptCallback(url));
+			expect(response.status).toBe(422);
+			expect(await response.json()).toEqual({
+				error: "This ChatGPT sign-in has ended. Start it again.",
+				restart: true,
+			});
+			expect(world.chatgptAuth.seen).toHaveLength(0);
+		});
+	}
 
 	it("saves nothing from a sign-in whose exchange finishes after ChatGPT was disconnected", async () => {
 		let world = await setup();
@@ -780,6 +829,30 @@ describe("a subscription's stand-ins", () => {
 		expect(listed.rejectedAt).toBeUndefined();
 	});
 
+	it("name a sign-in by the same account id across its token's renewals and a restart, and a new sign-in by another", async () => {
+		let world = await setup();
+		await world.signInClaude();
+		let { claude } = await world.launch();
+		let first = claude!.account;
+		expect(first).toMatch(/^[A-Za-z0-9_-]{22}$/);
+		world.refusals.claude = 1;
+		let headers = { authorization: `Bearer ${claude!.placeholder}` };
+		expect((await world.call(claude!, "/v1/messages", headers)).status).toBe(401);
+		expect((await world.call(claude!, "/v1/messages", headers)).status).toBe(200);
+		expect(world.claudeAuth.seen).toHaveLength(2);
+		expect((await world.launch()).claude!.account).toBe(first);
+		let restarted = await world.restarted().launch({
+			userId: "U_mona",
+			expiresAt: new Date(world.now().getTime() + 86_400_000),
+		});
+		expect(restarted.grants.find(grant => grant.provider === "claude")!.account).toBe(first);
+
+		await world.signInClaude();
+		let again = (await world.launch()).claude!.account;
+		expect(again).not.toBe(first);
+		expect(JSON.stringify([first, again])).not.toMatch(/claude-(access|refresh)/);
+	});
+
 	it("keep the current token refused when a refusal of an older one arrives late", async () => {
 		let world = await setup();
 		await world.signInClaude();
@@ -1040,6 +1113,192 @@ describe("a subscription's stand-ins", () => {
 		]);
 		let listed = (await world.list()).find(value => value.provider === "chatgpt")!;
 		expect(listed.rejectedAt).toBeUndefined();
+	});
+
+	it("renew a sign-in sealed under Key Vault only once Key Vault can seal the renewed pair, and never lose it", async () => {
+		let state = { wraps: true, unwraps: true, kept: new Map<string, Uint8Array>() };
+		let key: CredentialVault["key"] = {
+			id: keyVaultKeyId(
+				"https://chopin.vault.azure.net/keys/credentials",
+				"CREDENTIAL_KEY_VAULT_KEY",
+			),
+			wrap: async (_algorithm, dataKey) => {
+				if (!state.wraps) throw new Error("Key Vault refused");
+				let handle = crypto.getRandomValues(new Uint8Array(256));
+				state.kept.set(Buffer.from(handle).toString("hex"), dataKey.slice());
+				return { keyId: `${KEY_ID}`, value: handle };
+			},
+			unwrap: async (_algorithm, wrapped, keyId) => {
+				if (!state.unwraps) throw new Error("Key Vault refused");
+				return { keyId, value: state.kept.get(Buffer.from(wrapped).toString("hex"))!.slice() };
+			},
+		};
+		let world = await setup({ vault: { key, seal: "key-vault" } });
+		await world.signInChatgpt();
+		let { chatgpt } = await world.launch();
+		let headers = { authorization: `Bearer ${chatgpt!.placeholder}` };
+		world.advance(3600_000);
+		let store = world.storage.aiCredentials;
+		let before = await store.get("U_mona", "chatgpt");
+		let rotate = rotating("chatgpt", { scope: CHATGPT_SCOPE });
+
+		// Key Vault can't wrap before the renewal: the provider is asked nothing, nothing changes.
+		state.wraps = false;
+		world.chatgptReply.current = rotate;
+		expect((await world.call(chatgpt!, "/responses", headers)).status).not.toBe(200);
+		expect(world.chatgptAuth.seen).toHaveLength(1);
+		expect(await store.get("U_mona", "chatgpt")).toEqual(before);
+
+		// Key Vault fails while the provider rotates: the renewed pair is sealed and saved anyway.
+		state.wraps = true;
+		world.chatgptReply.current = fields => {
+			state.wraps = state.unwraps = false;
+			return rotate(fields);
+		};
+		expect((await world.call(chatgpt!, "/responses", headers)).status).toBe(200);
+		expect(world.upstreams.chatgpt.seen.at(-1)!.headers.authorization).toBe(
+			"Bearer chatgpt-renewed-1",
+		);
+		state.wraps = state.unwraps = true;
+		world.advance(3600_000);
+		world.chatgptReply.current = rotate;
+		expect((await world.call(chatgpt!, "/responses", headers)).status).toBe(200);
+		expect(
+			world.chatgptAuth.seen.slice(1).map(seen =>
+				new URLSearchParams(seen.body).get("refresh_token")
+			),
+		).toEqual(["chatgpt-refresh-1", "chatgpt-rotated-1"]);
+		expect(((await world.list()).find(value => value.provider === "chatgpt"))!.rejectedAt)
+			.toBeUndefined();
+	});
+
+	it("ask the provider nothing for a sign-in disconnected while Key Vault was wrapping its next key", async () => {
+		let kept = new Map<string, Uint8Array>();
+		let slow = { now: false };
+		let wrapping = Promise.withResolvers<void>();
+		let started = Promise.withResolvers<void>();
+		let key: CredentialVault["key"] = {
+			id: keyVaultKeyId(
+				"https://chopin.vault.azure.net/keys/credentials",
+				"CREDENTIAL_KEY_VAULT_KEY",
+			),
+			wrap: async (_algorithm, dataKey) => {
+				if (slow.now) {
+					started.resolve();
+					await wrapping.promise;
+				}
+				let handle = crypto.getRandomValues(new Uint8Array(256));
+				kept.set(Buffer.from(handle).toString("hex"), dataKey.slice());
+				return { keyId: KEY_ID, value: handle };
+			},
+			unwrap: async (_algorithm, wrapped, keyId) => ({
+				keyId,
+				value: kept.get(Buffer.from(wrapped).toString("hex"))!.slice(),
+			}),
+		};
+		let world = await setup({ vault: { key, seal: "key-vault" } });
+		await world.signInChatgpt();
+		let { chatgpt } = await world.launch();
+		world.advance(3600_000);
+		world.chatgptReply.current = rotating("chatgpt", { scope: CHATGPT_SCOPE });
+		slow.now = true;
+		let calling = world.call(chatgpt!, "/responses", {
+			authorization: `Bearer ${chatgpt!.placeholder}`,
+		});
+		await started.promise;
+		// Disconnected while Key Vault was still wrapping.
+		await world.credentials.disconnect("U_mona", "chatgpt");
+		wrapping.resolve();
+		expect((await calling).status).not.toBe(200);
+		expect(world.chatgptAuth.seen).toHaveLength(1);
+		expect(world.upstreams.chatgpt.seen).toHaveLength(0);
+	});
+
+	it("ask the provider nothing once this process stops being the writer while the sign-in is read again", async () => {
+		let writer = { now: true };
+		let wrapped = { now: false };
+		let kept = new Map<string, Uint8Array>();
+		let key: CredentialVault["key"] = {
+			id: keyVaultKeyId(
+				"https://chopin.vault.azure.net/keys/credentials",
+				"CREDENTIAL_KEY_VAULT_KEY",
+			),
+			wrap: async (_algorithm, dataKey) => {
+				wrapped.now = true;
+				let handle = crypto.getRandomValues(new Uint8Array(256));
+				kept.set(Buffer.from(handle).toString("hex"), dataKey.slice());
+				return { keyId: KEY_ID, value: handle };
+			},
+			unwrap: async (_algorithm, handle, keyId) => ({
+				keyId,
+				value: kept.get(Buffer.from(handle).toString("hex"))!.slice(),
+			}),
+		};
+		let world = await setup({ vault: { key, seal: "key-vault" }, writer: () => writer.now });
+		await world.signInChatgpt();
+		let { chatgpt } = await world.launch();
+		world.advance(3600_000);
+		world.chatgptReply.current = rotating("chatgpt", { scope: CHATGPT_SCOPE });
+		// The next writer takes over during the last read before the provider would be asked, which
+		// comes after Key Vault wrapped the renewed pair's key.
+		let store = world.storage.aiCredentials;
+		let get = store.get.bind(store);
+		wrapped.now = false;
+		store.get = async (...args) => {
+			let found = await get(...args);
+			if (wrapped.now) writer.now = false;
+			return found;
+		};
+		let answer = await world.call(chatgpt!, "/responses", {
+			authorization: `Bearer ${chatgpt!.placeholder}`,
+		});
+		expect(answer.status).not.toBe(200);
+		expect(world.chatgptAuth.seen).toHaveLength(1);
+		expect(world.upstreams.chatgpt.seen).toHaveLength(0);
+	});
+
+	it("answer a request storage can't serve with 503, to ask again in 5 s", async () => {
+		let world = await setup();
+		world.credentials.list = () => {
+			throw new StorageUnreachable("cannot reach storage", "connection refused", undefined);
+		};
+		let answer = await world.api("/api/ai/credentials");
+		expect([answer.status, answer.headers.get("retry-after")]).toEqual([503, "5"]);
+		expect(await answer.json()).toEqual({ error: "storage is unavailable" });
+	});
+
+	it("answer a request whose account Key Vault can't open now with 503, sending nothing", async () => {
+		let up = { now: true };
+		let kept = new Map<string, Uint8Array>();
+		let key: CredentialVault["key"] = {
+			id: keyVaultKeyId(
+				"https://chopin.vault.azure.net/keys/credentials",
+				"CREDENTIAL_KEY_VAULT_KEY",
+			),
+			wrap: async (_algorithm, dataKey) => {
+				let handle = crypto.getRandomValues(new Uint8Array(256));
+				kept.set(Buffer.from(handle).toString("hex"), dataKey.slice());
+				return { keyId: KEY_ID, value: handle };
+			},
+			unwrap: async (_algorithm, wrapped, keyId) => {
+				if (!up.now) throw new Error("Key Vault refused");
+				return { keyId, value: kept.get(Buffer.from(wrapped).toString("hex"))!.slice() };
+			},
+		};
+		let world = await setup({ vault: { key, seal: "key-vault" } });
+		await world.signInChatgpt();
+		let { chatgpt } = await world.launch();
+		// Past the time a process keeps the data keys it made or unwrapped.
+		world.advance(UNWRAPPED_FOR_MS + 1);
+		up.now = false;
+		let answer = await world.call(chatgpt!, "/responses", {
+			authorization: `Bearer ${chatgpt!.placeholder}`,
+		});
+		expect(answer.status).toBe(503);
+		expect(((await answer.json()) as { error: { code: string } }).error.code).toBe(
+			"credential-unavailable",
+		);
+		expect(world.upstreams.chatgpt.seen).toHaveLength(0);
 	});
 
 	it("put the Claude Code identity first in any agent's Claude request, keeping its own system prompt", async () => {

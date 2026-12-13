@@ -293,6 +293,30 @@ describe("design audit specimens", () => {
 		expect(accounts).toContain('aria-label="More actions for OpenAI"');
 		expect(accounts).toContain(">Not connected<");
 		expect(accounts).toContain('role="alert"');
+		// Its cards are sections of their own, so the plate runs to the next plate.
+		let planStart = markup.indexOf('data-audit-item="plan-state"');
+		let planState = markup.slice(
+			planStart,
+			markup.indexOf('class="design-audit-plate"', planStart),
+		);
+		for (
+			let words of [
+				"The plan is a draft: Planning is writing the plan files",
+				">Mark ready…</button>",
+				">Convert to draft…</button>",
+				"It stays a draft until chopin checks revision 14.",
+				"Checking the changes",
+				"Marked ready by @mona at revision 14",
+				"Mark the plan ready to build?",
+				'aria-label="Plan: Ready. Marked ready by @mona at revision 14, 1m ago"',
+				"Held as a draft by @mona until a member marks it ready or asks the Planner to.",
+				'aria-disabled="true" class="btn btn-sm btn-ghost plan-state-action"',
+				'data-tooltip="A build is running. Stop it first to convert the plan to a draft."',
+			]
+		) {
+			expect(planState).toContain(words);
+		}
+		expect(planState.match(/aria-label="Plan state"/g)).toHaveLength(6);
 		expect(plate(markup, "lists")).toContain('class="document-status-badge">Archived<');
 		let empty = plate(markup, "empty");
 		expect(empty).toContain('<p class="project-sidebar-empty">No documents</p>');
@@ -307,7 +331,7 @@ describe("design audit specimens", () => {
 		expect(chat).toContain('class="composer-notice motion-feedback"');
 		// The connection is the offline bar alone, and announces nothing itself: the page's one live
 		// region does. The machine's state is never drawn in Chat: chopin's quiet note says a message
-		// couldn't be taken, and the machine button's dot and menu tell the rest.
+		// couldn't be taken.
 		expect(chat).toMatch(/class="offline-bar"[^>]*data-offline-bar=""[^>]*data-warning="true"/);
 		expect(chat).not.toMatch(/data-offline-bar=""[^>]*role="(alert|status)"/);
 		expect(chat).toContain('data-phase="reconnecting"');
@@ -317,32 +341,14 @@ describe("design audit specimens", () => {
 		expect(chat).not.toContain("Back. The reply kept going.");
 		expect(chat).toContain(">Reconnect</button>");
 		expect(chat).toContain("Couldn't finish the reply.");
-		expect(chat).toContain("429 Too Many Requests");
+		expect(chat).toContain("rate limit was reached (HTTP 429).");
 		expect(chat).toContain("Retrying");
 		expect(chat).toContain('data-error-banner=""');
 		expect(chat).toContain('data-quiet-note=""');
 		expect(chat).toContain("Only visible to you");
 		expect(chat).toContain(">How to fix");
-		expect(chat).toContain("Can't connect to Build box");
-		expect(chat).toContain("Connecting to Build box");
-		expect(chat).toContain("Build box stepped away. Your work is kept until ");
-		expect(chat).toContain("No machine is connected.");
-		expect(chat).toContain('data-planner="starting"');
-		expect(chat).toContain('data-planner="failing"');
-		expect(chat).toContain('data-planner="away"');
-		// The machine button's dots beside each state: only a healthy one keeps the machine's green,
-		// and no machine connected has no dot at all.
-		let cells = chat.split('class="design-audit-planner-presence"')[1]!.split(
-			'<div class="design-audit-planner-glyph">',
-		).slice(1);
-		expect(cells).toHaveLength(6);
-		expect(cells[0]).toContain('data-state="connected"');
-		for (let cell of cells.slice(1)) expect(cell).not.toContain('data-state="connected"');
-		let none = cells.at(-1)!;
-		expect(none).toContain("No machine is connected.");
-		expect(none).not.toContain("status-dot");
 		// chopin's own presence, as the @ menu draws it.
-		let presence = chat.split('class="design-audit-planner-presence"')[2]!;
+		let presence = chat.split('class="design-audit-planner-presence"')[1]!;
 		for (let state of ["active", "connecting", "failing", "away"]) {
 			expect(presence).toContain(`class="presence-dot" data-presence="${state}"`);
 		}

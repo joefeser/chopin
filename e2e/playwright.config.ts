@@ -5,7 +5,7 @@ import { defineConfig, devices } from "@playwright/test";
 
 import { GITHUB_APP_ENV } from "./github-app";
 import { e2ePort } from "./ports";
-import { FIXTURES, HARNESS, HOST, PLAIN, ROOT, SETUP_AGENTS } from "./servers";
+import { FIXTURES, HARNESS, HOST, PLAIN, ROOT } from "./servers";
 
 /*
  * Refuse a client that is not there, here rather than in a global setup.
@@ -60,7 +60,6 @@ function server(port: number, database: string, extra: Record<string, string>) {
 			// cannot quietly put a questionnaire in every room.
 			DEV_QUESTIONS: "",
 			DEV_COMMENTS: "",
-			CHOPIN_SETUP_AGENTS: "",
 			...extra,
 		},
 		timeout: 240_000,
@@ -176,7 +175,6 @@ export default defineConfig({
 				join(ROOT, "e2e/sidecar-option-async.e2e.ts"),
 				join(ROOT, "e2e/sidecar-option-contracts.e2e.ts"),
 				join(ROOT, "e2e/sidebar-decision-counts.e2e.ts"),
-				join(ROOT, "e2e/setup-agents.e2e.ts"),
 				"**/comment-motion.e2e.ts",
 				"**/responsive*.e2e.ts",
 				"**/sidecar.e2e.ts",
@@ -194,6 +192,8 @@ export default defineConfig({
 				"**/chat-tab-complete.e2e.ts",
 				"**/chat-mention-format.e2e.ts",
 				"**/chat-scrollbars.e2e.ts",
+				"**/chat-turn-rows.e2e.ts",
+				"**/machine-light.e2e.ts",
 				"**/message-reactions.e2e.ts",
 				"**/reaction-reader.e2e.ts",
 				"**/auth-lifecycle.e2e.ts",
@@ -217,7 +217,6 @@ export default defineConfig({
 				"**/discarded-mobile-geometry.e2e.ts",
 				"**/decisions-phone.e2e.ts",
 				"**/sidebar-decision-counts.e2e.ts",
-				"**/setup-agents.e2e.ts",
 			],
 			use: { ...devices["Desktop Chrome"], baseURL: `http://${HOST}:${FIXTURES}` },
 		},
@@ -238,6 +237,8 @@ export default defineConfig({
 				"**/chat-tab-complete.e2e.ts",
 				"**/chat-mention-format.e2e.ts",
 				"**/chat-scrollbars.e2e.ts",
+				"**/chat-turn-rows.e2e.ts",
+				"**/machine-light.e2e.ts",
 				"**/message-reactions.e2e.ts",
 				"**/reaction-reader.e2e.ts",
 			],
@@ -248,7 +249,7 @@ export default defineConfig({
 			testMatch: ["**/auth-lifecycle.e2e.ts", "**/demo-collaborators.e2e.ts"],
 			// These files own the same local-mode port and disposable database.
 			workers: 1,
-			use: { ...devices["Desktop Chrome"], baseURL: `http://127.0.0.1:${e2ePort(8791)}` },
+			use: { ...devices["Desktop Chrome"], baseURL: `http://127.0.0.1:${e2ePort("auth")}` },
 		},
 	],
 
@@ -257,7 +258,6 @@ export default defineConfig({
 		server(FIXTURES, process.env.E2E_DATABASE_URL_1!, {
 			DEV_QUESTIONS: "1",
 			DEV_COMMENTS: "1",
-			CHOPIN_SETUP_AGENTS: JSON.stringify(SETUP_AGENTS),
 		}),
 		harnessServer(HARNESS, process.env.E2E_DATABASE_URL_2!),
 	],

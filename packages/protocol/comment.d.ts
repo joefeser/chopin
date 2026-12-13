@@ -23,6 +23,7 @@ export declare namespace Comment {
 	export type Incoming =
 		| Request<Start.Ask>
 		| Request<Reply.Ask>
+		| Request<Retry.Ask>
 		| Request<Resolve.Ask>
 		| Request<Reopen.Ask>
 		| Typing.Input;
@@ -36,6 +37,7 @@ export declare namespace Comment {
 		| Working
 		| Start.Reply
 		| Reply.Reply
+		| Retry.Reply
 		| Resolve.Reply
 		| Reopen.Reply
 		| Typing.Output;
@@ -92,6 +94,12 @@ export declare namespace Comment {
 		 * does not survive a restart, so neither does this.
 		 */
 		working?: boolean;
+		/**
+		 * The Planner's turn for the last note sent to it here ended without finishing, after the
+		 * note was accepted. Stored, so whoever opens the thread later sees it; a client offers
+		 * Retry (`comment:retry`). Cleared once a turn for the thread is accepted again.
+		 */
+		failed?: true;
 	};
 
 	/** Every thread the plan holds, sent when a client joins. */
@@ -174,6 +182,21 @@ export declare namespace Comment {
 			);
 	}
 
+	/**
+	 * Send the last note sent to the Planner on a thread whose turn failed (`Thread.failed`) to the
+	 * Planner again. Adds no note. Refused, as a new note to the Planner is, while a turn runs or no
+	 * Planner is attached; refused as `invalid`, leaving the thread failed, for a thread that is not
+	 * open or whose turn did not fail, and where no Planner runs at all (`AGENT=off`).
+	 */
+	export namespace Retry {
+		export type Ask = KIND<"comment:retry"> & { id: string };
+
+		export type Reply =
+			& KIND<"comment:retry">
+			& { id: string }
+			& ({ ok: true; planner: "running" } | Refused);
+	}
+
 	/** Something said on an open thread. */
 	export type Said = KIND<"comment:said"> & { id: string; note: Note };
 
@@ -206,7 +229,12 @@ export declare namespace Comment {
 			);
 	}
 
-	/** The thread is closed. Nobody may add to it until it is reopened. */
+	/**
+	 * The thread is closed. Nobody may add to it until it is reopened.
+	 *
+	 * Also sent when an edit took every word the thread marks: `resolver` is who made the edit,
+	 * `quote` the words as they read before it, and the edit that brings them back reopens it.
+	 */
 	export type Resolved = KIND<"comment:resolved"> & {
 		id: string;
 		status: Status;
@@ -216,7 +244,7 @@ export declare namespace Comment {
 		quote: string;
 	};
 
-	/** A resolved thread is open again. Followed by a `plan:anchors`. */
+	/** A resolved thread is open again, or its removed words are back. Followed by a `plan:anchors`. */
 	export type Reopened = KIND<"comment:reopened"> & { thread: Thread };
 
 	/**

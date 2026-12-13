@@ -5,17 +5,18 @@ import { join } from "node:path";
 
 import { expect, test } from "@playwright/test";
 
+import { isSafeProcessGroupId, signalProcessGroup } from "../scripts/process-group";
 import { e2ePort } from "./ports";
 import { ROOT } from "./servers";
 
-const ORIGIN = `http://127.0.0.1:${e2ePort(8791)}`;
+const ORIGIN = `http://127.0.0.1:${e2ePort("auth")}`;
 const BASE_ENV = {
 	...process.env,
 	AUTH_MODE: "local",
 	DEMO_PERSONAS: "off",
 	APP_ORIGIN: ORIGIN,
 	SERVER_HOST: "127.0.0.1",
-	PORT: String(e2ePort(8791)),
+	PORT: String(e2ePort("auth")),
 	DATABASE_URL: process.env.E2E_DATABASE_URL_3!,
 	GITHUB_APP_SLUG: "chopin-e2e",
 	GITHUB_APP_CLIENT_ID: "e2e",
@@ -33,12 +34,12 @@ let directories: string[] = [];
 test.describe.configure({ mode: "default" });
 
 async function stop(child: ReturnType<typeof spawn>) {
-	if (child.exitCode !== null || child.pid === undefined) {
+	if (child.exitCode !== null || !isSafeProcessGroupId(child.pid)) {
 		processes = processes.filter(value => value !== child);
 		return;
 	}
 	let exit = new Promise<void>(resolve => child.once("close", () => resolve()));
-	process.kill(-child.pid!, "SIGTERM");
+	signalProcessGroup(child.pid, "SIGTERM");
 	await exit;
 	processes = processes.filter(value => value !== child);
 }
@@ -131,7 +132,7 @@ test("hosted sign-in survives process replacement and logout survives another re
 	await page.keyboard.press("Escape");
 	await expect(page.getByRole("button", { name: "Close Add project" })).toHaveCount(0);
 	await page.getByRole("button", { name: "restarting", exact: true }).click();
-	await page.getByRole("menuitem", { name: "Sign out" }).click();
+	await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
 	await expect(page.getByText("Open your workspace")).toBeVisible();
 	await stop(child);
 	await server(directory, false, hosted);
@@ -242,7 +243,7 @@ test("local device approval, backend fallback, restart and logout", async ({ pag
 	await page.keyboard.press("Escape");
 	await expect(page.getByRole("button", { name: "Close Add project" })).toHaveCount(0);
 	await page.getByRole("button", { name: "octocat", exact: true }).click();
-	await page.getByRole("menuitem", { name: "Sign out" }).click();
+	await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
 	await expect(page.getByText("Open your workspace")).toBeVisible();
 	expect(await readdir(join(directory, "fake-vault"))).toHaveLength(0);
 	await stop(child);
@@ -302,7 +303,7 @@ test("local device approval, backend fallback, restart and logout", async ({ pag
 		await expect(page.getByRole("button", { name: "Close Add project" })).toHaveCount(0);
 	}
 	await page.getByRole("button", { name: "octocat", exact: true }).click();
-	await page.getByRole("menuitem", { name: "Sign out" }).click();
+	await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
 	await expect(page.getByText("Open your workspace")).toBeVisible();
 	expect(await readdir(join(directory, "config"))).toHaveLength(0);
 });

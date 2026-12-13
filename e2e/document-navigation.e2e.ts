@@ -1,6 +1,7 @@
-import { authenticate, content, expect, roomPath, test } from "./room";
-import { createChannel, seedChannel } from "./database";
+import { authenticate, content, expect, ready, roomPath, test } from "./room";
+import { createChannel, documentPath, ownProject, seedChannel } from "./database";
 import { chatInput, expectChatValue, fillChat } from "./chat-input";
+import { pauseClockNow } from "./page-clock";
 
 function channel(id: string, title: string, description?: string) {
 	return {
@@ -190,17 +191,21 @@ test("account menu closes on Escape and outside click, and returns focus", async
 	let page = await join("ana");
 	let account = sidebar(page).locator(".project-sidebar-account");
 	let menu = page.getByRole("menu").filter({
-		has: page.getByRole("menuitem", { name: "Sign out" }),
+		has: page.getByRole("menuitem", { name: "Sign out", exact: true }),
 	});
 	await account.click();
 	await expect(menu).toBeVisible();
+	await page.keyboard.press("ArrowDown");
+	await expect(menu.getByRole("menuitem", { name: "Connected apps" })).toBeFocused();
 	await page.keyboard.press("ArrowDown");
 	await expect(menu.getByRole("menuitem", { name: "Keyboard shortcuts" })).toBeFocused();
 	// The Theme row is one stop, at its chosen segment (theme.e2e.ts walks it).
 	await page.keyboard.press("ArrowDown");
 	await expect(menu.getByRole("menuitemradio", { name: "System", exact: true })).toBeFocused();
 	await page.keyboard.press("ArrowDown");
-	await expect(menu.getByRole("menuitem", { name: "Sign out" })).toBeFocused();
+	await expect(menu.getByRole("menuitem", { name: "Sign out", exact: true })).toBeFocused();
+	await page.keyboard.press("ArrowDown");
+	await expect(menu.getByRole("menuitem", { name: "Sign out everywhere…" })).toBeFocused();
 	await page.keyboard.press("Escape");
 	await expect(menu).toHaveCount(0);
 	await expect(account).toBeFocused();
@@ -214,7 +219,7 @@ test("account menu closes on Escape and outside click, and returns focus", async
 test("the account menu takes arrow keys from the moment it appears", async ({ join }) => {
 	let page = await join("ana");
 	let menu = page.getByRole("menu").filter({
-		has: page.getByRole("menuitem", { name: "Sign out" }),
+		has: page.getByRole("menuitem", { name: "Sign out", exact: true }),
 	});
 	// A key can arrive before the next frame is drawn; it must already move through the menu.
 	await sidebar(page).locator(".project-sidebar-account").evaluate(async account => {
@@ -224,7 +229,7 @@ test("the account menu takes arrow keys from the moment it appears", async ({ jo
 			new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "ArrowDown" }),
 		);
 	});
-	await expect(menu.getByRole("menuitem", { name: "Keyboard shortcuts" })).toBeFocused();
+	await expect(menu.getByRole("menuitem", { name: "Connected apps" })).toBeFocused();
 });
 
 test("document action menu motion settles keyboard opening immediately", async ({ join }) => {
@@ -370,11 +375,18 @@ test("typing straight after New document names it without losing a character", a
 	}
 });
 
-test("sidebar Rename opens that document with its title ready to edit", async ({ baseURL, join }) => {
+test("sidebar Rename opens that document with its title ready to edit", async ({ baseURL, page }) => {
+	// The project is this test's own, so no other test's new document moves the row from under the
+	// pointer while its actions are reached.
+	let project = ownProject();
+	let port = Number(new URL(baseURL!).port);
+	let open = crypto.randomUUID();
 	let other = crypto.randomUUID();
 	let otherTitle = `Test ${other.slice(0, 8)}`;
-	await createChannel(Number(new URL(baseURL!).port), other);
-	let page = await join("ana");
+	for (let id of [open, other]) await createChannel(port, id, project.repository);
+	await authenticate(page, project.writer("ana"), baseURL!);
+	await page.goto(documentPath(project.repository, open));
+	await ready(page);
 	let projects = sidebar(page);
 
 	await projects.getByRole("link", { name: otherTitle, exact: true }).hover();
@@ -524,8 +536,7 @@ test("an unrelated editor scroll preserves a pending sidebar description", async
 	let link = sidebar(page).getByRole("link", { name: title, exact: true });
 	await link.scrollIntoViewIfNeeded();
 	let box = (await link.boundingBox())!;
-	await page.clock.install();
-	await page.clock.pauseAt(new Date());
+	await pauseClockNow(page);
 	await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
 	let card = page.locator("[data-icon-tooltip]");
 	await page.clock.runFor(399);
@@ -572,6 +583,9 @@ test("a long description card stays inside the window beside a bottom row", asyn
 		"**/api/repositories/octo-org/score/channels*",
 		route => route.fulfill({ json: { canEdit: true, channels: listed, repository } }),
 	);
+	// The list is these twelve alone: other tests' documents, which the sidebar's socket would bring,
+	// would move the row from under the pointer.
+	await page.context().routeWebSocket("**/ws/sidebar", () => {});
 	await page.reload();
 	let link = sidebar(page).getByRole("link", { name: "Note 12", exact: true });
 	// Scrolling hides tooltips, so settle the rail before hovering.
@@ -824,8 +838,7 @@ test("overlapping document workspaces keep IDs, ARIA targets, and focus instance
 	await page.setViewportSize({ width: 390, height: 844 });
 	page = await join("ana");
 	await page.locator("body").dispatchEvent("pointerover", { pointerType: "mouse" });
-	await page.clock.install();
-	await page.clock.pauseAt(Date.now() + 1_000);
+	await pauseClockNow(page);
 	await page.evaluate(path => {
 		history.pushState(null, "", path);
 		dispatchEvent(new PopStateEvent("popstate"));
@@ -1225,31 +1238,28 @@ test("sidebar creation failures remain retryable", async ({ join, page }) => {
 	await expect(page).toHaveURL(/\/documents\/octo-org\/score\/[a-z]+-[a-z]+(?:-\d+)?$/);
 });
 
-test("archiving a sidebar row by keyboard moves focus to a neighbouring row", async ({ baseURL, join }) => {
-	let page = await join("ana");
+test("archiving a sidebar row by keyboard moves focus to a neighbouring row", async ({ baseURL, page }) => {
+	// The project is this test's own, so its rows are the four made here and stay where they are.
+	let project = ownProject();
 	let port = Number(new URL(baseURL!).port);
+	let open = crypto.randomUUID();
 	let document = crypto.randomUUID();
-	await createChannel(port, document);
-	await createChannel(port, crypto.randomUUID());
-	// A newer row models another test sharing this catalogue; it must never be archived here.
-	let unrelated = crypto.randomUUID();
-	await createChannel(port, unrelated);
-	await page.reload();
+	for (let id of [open, document, crypto.randomUUID()]) {
+		await createChannel(port, id, project.repository);
+	}
+	// A newer row, as another person's new document would be; it must never be archived here.
+	await createChannel(port, crypto.randomUUID(), project.repository);
+	await authenticate(page, project.writer("ana"), baseURL!);
+	await page.goto(documentPath(project.repository, open));
+	await ready(page);
 	let links = sidebar(page).locator(".project-sidebar-document-link");
-	await expect.poll(() => links.count()).toBeGreaterThanOrEqual(3);
-	await expect(
-		sidebar(page).getByRole("link", {
-			name: `Test ${document.slice(0, 8)}`,
-			exact: true,
-		}),
-	).toBeVisible();
-	let names = (await links.allInnerTexts()).map(name => name.trim());
-	let index = await links.evaluateAll(
-		(elements, path) => elements.findIndex(element => element.getAttribute("href") === path),
-		roomPath(document),
+	await expect(links).toHaveCount(4);
+	let paths = await links.evaluateAll(elements =>
+		elements.map(element => element.getAttribute("href"))
 	);
+	let index = paths.indexOf(documentPath(project.repository, document));
 	expect(index).toBeGreaterThanOrEqual(0);
-	let neighbour = names[index + 1] ?? names[index - 1];
+	let neighbour = paths[index + 1] ?? paths[index - 1];
 	let row = links.nth(index).locator(
 		"xpath=ancestor::div[contains(@class,'project-sidebar-document')][1]",
 	);
@@ -1267,7 +1277,8 @@ test("archiving a sidebar row by keyboard moves focus to a neighbouring row", as
 	await page.keyboard.press("ArrowDown");
 	await expect(page.getByRole("menuitem", { name: "Archive", exact: true })).toBeFocused();
 	await page.keyboard.press("Enter");
-	await expect(links).toHaveCount(names.length - 1);
-	await expect(sidebar(page).locator(".project-sidebar-document-link", { hasText: neighbour! }))
-		.toBeFocused();
+	await expect(links.and(page.locator(`[href="${documentPath(project.repository, document)}"]`)))
+		.toHaveCount(0);
+	await expect(links).toHaveCount(3);
+	await expect(links.and(page.locator(`[href="${neighbour}"]`))).toBeFocused();
 });

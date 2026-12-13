@@ -1,10 +1,19 @@
 import { ulid } from "@chopin/dialect";
-import type { ConversationPlan } from "@chopin/protocol";
+import { chopinWords } from "@chopin/protocol/agent-failure";
+import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
+import type { Chat as Wire, ConversationPlan } from "@chopin/protocol";
 import type { Server } from "bun";
 import type { SocketData } from "../wire";
 import type { JobOutcome } from "../conversation-plan/jobs";
 import type { Announcer } from "./notices";
+import type { Payer } from "../ai/payer";
 import type { Chat, Room, Waiting } from "./service";
+
+/** Why a job that was waiting or running ends when its document closes. */
+export const DOCUMENT_CLOSED = chopinWords("The document closed.");
+
+/** Why a job ends when its turn could not be saved. */
+export const SAVE_FAILED = chopinWords("The Planner turn could not be saved.");
 
 export type JobTurn = {
 	job: ConversationPlan.Job;
@@ -15,12 +24,12 @@ export type JobTurn = {
 	preempted?: true;
 	/** What its own tool recorded before its turn was cut short. */
 	output?: string;
+	/**
+	 * Whose action set the job off (whose message, Save or Retry), whose AI accounts its turn runs on.
+	 * A follow-up job's is the person who answered its decision, found as its turn starts.
+	 */
+	payer?: Payer;
 };
-
-export function jobReason(error: unknown): string {
-	let message = error instanceof Error ? error.message : String(error);
-	return message.trim().slice(0, 500) || "The Planner could not be reached.";
-}
 
 export function finishJob(turn: JobTurn, outcome: JobOutcome): void {
 	if (turn.settled) return;
@@ -38,11 +47,17 @@ export function safeProjection<Args extends unknown[]>(project: (...args: Args) 
 	};
 }
 
-export function createJobQueue({ state, startRun, shut, MAX_QUEUE }: {
+export function createJobQueue({ state, announce, startRun, shut, lineAhead, MAX_QUEUE }: {
 	MAX_QUEUE: number;
-	/** Closes the Chat, telling whoever waits on a turn it would have started that it will not. */
-	shut: (chat: Chat) => void;
+	/** Whether a message waits in line that may start now: a job waits behind it. */
+	lineAhead: (chat: Chat) => boolean;
+	/**
+	 * Closes the Chat, telling whoever waits on a turn it would have started that it will not, and
+	 * returns the transcript's notes of instructions it let go of unread.
+	 */
+	shut: (chat: Chat) => Wire.Entry[];
 	state: (chat: Chat, server: Server<SocketData>, room: string) => void;
+	announce: (server: Server<SocketData>, room: string, entry: Wire.Entry) => void;
 	startRun: (
 		context: Room,
 		handle: string,
@@ -55,7 +70,7 @@ export function createJobQueue({ state, startRun, shut, MAX_QUEUE }: {
 		jobTurn?: JobTurn,
 	) => void;
 }) {
-	function cancelQueuedJobs(context: Announcer, reason: string): number {
+	function cancelQueuedJobs(context: Announcer, reason: ClassifiedReason): number {
 		let { chat } = context;
 		let retained: Waiting[] = [];
 		let cancelled = 0;
@@ -65,18 +80,18 @@ export function createJobQueue({ state, startRun, shut, MAX_QUEUE }: {
 				continue;
 			}
 			cancelled++;
-			finishJob(waiting.job, { status: "failed", reason: jobReason(reason) });
+			finishJob(waiting.job, { status: "failed", reason });
 		}
 		if (chat.handoffJob && !chat.handoffJob.settled) {
 			cancelled++;
-			finishJob(chat.handoffJob, { status: "failed", reason: jobReason(reason) });
+			finishJob(chat.handoffJob, { status: "failed", reason });
 		}
 		if (cancelled > 0) chat.waiting = retained;
 		return cancelled;
 	}
 
 	function stopAfterPersistenceFailure(chat: Chat, server: Server<SocketData>, room: string): void {
-		shut(chat);
+		for (let note of shut(chat)) announce(server, room, note);
 		chat.busy = false;
 		chat.turn = undefined;
 		chat.acting = undefined;
@@ -93,7 +108,7 @@ export function createJobQueue({ state, startRun, shut, MAX_QUEUE }: {
 			if (item.job) {
 				finishJob(item.job, {
 					status: "failed",
-					reason: "The Planner turn could not be saved.",
+					reason: SAVE_FAILED,
 				});
 			}
 		}
@@ -106,18 +121,28 @@ export function createJobQueue({ state, startRun, shut, MAX_QUEUE }: {
 		prompt: string,
 		claimantSessionId: string | undefined,
 		signal?: AbortSignal,
+		payer?: Payer,
 	): Promise<JobOutcome> {
 		let { chat, config } = context;
 		if (!config.agent) {
-			return Promise.resolve({ status: "skipped", reason: "The Planner is off (AGENT=off)." });
+			return Promise.resolve({
+				status: "skipped",
+				reason: chopinWords("The Planner is off (AGENT=off)."),
+			});
 		}
-		if (chat.closed) return Promise.resolve({ status: "failed", reason: "The document closed." });
-		let cancelled: JobOutcome = { status: "failed", reason: "The Planner job was cancelled." };
+		if (chat.closed) {
+			return Promise.resolve({ status: "failed", reason: DOCUMENT_CLOSED });
+		}
+		let cancelled = {
+			status: "failed" as const,
+			reason: chopinWords("The Planner job was cancelled."),
+		};
 		if (signal?.aborted) return Promise.resolve(cancelled);
 		let { promise, resolve } = Promise.withResolvers<JobOutcome>();
 		let turn: JobTurn = {
 			job: value,
 			prompt,
+			...(payer ? { payer } : {}),
 			done: outcome => {
 				signal?.removeEventListener("abort", cancel);
 				resolve(outcome);
@@ -126,7 +151,7 @@ export function createJobQueue({ state, startRun, shut, MAX_QUEUE }: {
 		function cancel() {
 			if (turn.settled) return;
 			if (chat.job === value) {
-				chat.interruption = "The Planner job was cancelled.";
+				chat.interruption = cancelled.reason;
 				chat.job = undefined;
 				chat.jobOutput = undefined;
 				chat.turnController?.abort();
@@ -136,11 +161,15 @@ export function createJobQueue({ state, startRun, shut, MAX_QUEUE }: {
 			finishJob(turn, cancelled);
 		}
 		signal?.addEventListener("abort", cancel, { once: true });
-		if (chat.busy || chat.starting) {
+		// Messages waiting in line for the Chat go first, even while nothing runs.
+		if (
+			chat.busy || chat.starting || lineAhead(chat) || chat.lining
+			|| chat.givingCount
+		) {
 			if (chat.waiting.length >= MAX_QUEUE) {
 				finishJob(turn, {
 					status: value.kind === "decision-followup" ? "deferred" : "skipped",
-					reason: "The Planner queue is full.",
+					reason: chopinWords("The Planner queue is full."),
 				});
 				return promise;
 			}

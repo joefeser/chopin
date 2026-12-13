@@ -1,3 +1,4 @@
+import type { ClassifiedReason } from "./agent-failure";
 import type { Frame, Request } from "./index";
 import type { ConversationPlan } from "./conversation-plan";
 
@@ -180,7 +181,7 @@ export declare namespace Question {
 		proseOrphaned: boolean;
 		/** The saved conversation decision's write-up job while it is queued, running, or failed. */
 		/** `reason` says in plain words why a failed write-up failed, when Chopin knows. */
-		writeup?: { status: "writing" | "failed"; job: string; reason?: string };
+		writeup?: { status: "writing" | "failed"; job: string; reason?: ClassifiedReason };
 		/** Oldest first. */
 		findings?: Finding[];
 		/** The decision's own page, once someone has opened it. */
@@ -348,7 +349,17 @@ export declare namespace Question {
 			& KIND<"question:submit">
 			& { id: string }
 			& (
-				| { ok: true; answers: Answer[]; resolver: string }
+				| {
+					ok: true;
+					answers: Answer[];
+					resolver: string;
+					/**
+					 * Whether the Planner acts on this answer in a turn of its own, which may ask for the
+					 * document's machine: a Planner's decision nobody waits on. Not for an answer a waiting
+					 * turn reads, nor a card a person asked.
+					 */
+					plannerTurn?: boolean;
+				}
 				| { ok: false; reason: "stale"; current: number }
 				| { ok: false; reason: "invalid"; message: string }
 				| {

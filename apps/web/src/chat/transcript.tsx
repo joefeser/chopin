@@ -23,6 +23,7 @@ import {
 	WrenchIcon,
 } from "@chopin/icons";
 import { parseChildDocumentPath } from "@chopin/protocol/document-url";
+import { clockTime } from "@chopin/protocol/provider-wait";
 
 import { ChopinMark, Face, openCommentThread, PLANNER_NAME, useCardMeta } from "@chopin/editor";
 import { EmptyState } from "@chopin/visuals";
@@ -30,7 +31,13 @@ import { EmptyState } from "@chopin/visuals";
 import { deliveryOf, failureOf } from "./delivery";
 import { MessageToolbar } from "./actions/message-toolbar";
 import { ReactionPills, ReactionRefusal } from "./actions/reaction-pills";
-import { DeliveryMark, FailedLine } from "./message-delivery";
+import {
+	DeliveryMark,
+	FailedLine,
+	QueuedEditor,
+	QueuedMark,
+	UnconfirmedLine,
+} from "./message-delivery";
 import { ChatImageDocument, MessageImages } from "./image";
 import { messageMenuActions } from "./message-menu-actions";
 import { ChatLink, MessageMarkdown } from "./markdown";
@@ -43,16 +50,22 @@ import type { Intent } from "./pending-reactions";
 import { MessageMarkers } from "../conversation-plan/markers";
 import type { ExcerptCorrectionAction } from "../conversation-plan/analysis-overview";
 import type { CardLink } from "../conversation-plan/links";
-import { displayText, group, workAnnouncement, workPhase } from "./model";
+import { displayText, group, rowsOf, workAnnouncement, workPhase } from "./model";
+import { makeGroupCache } from "./group-cache";
 import {
+	arrivals,
 	arrivedInBulk,
 	earlierRows,
 	FIRST_MESSAGES,
 	IDLE_WAIT_MS,
+	lastHeld,
 	newestRows,
+	rowHolding,
 } from "./newest-first";
 import { movedOffers, slideOffset } from "./offer-motion";
 import { WorkProgress } from "./work-progress";
+import { useSteadyWork } from "./steady-work";
+import type { ShownWork } from "./steady-work";
 import { AppRow, ResearchAvatar, SpeakerHead } from "./speaker";
 import { AgentAvatar } from "./presence";
 import { messageSpeaker, researchSpeaker } from "./speakers";
@@ -69,7 +82,7 @@ let MessageFiles = lazy(() => import("./attachments/message-files"));
 const ANALYSIS = import.meta.env.DEV || import.meta.env.VITE_MESSAGE_ANALYSIS === "on";
 
 import type { Chat, ConversationPlan } from "@chopin/protocol";
-import type { CompletedWork, Group, Message, WorkingTurn } from "./model";
+import type { CompletedWork, Group, Message, RowMarks, WorkingTurn } from "./model";
 import type { Local } from "./chronology";
 import type { OfferPlace } from "./offer-motion";
 import type { CardMetaStore, QuestionnaireStore } from "@chopin/editor";
@@ -121,6 +134,17 @@ export type TranscriptDecisions = {
 
 let gutterFormat: Intl.DateTimeFormat | undefined;
 
+/** What a row holds, each by the key the transcript tells arrivals apart by. */
+function atomsOf(item: ResearchTranscriptItem): string[] {
+	if (item.kind === "messages") return item.messages.map(message => message.id);
+	if (item.kind === "research") return [`research:${item.offer.id}`];
+	if (item.kind === "note") return [`note:${item.id}`];
+	return [item.id];
+}
+
+/** How far above the top of the pane older messages are asked for: well before the reader gets there. */
+const OLDER_MARGIN_PX = 1200;
+
 /** The time a grouped message shows in the avatar's gutter: the hour and minute alone, as Slack's. */
 function clock(ts: number): string {
 	gutterFormat ??= new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" });
@@ -138,9 +162,14 @@ function readyChild(text: string): string | undefined {
 /** A GitHub pull request link a build's line names as `[#12](url)`; nothing else is a link. */
 const PULL_LINK = /\[#(\d+)\]\((https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\1)\)/g;
 
-/** A system line's words, with a build's pull request links drawn as links. */
-export function systemParts(text: string): Array<string | { number: string; url: string }> {
-	let parts: Array<string | { number: string; url: string }> = [];
+/** A code span in a system line, such as a file a session's notice names: drawn as code, never parsed. */
+const CODE_SPAN = /`([^`\n]+)`/g;
+
+type SystemPart = string | { number: string; url: string } | { code: string };
+
+/** Words of a system line outside its code spans, with a build's pull request links drawn as links. */
+function linkParts(text: string): SystemPart[] {
+	let parts: SystemPart[] = [];
 	let last = 0;
 	for (let match of text.matchAll(PULL_LINK)) {
 		if (match.index > last) parts.push(text.slice(last, match.index));
@@ -149,6 +178,31 @@ export function systemParts(text: string): Array<string | { number: string; url:
 	}
 	if (last < text.length) parts.push(text.slice(last));
 	return parts;
+}
+
+/**
+ * A system line's words: its code spans drawn as code, and a build's pull request links drawn as
+ * links.
+ */
+export function systemParts(text: string): SystemPart[] {
+	let parts: SystemPart[] = [];
+	let last = 0;
+	for (let match of text.matchAll(CODE_SPAN)) {
+		if (match.index > last) parts.push(...linkParts(text.slice(last, match.index)));
+		parts.push({ code: match[1]! });
+		last = match.index + match[0].length;
+	}
+	if (last < text.length) parts.push(...linkParts(text.slice(last)));
+	return parts;
+}
+
+/**
+ * A system line's words outside its code spans as `displayText` shows them, keeping the spaces that
+ * part them from the code beside them. A code span is shown as written.
+ */
+function shownWords(words: string): string {
+	let [, before, middle, after] = /^(\s*)([\s\S]*?)(\s*)$/.exec(words)!;
+	return middle ? `${before}${displayText(middle!)}${after}` : words;
 }
 
 function SystemEntry(
@@ -187,9 +241,11 @@ function SystemEntry(
 					: <SignInIcon aria-hidden="true" size={16} />}
 			</div>
 			<p className="m-0 min-w-0 break-words text-sm [overflow-wrap:anywhere]">
-				{systemParts(displayText(item.text)).map((part, index) =>
+				{systemParts(item.text).map((part, index) =>
 					typeof part === "string"
-						? part
+						? shownWords(part)
+						: "code" in part
+						? <code className="inline-code" key={index}>{part.code}</code>
 						: (
 							<a
 								className="link tabular-nums"
@@ -202,6 +258,8 @@ function SystemEntry(
 							</a>
 						)
 				)}
+				{/* Work that failed on its model provider's wait says when it ends, on this reader's clock. */}
+				{item.retryAt !== undefined && ` Try again at ${clockTime(item.retryAt, Date.now())}.`}
 			</p>
 		</div>
 	);
@@ -335,10 +393,18 @@ function DecisionSystemEntry(
 		: <ActivityLine {...props} />;
 }
 
+/** What one's own message waiting in line for the Planner can have done to it, until its turn starts. */
+export type { QueuedActions } from "./queued-actions";
+import type { QueuedActions } from "./queued-actions";
+
 /** A leading @chopin is the Planner address; the prefix is drawn from `to`, so it is not shown twice. */
 let LEADING_MENTION = /^\s*@chopin\b[^\S\n]*/i;
 
-function MessageBody(
+/**
+ * Memoized: a group renders again when one of its messages changes, and its other messages, which
+ * `makeGroupCache` hands back as the same objects, are not drawn again with it.
+ */
+let MessageBody = memo(function MessageBody(
 	{
 		enter,
 		handle,
@@ -348,8 +414,10 @@ function MessageBody(
 		onDelete,
 		onReact,
 		onRetry,
+		queue,
 		quietFailures,
 		room,
+		work,
 		...markers
 	}: {
 		enter: boolean;
@@ -360,11 +428,26 @@ function MessageBody(
 		onDelete: (id: string) => void;
 		onReact?: (id: string, emoji: string, on: boolean) => void;
 		onRetry: (id: string) => void;
+		queue?: QueuedActions;
 		quietFailures: boolean;
 		room?: string;
+		/** What the active turn's row says, on the message that holds it. */
+		work?: ShownWork;
 	} & PlanMarkers,
 ) {
 	let host = useRef<HTMLDivElement>(null);
+	// Open while one's own message waiting in line has its words changed, until it is saved.
+	let [editing, setEditing] = useState(false);
+	// Why the server would not take one's own waiting message out, until the next try.
+	let [removeFailed, setRemoveFailed] = useState<string>();
+	// After the words are saved or left, focus goes back to the message's own actions.
+	let closeEditor = () => {
+		setEditing(false);
+		requestAnimationFrame(() =>
+			(host.current?.querySelector<HTMLElement>('[aria-label="Message actions"]') ?? host.current)
+				?.focus()
+		);
+	};
 	let toPlanner = message.to === "planner" && message.author.kind === "member";
 	let lead = toPlanner ? LEADING_MENTION.exec(message.text)?.[0].length ?? 0 : 0;
 	let text = toPlanner ? message.text.slice(lead) : message.text;
@@ -386,7 +469,11 @@ function MessageBody(
 	let canThread = !!threads
 		&& (!!threadSummary || threads.canStart)
 		&& !message.streaming && delivery === undefined;
-	let menu = messageMenuActions(message, handle, quietFailures);
+	let menu = messageMenuActions(message, handle, quietFailures, !!markers.canEdit);
+	let changeable = !!queue && menu.edit;
+	let removable = !!queue && menu.cancel;
+	// A message that started, or left the line, while it was open is no longer edited.
+	if (editing && !changeable) setEditing(false);
 	let actions = useRef<ToolbarActions>(null!);
 	actions.current = {
 		plain: () => plainTextOf(text, references, toPlanner ? "@chopin" : undefined),
@@ -394,6 +481,13 @@ function MessageBody(
 		delete: () => onDelete(message.id),
 		retry: () => onRetry(message.id),
 		thread: () => threads?.onOpen(message.id),
+		edit: () => setEditing(true),
+		cancel: () => {
+			setRemoveFailed(undefined);
+			queue?.cancel(message.id, message.fromThread).catch((error: Error) =>
+				setRemoveFailed(error.message || "The server turned it down.")
+			);
+		},
 	};
 	let shown = withIntents(message.reactions, intents, message.id, handle);
 	let openPicker = useRef<() => void>(undefined);
@@ -441,8 +535,8 @@ function MessageBody(
 							decisions={markers.decisions}
 							active={!!message.working}
 							disconnected={!!message.workDisconnected}
-							responseSeen={!!message.workResponseSeen}
-							streaming={!!message.workStreaming || !!message.streaming}
+							fresh={!!work?.fresh}
+							phase={work?.phase}
 							tools={message.tools ?? []}
 						/>
 					)}
@@ -453,7 +547,17 @@ function MessageBody(
 							key={markers.sourceDestination.token}
 						/>
 					)}
-					{(text || toPlanner) && (
+					{editing && queue && (
+						<QueuedEditor
+							onCancel={closeEditor}
+							onSave={async words => {
+								await queue.edit(message.id, words, message.fromThread);
+								closeEditor();
+							}}
+							text={text}
+						/>
+					)}
+					{!editing && (text || toPlanner) && (
 						<div className="flex items-start gap-1">
 							<div className="min-w-0 flex-1" data-chat-message-text>
 								<MessageMarkdown
@@ -466,6 +570,9 @@ function MessageBody(
 								{message.streaming && <span className="ml-0.5">▍</span>}
 							</div>
 							{delivery && delivery !== "failed" && <DeliveryMark mark={delivery} />}
+							{!delivery && message.queued && (
+								<QueuedMark queued={message.queued} sent={message.ts} />
+							)}
 						</div>
 					)}
 					<TurnImages images={message.images} refused={message.refusedImages} />
@@ -475,6 +582,16 @@ function MessageBody(
 						</Suspense>
 					)}
 					{menu.retry && <FailedLine reason={failureOf(message)} />}
+					{removeFailed && removable && (
+						<p className="chat-queued-editor-error" role="alert">
+							Couldn't remove it from the queue. {removeFailed}
+						</p>
+					)}
+					{message.unconfirmed && !message.echo && (
+						<UnconfirmedLine
+							onSendAgain={own && queue ? () => queue.sendAgain(text) : undefined}
+						/>
+					)}
 					{shown.reactions.length > 0 && (
 						<ReactionPills
 							counted={reactionMotion.counted}
@@ -497,7 +614,9 @@ function MessageBody(
 					)}
 					<MessageToolbar
 						actions={actions}
+						canCancel={removable}
 						canDelete={menu.delete}
+						canEdit={changeable && !editing}
 						canRetry={menu.retry}
 						host={host}
 						markdown={message.text}
@@ -523,7 +642,7 @@ function MessageBody(
 			</MessageImages>
 		</ChatImageDocument>
 	);
-}
+});
 
 let MessageGroup = memo(function MessageGroup(
 	{
@@ -535,12 +654,16 @@ let MessageGroup = memo(function MessageGroup(
 		onDelete,
 		onReact,
 		onRetry,
+		queue,
 		quietFailures,
 		room,
+		work,
 		...markers
 	}: {
 		/** The whole group entered; `entering` holds messages that joined it later. */
 		room?: string;
+		/** What the active turn's row says, for the group that holds it. */
+		work?: ShownWork;
 		enter: boolean;
 		entering: ReadonlySet<string>;
 		group: Extract<ResearchTranscriptItem, { kind: "messages" }>;
@@ -549,6 +672,7 @@ let MessageGroup = memo(function MessageGroup(
 		onDelete: (id: string) => void;
 		onReact?: (id: string, emoji: string, on: boolean) => void;
 		onRetry: (id: string) => void;
+		queue?: QueuedActions;
 		quietFailures: boolean;
 	} & PlanMarkers,
 ) {
@@ -600,8 +724,10 @@ let MessageGroup = memo(function MessageGroup(
 						message={message}
 						onDelete={onDelete}
 						onRetry={onRetry}
+						queue={queue}
 						quietFailures={quietFailures}
 						room={room}
+						work={message.working ? work : undefined}
 					/>
 				))}
 			</div>
@@ -626,7 +752,11 @@ export function ThreadRoot(
 		room: string;
 	},
 ) {
-	let item = useMemo(() => group([entry])[0], [entry]);
+	// The thread's own root is always drawn here, whatever it says.
+	let item = useMemo(
+		() => group([entry], undefined, [], undefined, [], { threads: new Set([entry.id]) })[0],
+		[entry],
+	);
 	if (item?.kind !== "messages") return null;
 	return (
 		<MessageGroup
@@ -648,6 +778,28 @@ export function ThreadRoot(
  * Memoized: Chat renders again with every key typed in its composer, and a long transcript is
  * hundreds of messages that the key does not change.
  */
+type ReadingPlace = { id: string; top: number };
+
+/** The message at the top of the pane, and how far below the pane's top it starts. */
+function readingPlace(element: HTMLElement): ReadingPlace | undefined {
+	let pane = element.getBoundingClientRect();
+	if (!pane.height) return undefined;
+	let hit = element.ownerDocument.elementFromPoint(pane.left + pane.width / 2, pane.top + 1);
+	let row = hit?.closest<HTMLElement>("[data-chat-message-id]")
+		?? [...element.querySelectorAll<HTMLElement>("[data-chat-message-id]")]
+			.find(item => item.getBoundingClientRect().bottom > pane.top);
+	let id = row?.dataset.chatMessageId;
+	return row && id ? { id, top: row.getBoundingClientRect().top - pane.top } : undefined;
+}
+
+/** How far down the pane the message at `place` has moved since it was there, if it still is. */
+function movedSince(element: HTMLElement, place: ReadingPlace): number | undefined {
+	let row = element.querySelector(`[data-chat-message-id="${CSS.escape(place.id)}"]`);
+	return row
+		? row.getBoundingClientRect().top - element.getBoundingClientRect().top - place.top
+		: undefined;
+}
+
 export let Transcript = memo(function Transcript(
 	{
 		active,
@@ -667,6 +819,10 @@ export let Transcript = memo(function Transcript(
 		local,
 		note,
 		live,
+		older = false,
+		onOlder,
+		settled,
+		label = "Messages",
 		onCardLink,
 		onAddExcerpt,
 		onOpenChild,
@@ -675,10 +831,12 @@ export let Transcript = memo(function Transcript(
 		onReact,
 		reactionIntents = NO_INTENTS,
 		onRetry = noop,
+		queue,
 		quietFailures = false,
 		onRetryAnalysis,
 		onRetryJob,
 		sourceDestination,
+		onSourceShown,
 		suspendedWork,
 		threads,
 		working,
@@ -714,17 +872,29 @@ export let Transcript = memo(function Transcript(
 		handle: string;
 		/** False until the current connection's history has arrived. */
 		live?: boolean;
+		/** Chat holds older messages than these, which a page brings (`history-pages.ts`). */
+		older?: boolean;
+		/** Asked for more of them: the reader is near the top, with every row mounted. */
+		onOlder?: () => void;
+		/** How many asks for older messages are over, each applied or turned away (`useHistoryPages`). */
+		settled?: number;
+		/** What the messages are called as a region: a thread's are its own. */
+		label?: string;
 		/** Drop a message the server refused. */
 		onDelete?: (id: string) => void;
 		onReact?: (id: string, emoji: string, on: boolean) => void;
 		reactionIntents?: readonly Intent[];
 		/** Send a message that could not be sent again. */
 		onRetry?: (id: string) => void;
+		/** Change or take out one's own message waiting in line for the Planner. */
+		queue?: QueuedActions;
 		/** The page's connection banner shows: a message's "Couldn't send" gives way to it, and is back with the connection. */
 		quietFailures?: boolean;
 		suspendedWork?: CompletedWork;
 		working?: WorkingTurn;
 		sourceDestination?: ChatDestination;
+		/** The message `sourceDestination` names is shown, scrolled to and marked. */
+		onSourceShown?: (token: number) => void;
 	},
 ) {
 	let scroller = useRef<HTMLDivElement>(null);
@@ -736,7 +906,23 @@ export let Transcript = memo(function Transcript(
 	// scroll up. Unlike `pinned` it does not give way when a row grows under them, which lengthens the
 	// distance without their having moved.
 	let follow = useRef(true);
-	let scrolledTo = useRef(0);
+	// How far along the pane the reader last was: the scroll timeline's progress, taken for the offset
+	// and the height the frame has (the observer's range can be a layout behind just after Chat itself
+	// scrolled to the newest line), and the top, for a browser with no scroll timelines and the scrolls
+	// before the observer first answers. Each is compared only with its own kind.
+	let scrolledTo = useRef<{ progress?: number; top: number }>({ top: 0 });
+	// The message at the top of the pane as of the reader's last scroll near the top, a jump, or the
+	// last commit or change of size near the top; and how far down the pane last was. Keeping the
+	// reader's place scrolls by just the height put above them, which leaves every row below it where it
+	// was in the pane, so a note stays good through it.
+	let noted = useRef<ReadingPlace | undefined>(undefined);
+	let lastTop = useRef(Infinity);
+	// The messages are a stop for the keyboard while there is something to scroll, and while focused,
+	// so focus is not dropped mid-read: an empty Chat leaves Tab going on to the composer. Coming to
+	// them changes nothing, so it renders nothing. `scrollable` is how far they can scroll, from the
+	// observer below.
+	let [tabStop, setTabStop] = useState(false);
+	let scrollable = useRef(0);
 	// How far the transcript can scroll, from its resize observer, and how far it has, from its scroll
 	// timeline; undefined until the observer has answered, or where there are no scroll timelines.
 	let scrollRange = useRef<number>(undefined);
@@ -755,7 +941,15 @@ export let Transcript = memo(function Transcript(
 	};
 	// The animation frame in which the transcript next moves to its newest line.
 	let pin = useRef(0);
-	let previous = useRef<{ groups: Set<string>; atoms: Set<string>; planned: boolean }>(undefined);
+	let previous = useRef<
+		{
+			groups: Set<string>;
+			atoms: Set<string>;
+			planned: boolean;
+			keys: Map<string, string>;
+			live: boolean;
+		}
+	>(undefined);
 	let entered = useRef(new Set<string>());
 	let places = useRef(new Map<string, OfferPlace>());
 	let stamp = useRef(0);
@@ -763,22 +957,63 @@ export let Transcript = memo(function Transcript(
 	let sourceOwner = useRef({});
 	let offers = researchOffers ? conversationPlan?.researchOffers : undefined;
 	// The same rows while the transcript does not change, so a row already mounted is not rendered
-	// again when older ones are mounted above it.
+	// again when older ones are mounted above it; and when it does change, the same objects for every
+	// message and group that did not, so only the rows that changed render (`group-cache.ts`).
 	let noteId = note?.id;
 	let noteTs = note?.ts;
-	let groups = useMemo(
-		() =>
-			researchTranscript(
-				group(entries, working, completedWork, suspendedWork, [
-					...local ?? [],
-					...noteId === undefined || noteTs === undefined
-						? []
-						: [{ kind: "note" as const, id: noteId, ts: noteTs }],
-				]),
-				offers ?? [],
-			),
-		[entries, working, completedWork, suspendedWork, offers, local, noteId, noteTs],
-	);
+	// What a row draws besides its message: its thread, and the reactions this browser holds for it.
+	// Kept as text, so the rows are grouped again only when one of these changes.
+	let threadRoots = threads
+		? [
+			...new Set([
+				...Object.keys(threads.summaries),
+				...Object.keys(threads.replying ?? {}),
+				...threads.openRootId === undefined ? [] : [threads.openRootId],
+			]),
+		].sort().join("\n")
+		: "";
+	let reacted = [...new Set(reactionIntents.map(intent => intent.id))].map(id => {
+		let shown = withIntents(
+			entries.find(item => item.id === id)?.reactions,
+			reactionIntents,
+			id,
+			handle,
+		);
+		return `${id}\t${shown.reactions.length > 0 || !!shown.refusal}`;
+	}).join("\n");
+	let marks = useMemo<RowMarks>(() => ({
+		threads: new Set(threadRoots ? threadRoots.split("\n") : []),
+		reactions: new Map(
+			reacted
+				? reacted.split("\n").map(line => {
+					let [id, shows] = line.split("\t");
+					return [id!, shows === "true"];
+				})
+				: [],
+		),
+	}), [threadRoots, reacted]);
+	let [groupCached] = useState(() => makeGroupCache());
+	let { groups, rowOf } = useMemo(() => {
+		let grouped = groupCached(entries, working, completedWork, suspendedWork, [
+			...local ?? [],
+			...noteId === undefined || noteTs === undefined
+				? []
+				: [{ kind: "note" as const, id: noteId, ts: noteTs }],
+		], marks);
+		let rows = rowsOf(entries, grouped);
+		return { groups: researchTranscript(grouped, offers ?? [], rows), rowOf: rows };
+	}, [
+		groupCached,
+		entries,
+		working,
+		completedWork,
+		suspendedWork,
+		offers,
+		local,
+		noteId,
+		noteTs,
+		marks,
+	]);
 	let messages = groups.flatMap(item => item.kind === "messages" ? item.messages : []);
 	// A turn keeps one row from its placeholder through completion, so it enters once.
 	let turns = new Map(
@@ -787,31 +1022,45 @@ export let Transcript = memo(function Transcript(
 			work.turnId,
 		]),
 	);
+	// A source jumped to is shown at its message's row, or the row before it if it draws none.
+	let sourceRow = sourceDestination && rowOf.get(sourceDestination.source.messageId);
+	let destination = useMemo(
+		() =>
+			sourceDestination && sourceRow && sourceRow !== sourceDestination.source.messageId
+				? { ...sourceDestination, source: { ...sourceDestination.source, messageId: sourceRow } }
+				: sourceDestination,
+		[sourceDestination, sourceRow],
+	);
+	let before = previous.current;
+	let used = new Set<string>();
 	let keyed = groups.map(item => {
 		if (item.kind === "research") return { item, key: `research:${item.offer.id}` };
 		if (item.kind === "system") return { item, key: item.id };
 		if (item.kind === "note") return { item, key: `note:${item.id}` };
 		let first = item.messages[0]!;
 		let turn = first.working ? working?.id : turns.get(first.id);
-		return { item, key: turn ? `turn:${turn}` : `sent-${first.id}` };
+		if (turn) return { item, key: `turn:${turn}` };
+		// A row keeps its key when older messages of its speaker join it above (a page), so it is not
+		// mounted again under the reader.
+		let kept = item.messages.map(message => before?.keys.get(message.id))
+			.find(key => key?.startsWith("sent-") && !used.has(key));
+		let key = kept ?? `sent-${first.id}`;
+		while (used.has(key)) key += "'";
+		used.add(key);
+		return { item, key };
 	});
-	let atoms = new Set(
-		groups.flatMap(item =>
-			item.kind === "messages"
-				? item.messages.map(message => message.id)
-				: [
-					item.kind === "research"
-						? `research:${item.offer.id}`
-						: item.kind === "note"
-						? `note:${item.id}`
-						: item.id,
-				]
-		),
-	);
-	let before = previous.current;
-	let entering = new Set(before ? [...atoms].filter(atom => !before.atoms.has(atom)) : []);
-	// History, reconnects and document switches arrive in bulk; only live arrivals move.
-	let animate = !!live && !!before && entering.size <= 3;
+	let rowAtoms = keyed.map(({ item }) => atomsOf(item));
+	let flat = rowAtoms.flat();
+	let atoms = new Set(flat);
+	let entering = new Set(before ? flat.filter(atom => !before.atoms.has(atom)) : []);
+	// What was held, and what is new above it (a page) and after it (said since), one render may
+	// bring both.
+	let heldUntil = before ? lastHeld(flat, before.atoms) : -1;
+	let arrived = before ? arrivals(flat, before.atoms, entering) : { above: 0, after: atoms.size };
+	// History, reconnects and document switches arrive in bulk; only live arrivals move. A history
+	// comes in the very render that makes the transcript live, so only what comes once it already
+	// was is an arrival: a history of a few messages is not news.
+	let animate = !!live && !!before?.live && entering.size <= 3;
 	// Marks stay for the row's lifetime: dropping one on the next render would cut its fade short.
 	if (animate) {
 		for (let { item, key } of keyed) {
@@ -828,20 +1077,67 @@ export let Transcript = memo(function Transcript(
 	// The oldest rows not mounted yet (`newest-first.ts`). A transcript that arrives in bulk mounts
 	// its newest screenful with the document, and the rest in the steps below, once it has painted.
 	let sizes = keyed.map(({ item }) => item.kind === "messages" ? item.messages.length : 1);
-	let [mounting, setMounting] = useState<{ bulk?: Chat.Entry[]; from: number }>({ from: 0 });
-	let from = Math.min(mounting.from, keyed.length);
+	// The first row mounted is found by the message it holds (`first`), so rows a page puts above it
+	// leave every row mounted where it is: a page never unmounts a row.
+	let [mounting, setMounting] = useState<{ bulk?: Chat.Entry[]; from: number; first?: string }>({
+		from: 0,
+	});
+	let from = rowHolding(rowAtoms, mounting.first, mounting.from);
+	// The row a link's message is drawn at (`destination`): one that draws nothing has none of its own.
+	let target = destination?.source.messageId;
 	// Set once for each arrival, from the render that finds it; a live message changes nothing.
-	if (mounting.bulk !== entries && arrivedInBulk(before ? entering.size : atoms.size)) {
+	if (mounting.bulk !== entries && arrivedInBulk(arrived.after)) {
+		// A history, a reconnect's or another document's, mounts its newest rows first.
 		from = newestRows(sizes, FIRST_MESSAGES);
-		setMounting({ bulk: entries, from });
+		setMounting({ bulk: entries, from, first: rowAtoms[from]?.[0] });
+	} else if (mounting.bulk !== entries && arrived.above > 0) {
+		// Older messages a page brought go above the rows mounted, which stay mounted and where the
+		// reader sees them; the new rows mount in the steps below, down to a message a link waits for.
+		from = rowHolding(rowAtoms, mounting.first ?? flat.find(atom => before!.atoms.has(atom)), from);
+		// A screenful above it too, so it is shown in the middle of the pane, not at its very top.
+		let linked = target === undefined ? -1 : rowAtoms.findIndex(row => row.includes(target));
+		if (linked >= 0 && linked < from) {
+			from = newestRows(sizes.slice(0, linked + 1), FIRST_MESSAGES);
+		}
+		setMounting({ bulk: entries, from, first: rowAtoms[from]?.[0] });
 	}
+	// Where the reader is, taken before rows are put above them (a step mounting older rows, or a page
+	// whose messages join the first row), and kept after: the browser keeps it only while the pane is
+	// scrolled away from its very top, and not at all at the top, where a page lands.
+	// The place is read from the rows on screen, so it is kept only for the commit that follows them
+	// (`commits` counts what is on screen): one read in a render that was dropped is not used later.
+	let firstMounted = rowAtoms[from]?.[0];
+	let shownFirst = useRef<string | undefined>(undefined);
+	let commits = useRef(0);
+	let place = useRef<(ReadingPlace & { commit: number }) | undefined>(undefined);
+	if (
+		active && scroller.current && place.current?.commit !== commits.current
+		&& (arrived.above > 0
+			|| (shownFirst.current !== undefined && firstMounted !== shownFirst.current))
+	) {
+		let read = readingPlace(scroller.current);
+		place.current = read && { ...read, commit: commits.current };
+	}
+	useLayoutEffect(() => {
+		shownFirst.current = firstMounted;
+		let kept = place.current?.commit === commits.current ? place.current : undefined;
+		place.current = undefined;
+		commits.current++;
+		let element = scroller.current;
+		if (!kept || !element) return;
+		let moved = movedSince(element, kept);
+		if (moved === undefined || Math.abs(moved) < 1) return;
+		element.scrollTop += moved;
+		lastTop.current = element.scrollTop;
+	});
 	useEffect(() => {
 		if (from === 0) return;
 		let idle: number | undefined;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let step = () => {
 			startTransition(() => {
-				setMounting(current => ({ ...current, from: earlierRows(sizes, current.from) }));
+				let next = earlierRows(sizes, from);
+				setMounting(current => ({ ...current, from: next, first: rowAtoms[next]?.[0] }));
 			});
 		};
 		// After the frame that paints what is mounted, and then when the page is idle, so a step
@@ -857,8 +1153,8 @@ export let Transcript = memo(function Transcript(
 			if (idle !== undefined) cancelIdleCallback(idle);
 			clearTimeout(timer);
 		};
-		// `sizes` is new with each render and read only for the rows above `from`, which later
-		// messages do not change.
+		// `sizes` and `rowAtoms` are new with each render and read only for the rows above `from`,
+		// which later messages do not change; a page above changes `from`.
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [from]);
 	let readySubscribe = useCallback(
@@ -876,7 +1172,7 @@ export let Transcript = memo(function Transcript(
 	let readySlugs = useSyncExternalStore(readySubscribe, readySnapshot, readySnapshot);
 	let announced = new Set(readySlugs ? readySlugs.split("\n") : []);
 	let currentWork = messages.find(message => message.working);
-	let phase = currentWork
+	let reported = currentWork
 		? workPhase(
 			currentWork.tools ?? [],
 			!!currentWork.workStreaming || !!currentWork.streaming,
@@ -884,8 +1180,10 @@ export let Transcript = memo(function Transcript(
 			!!currentWork.workResponseSeen,
 		)
 		: undefined;
+	// One settled phase for the row and for what a screen reader hears of it, so the two agree.
+	let work = useSteadyWork(working && reported ? { turn: working.id, phase: reported } : undefined);
 	let announcement = "";
-	if (phase) announcement = workAnnouncement(phase);
+	if (work) announcement = workAnnouncement(work.phase);
 	else if (suspendedWork) {
 		let hasDetails = !!messages.find(message => message.id === suspendedWork.anchorId)?.tools
 			?.length;
@@ -911,11 +1209,13 @@ export let Transcript = memo(function Transcript(
 	}
 
 	useLayoutEffect(() => {
-		// Your own message always comes into view, wherever you had scrolled.
+		// Your own message always comes into view, wherever you had scrolled: one said now, after what
+		// was held, not one of yours a page of older messages brought above.
+		let position = new Map(flat.map((atom, index) => [atom, index]));
 		if (
 			messages.some(message =>
 				entering.has(message.id) && message.author.kind === "member"
-				&& message.author.handle === handle
+				&& message.author.handle === handle && (position.get(message.id) ?? -1) > heldUntil
 			)
 		) {
 			pinned.current = true;
@@ -931,7 +1231,13 @@ export let Transcript = memo(function Transcript(
 			}
 		}
 		let rows = new Set(keyed.map(entry => entry.key));
-		previous.current = { groups: rows, atoms, planned: !!conversationPlan };
+		previous.current = {
+			groups: rows,
+			atoms,
+			planned: !!conversationPlan,
+			keys: new Map(keyed.flatMap(({ key }, index) => rowAtoms[index]!.map(atom => [atom, key]))),
+			live: !!live,
+		};
 		for (let mark of entered.current) {
 			if (!atoms.has(mark) && !rows.has(mark.slice(4))) entered.current.delete(mark);
 		}
@@ -1015,12 +1321,14 @@ export let Transcript = memo(function Transcript(
 		return () => cancelAnimationFrame(stamp.current);
 	}, [active, offerPlacements, stampOffers]);
 
-	// Any render may grow a row, so every render keeps a reader near the bottom on the newest line.
-	// Whether the reader is following is decided here, before the render's growth can move them; the
-	// move waits for the animation frame. `scrollHeight` asks the browser to lay the page out, and
-	// read in the commit that has just changed the transcript it made the layout twice for a render
-	// that came after another in the same task: once for the read, once for the frame. In the frame
-	// one render or twenty make it once, and the frame's own layout serves it.
+	// A render that changes what is drawn (the rows, the work row, cards, the loader, a divider) may
+	// grow a row, so it keeps a reader near the bottom on the newest line; one that changes nothing
+	// drawn (a tab stop) moves nobody. Whether the reader is following is decided here, before the
+	// render's growth can move them; the move waits for the animation frame. `scrollHeight` asks the
+	// browser to lay the page out, and read in the commit that has just changed the transcript it made
+	// the layout twice for a render that came after another in the same task: once for the read, once
+	// for the frame. In the frame one render or twenty make it once, and the frame's own layout serves
+	// it.
 	useLayoutEffect(() => {
 		if (!active || !follow.current) return;
 		cancelAnimationFrame(pin.current);
@@ -1028,17 +1336,33 @@ export let Transcript = memo(function Transcript(
 			let element = scroller.current;
 			if (element && follow.current) element.scrollTop = element.scrollHeight;
 		});
-	});
+	}, [
+		active,
+		groups,
+		from,
+		lead,
+		older,
+		reactionIntents,
+		decisions,
+		conversationPlan,
+		conversationPlanJobs,
+		compactions,
+		compacting,
+		empty,
+		quietFailures,
+	]);
 	useEffect(() => () => cancelAnimationFrame(pin.current), []);
 
 	// How far the transcript can scroll: its stack and its padding past what shows of it, from the
 	// observer's entries, as the overlay scrollbar counts it, so a scroll step asks for no layout.
+	// Whether the messages are a tab stop follows it. Near the top, a size that changed may have moved
+	// the message noted there with no scroll (a row above it grown at the very top, where the browser
+	// keeps no place), so it is noted again, as laid out now.
 	useLayoutEffect(() => {
 		let element = scroller.current;
 		let inner = stack.current;
 		if (!element || !inner) return;
 		scrollProgressOf.current = scrollProgress(element);
-		if (!scrollProgressOf.current) return;
 		let shown: number | undefined;
 		let padding = 0;
 		let content: number | undefined;
@@ -1050,8 +1374,12 @@ export let Transcript = memo(function Transcript(
 					padding = block - (entry.contentBoxSize[0]?.blockSize ?? entry.contentRect.height);
 				} else content = block;
 			}
-			if (shown !== undefined && content !== undefined) {
-				scrollRange.current = Math.max(0, Math.round(padding + content - shown));
+			if (shown === undefined || content === undefined) return;
+			scrollable.current = Math.max(0, Math.round(padding + content - shown));
+			if (scrollProgressOf.current) scrollRange.current = scrollable.current;
+			setTabStop(scrollable.current > 1 || element.ownerDocument.activeElement === element);
+			if (noted.current && element.scrollTop <= OLDER_MARGIN_PX) {
+				noted.current = readingPlace(element);
 			}
 		});
 		observer.observe(element, { box: "border-box" });
@@ -1078,33 +1406,120 @@ export let Transcript = memo(function Transcript(
 		return () => observer.disconnect();
 	}, [active, stampOffers]);
 
+	// Near the top of what is held, with every row mounted, the reader is shown older messages: asked
+	// for again after each page, for as long as the reader stays near the top.
+	let olderRow = useRef<HTMLParagraphElement>(null);
+	let nearTop = useRef(false);
+	let mountedAll = from === 0;
+	// At most one page for each thing the reader does to go up (a scroll up of their own, a turn of the
+	// wheel, a press, a touch, or a key that goes up from the very top): one that lands, its rows put
+	// above the reader, does not ask for the next by itself. A page that brought nothing to draw is
+	// not one, and a pane too short to scroll, where the reader can do nothing, asks.
+	let armed = useRef(true);
+	let askedFirst = useRef<string | undefined>(undefined);
+	let olderNow = useRef(() => {});
+	olderNow.current = () => {
+		if (!nearTop.current || !mountedAll || !older) return;
+		let element = scroller.current;
+		if (!armed.current && element && element.scrollHeight > element.clientHeight + 1) return;
+		// The observer says so a frame late: rows put above since may have taken the reader away.
+		let row = olderRow.current?.getBoundingClientRect();
+		let pane = element?.getBoundingClientRect();
+		if (row && pane && row.bottom < pane.top - OLDER_MARGIN_PX) return;
+		armed.current = false;
+		askedFirst.current = flat[0];
+		onOlder?.();
+	};
+	let reached = () => {
+		armed.current = true;
+		olderNow.current();
+	};
+	// A key that would go up, at the very top, where it scrolls nothing.
+	let atTop = (key: string) => {
+		if (!["Home", "PageUp", "ArrowUp"].includes(key)) return;
+		if ((scroller.current?.scrollTop ?? 1) <= 1) reached();
+	};
 	useEffect(() => {
-		if (!active || !sourceDestination) return;
+		let row = olderRow.current;
+		let element = scroller.current;
+		if (!older || !row || !element) return;
+		let observer = new IntersectionObserver(found => {
+			nearTop.current = found.some(item => item.isIntersecting);
+			olderNow.current();
+		}, { root: element, rootMargin: `${OLDER_MARGIN_PX}px 0px 0px 0px` });
+		observer.observe(row);
+		return () => {
+			observer.disconnect();
+			nearTop.current = false;
+		};
+	}, [older]);
+	useEffect(() => olderNow.current(), [entries, mountedAll]);
+	// A size React changes near the top (rows, cards, the work row, the loader) can move the message
+	// noted there with no scroll, and a layout some task asks for can draw it before the observer
+	// answers: it is noted again as each commit is laid out, so the next scroll event, the browser's
+	// own included, compares against where it is now. Far from the top, or with no older page to read,
+	// nothing is read.
+	useLayoutEffect(() => {
+		let element = scroller.current;
+		if (older && element && noted.current && lastTop.current <= OLDER_MARGIN_PX) {
+			noted.current = readingPlace(element);
+		}
+	});
+	// An ask that brought nothing to draw (a page of messages that draw nothing, or a reply not
+	// applied): the next is read as if the reader had asked again.
+	useEffect(() => {
+		let asked = askedFirst.current;
+		askedFirst.current = undefined;
+		if (asked !== undefined && flat[0] === asked) reached();
+		// Once each ask is over (`settled`), against what was first when it was made.
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [settled]);
+	// A link's message held but drawing nothing, with no row before it held: the row it is shown at is
+	// in an older page, read until it is here.
+	let unplaced = !!sourceDestination && rowOf.get(sourceDestination.source.messageId) === null;
+	useEffect(() => {
+		if (active && unplaced && older) onOlder?.();
+	}, [active, unplaced, older, entries, onOlder]);
+
+	let targetRow = target === undefined ? -1 : rowAtoms.findIndex(row => row.includes(target));
+	let targetMounted = targetRow >= 0 && targetRow >= from;
+	useEffect(() => {
+		if (!active || !destination) return;
 		let message = Array.from(
 			scroller.current?.querySelectorAll<HTMLElement>("[data-chat-message-id]") ?? [],
 		)
-			.find(element => element.dataset.chatMessageId === sourceDestination.source.messageId);
+			.find(element => element.dataset.chatMessageId === destination.source.messageId);
 		if (!message) return;
 		pinned.current = false;
 		flush.current = false;
 		follow.current = false;
+		// The jump is not the reader going up: it reads no older page by itself.
+		armed.current = false;
 		cancelAnimationFrame(pin.current);
 		message.scrollIntoView({ block: "center", inline: "nearest" });
-		let exact = highlightSource(sourceOwner.current, message, sourceDestination.source);
+		noted.current = scroller.current ? readingPlace(scroller.current) : undefined;
+		lastTop.current = scroller.current?.scrollTop ?? Infinity;
+		let exact = highlightSource(sourceOwner.current, message, destination.source);
 		message.dataset.sourceExact = String(exact);
+		onSourceShown?.(destination.token);
 		return () => {
 			clearSourceHighlight(sourceOwner.current);
 			delete message.dataset.sourceExact;
 		};
-		// Again once every row is mounted, for a message older than the first ones mounted.
-	}, [active, sourceDestination, from === 0]);
+		// Again once the message's row is mounted (a page brought it, or the rows above the first
+		// mounted reached it), and only then.
+	}, [active, destination, targetMounted]);
 
 	let view = (
 		<div
+			aria-label={label}
 			className="chat-scroll flex min-h-0 min-w-0 flex-1 flex-col overflow-auto pt-3 text-left"
 			data-chat-scroll=""
 			data-focus-boundary=""
 			ref={scroller}
+			role="region"
+			// Reachable by the keyboard while it scrolls, so its keys scroll it and go up to older pages.
+			tabIndex={tabStop ? 0 : undefined}
 			onPointerOver={event => {
 				pointing.current = !!(event.target as Element).closest(
 					".chat-message-body, [data-chat-head]",
@@ -1116,7 +1531,10 @@ export let Transcript = memo(function Transcript(
 				markPointing(event.currentTarget);
 			}}
 			onFocus={event => markPointing(event.currentTarget)}
-			onBlur={event => markPointing(event.currentTarget)}
+			onBlur={event => {
+				markPointing(event.currentTarget);
+				if (event.target === event.currentTarget) setTabStop(scrollable.current > 1);
+			}}
 			onScroll={event => {
 				let element = event.currentTarget;
 				// How far it can scroll comes from the resize observer and how far it has from the scroll
@@ -1130,9 +1548,23 @@ export let Transcript = memo(function Transcript(
 				pinned.current = distance < 48;
 				flush.current = distance <= 2;
 				// Near the newest line is following it; moving up leaves it.
+				let last = scrolledTo.current;
+				let up = progress !== undefined && last.progress !== undefined
+					? progress < last.progress
+					: top < last.top;
 				if (pinned.current) follow.current = true;
-				else if (top < scrolledTo.current) follow.current = false;
-				scrolledTo.current = top;
+				else if (up) follow.current = false;
+				scrolledTo.current = { progress, top };
+				// Near the top, the reader's own way up may read a page: it moves the message at the top of
+				// the pane down. The browser keeping their place as rows above are first drawn, a message
+				// growing below, and Chat's own scrolls (a jump, after which it is noted again, and the place
+				// kept, which leaves the rows where they were) move none.
+				lastTop.current = top;
+				if (top <= OLDER_MARGIN_PX) {
+					let was = noted.current;
+					noted.current = readingPlace(element);
+					if (was && (movedSince(element, was) ?? 0) > 1) reached();
+				}
 			}}
 		>
 			<span
@@ -1153,9 +1585,20 @@ export let Transcript = memo(function Transcript(
 				ref={stack}
 			>
 				{lead}
-				{compactions?.filter(item => !item.afterEntryId).map(item => (
-					<CompactionDivider compaction={item} key={`compact:${item.id}`} />
-				))}
+				{older && (
+					<p
+						className="px-1 text-left text-sm text-text-tertiary"
+						data-chat-older=""
+						ref={olderRow}
+					>
+						Loading earlier messages…
+					</p>
+				)}
+				{/* A compaction before every drawn row is drawn once the first message is here. */}
+				{!older
+					&& compactions?.filter(item =>
+						!item.afterEntryId || rowOf.get(item.afterEntryId) === null
+					).map(item => <CompactionDivider compaction={item} key={`compact:${item.id}`} />)}
 				{empty && (
 					<p
 						className="px-1 text-left text-sm text-text-tertiary"
@@ -1168,9 +1611,10 @@ export let Transcript = memo(function Transcript(
 					let groupIds = item.kind === "messages"
 						? new Set(item.messages.map(message => message.id))
 						: new Set([item.kind === "system" ? item.id : ""]);
-					let afterCompactions = compactions?.filter(
-						compaction => compaction.afterEntryId && groupIds.has(compaction.afterEntryId),
-					) ?? [];
+					let afterCompactions = compactions?.filter(compaction => {
+						let row = compaction.afterEntryId && rowOf.get(compaction.afterEntryId);
+						return !!row && groupIds.has(row);
+					}) ?? [];
 					let node = item.kind === "note"
 						? note?.row
 						: item.kind === "research"
@@ -1239,10 +1683,12 @@ export let Transcript = memo(function Transcript(
 								intents={reactionIntents}
 								onReact={onReact}
 								onRetry={onRetry}
+								queue={queue}
 								quietFailures={quietFailures}
 								room={room}
-								sourceDestination={sourceDestination}
+								sourceDestination={destination}
 								threads={threads}
+								work={currentWork && item.messages.includes(currentWork) ? work : undefined}
 							/>
 						);
 					return (
@@ -1302,7 +1748,13 @@ export let Transcript = memo(function Transcript(
 	);
 
 	return (
-		<div className="chat-scroll-host flex min-h-0 min-w-0 flex-1 flex-col">
+		<div
+			className="chat-scroll-host flex min-h-0 min-w-0 flex-1 flex-col"
+			onWheel={reached}
+			onKeyDown={event => atTop(event.key)}
+			onPointerDown={reached}
+			onTouchStart={reached}
+		>
 			{view}
 			<OverlayScrollbar content={stack} scroller={scroller} />
 		</div>

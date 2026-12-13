@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { performance } from "@chopin/experiment/fixtures";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { userAndChannel } from "../storage/contract-support";
@@ -21,6 +21,36 @@ test("required investigation keeps its build blocker through failure and retry",
 	await service.stop(value.id, "failed", "Agent disconnected");
 	expect((await service.retry(value.id)).buildBlocker)
 		.toBe("Choose a startup approach from measured evidence");
+});
+
+test("an attempt counts from when it was asked for, before its person's sign-in was read, not from when it was saved", async () => {
+	let storage = new MemoryStorage();
+	let { userId, lease } = await userAndChannel(storage);
+	let channelId = crypto.randomUUID();
+	await storage.channels.create({
+		id: channelId,
+		repositoryId: "repo",
+		repositoryOwner: "org",
+		repositoryName: "repo",
+		title: "Investigation",
+		createdBy: userId,
+		now: new Date(),
+	});
+	let now = Date.now();
+	let service = new Experiments(storage.experiments, () => lease, undefined, () => now);
+	let draft = await service.create(channelId, userId, "Measure startup");
+	// Asked for on the database's clock, an hour behind this server's, before anything was read.
+	let asked = new Date(now - 60 * 60_000);
+	await service.authorize(draft.id, "connection", {
+		id: draft.id,
+		documentId: channelId,
+		requester: userId,
+		authorizer: userId,
+		brief: draft.brief,
+		context: "",
+		source: { repositoryId: "repo", repository: "org/repo", commit: "a".repeat(40) },
+	}, asked);
+	expect(await storage.experiments.attemptAt(draft.id)).toEqual(asked);
 });
 
 test("reviewing an investigation refuses stale and cross-document updates", async () => {
@@ -83,6 +113,50 @@ test("withdrawing an unstarted proposal clears its requirement but stopping a ru
 	expect(completed.buildBlocker).toBe("Choose approach");
 	await service.setBuildBlocker(documentId, completed.id, completed.revision, null);
 	expect((await storage.experiments.get(completed.id))?.buildBlocker).toBeUndefined();
+});
+
+test("an expiry sweep leaves a newly renewed investigation running", async () => {
+	let storage = new MemoryStorage();
+	let { userId, lease } = await userAndChannel(storage);
+	let channelId = crypto.randomUUID();
+	await storage.channels.create({
+		id: channelId,
+		repositoryId: "repo",
+		repositoryOwner: "org",
+		repositoryName: "repo",
+		title: "Investigation",
+		createdBy: userId,
+		now: new Date(),
+	});
+	let now = Date.now();
+	let service = new Experiments(storage.experiments, () => lease, undefined, () => now);
+	let draft = await service.create(channelId, userId, "Measure startup");
+	await service.authorize(draft.id, "connection", {
+		id: draft.id,
+		documentId: channelId,
+		requester: userId,
+		authorizer: userId,
+		brief: draft.brief,
+		context: "",
+		source: { repositoryId: "repo", repository: "org/repo", commit: "a".repeat(40) },
+	});
+	let claimed = await service.claim(draft.id, "connection");
+	let snapshot = await storage.experiments.active();
+	let read = spyOn(storage.experiments, "active").mockImplementationOnce(async () => {
+		now = claimed.expiresAt - 1;
+		await service.renew(draft.id, "connection", claimed.generation, "Still running");
+		now = claimed.expiresAt + 1;
+		return snapshot;
+	});
+	try {
+		await service.recover();
+		expect(await storage.experiments.get(draft.id)).toMatchObject({
+			state: "running",
+			progress: "Still running",
+		});
+	} finally {
+		read.mockRestore();
+	}
 });
 
 test("claims expire, stale workers cannot publish and completion replays atomically", async () => {
@@ -203,4 +277,53 @@ test("retry returns settled work to its card under the same identity and fences 
 	);
 	await service.authorize(draft.id, "connection", input);
 	expect((await service.claim(draft.id, "connection")).generation).toBe(claimed.generation + 1);
+});
+
+test("an investigation's run is heard ending once, as it leaves queued, running or publishing, and not before", async () => {
+	let storage = new MemoryStorage();
+	let { userId, lease } = await userAndChannel(storage);
+	let documentId = crypto.randomUUID();
+	await storage.channels.create({
+		id: documentId,
+		repositoryId: "repo",
+		repositoryOwner: "org",
+		repositoryName: "repo",
+		title: "Investigation",
+		createdBy: userId,
+		now: new Date(),
+	});
+	let ended: string[] = [];
+	let service = new Experiments(
+		storage.experiments,
+		() => lease,
+		undefined,
+		undefined,
+		id => ended.push(id),
+	);
+	let start = async () => {
+		let draft = await service.create(documentId, userId, "Measure startup");
+		await service.authorize(draft.id, "connection", {
+			id: draft.id,
+			documentId,
+			requester: userId,
+			authorizer: userId,
+			brief: draft.brief,
+			context: "",
+			source: { repositoryId: "repo", repository: "org/repo", commit: "a".repeat(40) },
+		});
+		return { id: draft.id, claimed: await service.claim(draft.id, "connection") };
+	};
+	// A proposal withdrawn before it ran never ran.
+	let proposal = await service.create(documentId, userId, "Not run");
+	await service.stop(proposal.id, "cancelled");
+	let stopped = await start();
+	await service.renew(stopped.id, "connection", stopped.claimed.generation, "Halfway");
+	expect(ended).toEqual([]);
+	await service.stop(stopped.id, "cancelled", "Cancelled by owner.");
+	await service.stop(stopped.id, "cancelled", "Cancelled by owner.");
+	expect(ended).toEqual([stopped.id]);
+	let completed = await start();
+	await service.candidate(completed.id, "connection", completed.claimed.generation, performance);
+	await service.complete(completed.id, "connection", completed.claimed.generation);
+	expect(ended).toEqual([stopped.id, completed.id]);
 });

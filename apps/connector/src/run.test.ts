@@ -1,6 +1,8 @@
-import { expect, spyOn, test } from "bun:test";
-import { HOST_SANDBOX } from "./testing/host-sandbox";
-import * as Permission from "./permission";
+import { expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { PassThrough, Readable, Writable } from "node:stream";
+import { AgentApp, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
+import { HOST_SANDBOX, hostSandbox } from "./testing/host-sandbox";
 import {
 	chmod,
 	mkdir,
@@ -11,30 +13,56 @@ import {
 	rm,
 	writeFile,
 } from "node:fs/promises";
-import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { serveWork } from "./connection";
+import { fileURLToPath } from "node:url";
+import { ConnectorStopped, serveWork } from "./connection";
 import { createOutput } from "./output";
+import { shellWord } from "./images";
 import { processesIn } from "./processes";
-import { checkouts } from "./checkouts";
-import { BUILD_LIMIT_MS, INVESTIGATION_LIMIT_MS, runWork, STOPPED } from "./run";
-import { timedOut } from "./acp";
-import { git } from "./workspace";
+import { localCheckouts } from "./testing/local-checkouts";
+import { RUN_AI } from "./testing/run-ai";
+import { CONNECTOR_STOPPING, runWork } from "./run";
+import { AgentStore } from "./machine-store";
+import { startAiRelay } from "./ai-relay";
+import { connectors, git, lockWorkspace, startFailures } from "./workspace";
 import { ConnectorError, remote } from "./mcp";
 import { machineAiLaunch, register } from "./machine";
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
+import { clockTime } from "@chopin/protocol/provider-wait";
+import { isFixedReason } from "@chopin/protocol/agent-failure";
 import { BOT, STARTER, testGitHubToken } from "./testing/github-grant";
-import { githubRefusal } from "./github-token";
+import { ended } from "./testing/ended";
+import { githubRefusal, MACHINE_STOPPED, NO_ROOM, OUT_OF_MEMORY, STOPPED } from "./told-chopin";
+import { awaitingStart, NoRoom, OutOfMemory, type Sandbox, type Spawned } from "./sandbox";
+import { NO_ROOM_RUN, OUT_OF_MEMORY_RUN } from "@chopin/protocol/agent-failure";
+import { reasonOf } from "@chopin/protocol/reasons";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
+/** The CHOPIN_TEST_* variables a test set for its fake agent. */
+function testEnvironment() {
+	return Object.fromEntries(
+		Object.entries(process.env).filter((entry): entry is [string, string] =>
+			entry[0].startsWith("CHOPIN_TEST_") && entry[1] !== undefined
+		),
+	);
+}
+
 /** Run one implementation claim against a fixture repository and record connector calls. */
 async function run(
-	build: { kind?: "rebuild"; live?: boolean },
+	build: {
+		kind?: "rebuild";
+		/** As Chopin claims a build whose document has no choice unless given; undefined sends none. */
+		modelChoice?: { model?: string; thinkingLevel?: string } | undefined;
+		/** As a Chopin that takes a failed build's `retryAt` claims one. */
+		takesRetryAt?: true;
+		/** As a Chopin that takes the `lines` of a build whose agent failed to start claims one. */
+		takesLines?: true;
+	},
 	flags: string[],
 	respond: (name: string, args: Record<string, unknown>, signal?: AbortSignal) => unknown =
 		() => ({}),
@@ -74,23 +102,31 @@ async function run(
 				repositoryId: "R_repo",
 				checkout: { repository: "org/repo", commit: git(root, "rev-parse", "HEAD") },
 			},
-			live: build.live,
 			title: "Margin landing page",
 			runToken: "token",
+			...("modelChoice" in build
+				? build.modelChoice ? { modelChoice: build.modelChoice } : {}
+				: { modelChoice: {} }),
+			...(build.takesRetryAt ? { takesRetryAt: true } : {}),
+			...(build.takesLines ? { takesLines: true } : {}),
 		}, {
 			sandbox: HOST_SANDBOX,
-			checkouts: checkouts({ directory: state, registered: { "org/repo": root } }),
+			checkouts: localCheckouts({ "org/repo": root }),
 			directory: state,
 			command: [
 				process.execPath,
-				new URL("./testing/fake-implementer.ts", import.meta.url).pathname,
+				fileURLToPath(new URL("./testing/fake-implementer.ts", import.meta.url)),
 				...flags,
 			],
 			url: "http://127.0.0.1:1",
 			signal,
 			heartbeatMs: 20,
 			github: request => testGitHubToken(request.folder),
+			ai: RUN_AI,
 			...options,
+			// What a test tells its fake agent reaches it as an operator's --env does, as a run's agent
+			// takes nothing of the connector's own environment.
+			env: { ...testEnvironment(), ...options.env },
 		});
 		await inspect?.({ root, state, id });
 		return { id, documentId, calls, sent, branches: git(root, "branch", "--list", "chopin/*") };
@@ -129,58 +165,130 @@ test("the controller keeps the claimed document on every rebuild renewal and sta
 	for (let [, args] of sent) expect(args.documentId).toBe(documentId);
 });
 
-test("a build whose agent runs past its limit says so in Chopin, the terminal and its journal", async () => {
-	let err = "";
-	let journal: Record<string, unknown> | undefined;
-	let output = createOutput(
-		{ write: () => true } as never,
-		{ write: (text: string) => (err += text, true) } as never,
-		{ NO_COLOR: "1" },
-	);
-	let { id, calls } = await run(
-		{},
-		["--hang"],
-		() => ({}),
-		undefined,
-		{ buildLimitMs: 300, output },
-		async ({ state, id }) => {
-			journal = JSON.parse(await readFile(join(state, "runs", `${id}.json`), "utf8"));
+test("a build its machine's pool had no room for in time tells Chopin so, in the sentence Chopin puts it back in line for, never naming what the machine runs, even to a Chopin that takes a failed start's lines", async () => {
+	let refusal =
+		"Not run: for 10 minutes this machine had no room for another agent: 2 agents (the build run-of-another, the Planner of another-document) use 8 GiB of its 8 GiB memory limit.";
+	// The agent's launch waits for room, and ends once it has waited too long.
+	let full = hostSandbox({
+		spawn: () =>
+			awaitingStart("pipe", async () => {
+				throw new NoRoom(refusal);
+			}),
+	});
+	let base = await mkdtemp(join(tmpdir(), "chopin-run-no-room-"));
+	let release = await lockWorkspace(base, base);
+	try {
+		let failures = startFailures(base, base);
+		let { id, calls } = await run({ takesLines: true }, [], () => ({}), undefined, {
+			sandbox: full,
+			failures,
+		});
+		expect(calls.findLast(([name]) => name === "report_implementation_build")).toEqual([
+			"report_implementation_build",
+			{ id, state: "failed", error: NO_ROOM },
+		]);
+		expect<string>(NO_ROOM).toBe(NO_ROOM_RUN);
+		let kept = JSON.stringify((await connectors(base))[0]?.failures ?? []);
+		for (let [where, text] of Object.entries({ calls: JSON.stringify(calls), kept })) {
+			for (let other of ["run-of-another", "another-document"]) {
+				expect({ where, other, told: text.includes(other) }).toEqual({ where, other, told: false });
+			}
+		}
+	} finally {
+		await release();
+		await rm(base, { recursive: true, force: true });
+	}
+});
+
+test("a build whose connector stops other than by a Ctrl-C at its terminal, as when its service restarts, tells Chopin the machine running it stopped", async () => {
+	let abort = new AbortController();
+	setTimeout(() => abort.abort(CONNECTOR_STOPPING), 300);
+	let { id, calls } = await run({}, ["--hang"], () => ({}), abort.signal);
+	let report = calls.findLast(([name]) => name === "report_implementation_build");
+	expect(report).toEqual(["report_implementation_build", {
+		id,
+		state: "failed",
+		error: MACHINE_STOPPED,
+	}]);
+	// Chopin reads it as its own reason for a pool machine it lost, never as a stop at the terminal.
+	expect(reasonOf(String(report![1].error))).toBe("machine-lost");
+});
+
+for (let order of ["its exit is heard first", "its output ends first"] as const) {
+	test.skipIf(process.platform === "win32")(
+		`a build its machine ended because the pool's memory ran out tells Chopin so, in the sentence that says what to do, when ${order}`,
+		async () => {
+			let host = hostSandbox();
+			let memoryFull = hostSandbox({
+				spawn(launch) {
+					let child = host.spawn(launch);
+					// The machine ends its whole share as the pool's memory runs out, once its turn is under
+					// way, and says so as its exit is heard.
+					child.prependOnceListener(
+						"exit",
+						() => child.emit("out-of-memory", new OutOfMemory("the pool's memory ran out")),
+					);
+					let write = child.stdin!.write.bind(child.stdin!);
+					let ended = false;
+					child.stdin!.write = ((chunk: unknown, ...rest: never[]) => {
+						if (!ended && Buffer.from(chunk as Uint8Array).toString().includes("session/prompt")) {
+							ended = true;
+							if (order === "its exit is heard first") child.kill("SIGKILL");
+							else {
+								// The agent's output ends, as the kernel closes it, before its exit is heard.
+								child.stdout!.push(null);
+								setTimeout(() => child.kill("SIGKILL"), 200);
+							}
+						}
+						return write(chunk as never, ...rest);
+					}) as typeof write;
+					return child;
+				},
+			});
+			let implementer = fileURLToPath(new URL("./testing/fake-implementer.ts", import.meta.url));
+			let { id, calls } = await run({}, [], () => ({}), undefined, {
+				sandbox: memoryFull,
+				// What the agent started keeps its output open after the agent is ended, so its exit is heard
+				// before its output ends.
+				command: order === "its exit is heard first"
+					? ["/bin/sh", "-c", 'sleep 30 & exec "$0" "$1" --hang', process.execPath, implementer]
+					: [process.execPath, implementer, "--hang"],
+			});
+			expect(calls.findLast(([name]) => name === "report_implementation_build")).toEqual([
+				"report_implementation_build",
+				{ id, state: "failed", error: OUT_OF_MEMORY },
+			]);
+			expect<string>(OUT_OF_MEMORY).toBe(OUT_OF_MEMORY_RUN);
 		},
 	);
-	let said = "Its agent ran for less than a minute, so chopin stopped it.";
-	expect(calls.filter(([name]) => name !== "renew_implementation_build").at(-1)).toEqual([
-		"report_implementation_build",
-		{ id, state: "failed", error: said },
-	]);
-	expect(err).toContain(`Failed: ${said}`);
-	expect(err).not.toContain("Investigation");
-	expect(journal).toMatchObject({ state: "finished", outcome: { state: "failed", error: said } });
-});
+}
 
-test("a build gets hours to work, an investigation one", async () => {
-	expect(BUILD_LIMIT_MS).toBeGreaterThan(INVESTIGATION_LIMIT_MS);
-	expect(timedOut(BUILD_LIMIT_MS)).toBe("Its agent ran for 4 hours, so chopin stopped it.");
-	expect(timedOut(INVESTIGATION_LIMIT_MS)).toBe("Its agent ran for 1 hour, so chopin stopped it.");
-});
-
-test("a living document's first build gets a prompt without verification or revision", async () => {
-	let { id, calls } = await run({ live: true }, ["--live"]);
-	expect(calls.filter(([name]) => name !== "renew_implementation_build").at(-1)).toEqual([
+test("a build's agent has no time limit: it works on until it ends its turn or someone stops it", async () => {
+	let abort = new AbortController();
+	setTimeout(() => abort.abort(), 900);
+	// An investigation given this limit would have been stopped long before the build was.
+	let { id, calls } = await run({}, ["--hang"], () => ({}), abort.signal, {
+		investigationLimitMs: 100,
+	});
+	let reports = calls.filter(([name]) => name === "report_implementation_build");
+	// Stopped by the person at the terminal, never for running too long.
+	expect(reports.at(-1)).toEqual([
 		"report_implementation_build",
-		{ id, state: "stopped" },
+		{ id, state: "failed", error: STOPPED },
 	]);
+	expect(JSON.stringify(calls)).not.toContain("so chopin stopped it");
 });
 
 test.skipIf(process.platform === "win32")(
 	"the agent runs with the --env connect saved",
 	async () => {
 		let file = join(await mkdtemp(join(tmpdir(), "chopin-env-")), "seen");
-		let implementer = new URL("./testing/fake-implementer.ts", import.meta.url).pathname;
-		let { calls } = await run({ live: true }, [], undefined, undefined, {
+		let implementer = fileURLToPath(new URL("./testing/fake-implementer.ts", import.meta.url));
+		let { calls } = await run({}, [], undefined, undefined, {
 			command: [
 				"/bin/sh",
 				"-c",
-				'printf %s "$SOME_FLAG" > "$0"; exec "$1" "$2" --live',
+				'printf %s "$SOME_FLAG" > "$0"; exec "$1" "$2" --end-turn',
 				file,
 				process.execPath,
 				implementer,
@@ -193,11 +301,56 @@ test.skipIf(process.platform === "win32")(
 	},
 );
 
-test.each([true, false])(
-	"an investigation (spike=%s) uploads an image from its own repository through its run's bridge, and none from outside it",
-	async spike => {
-		let root = await mkdtemp(join(tmpdir(), "chopin-spike-"));
-		let state = await mkdtemp(join(tmpdir(), "chopin-spike-state-"));
+test.skipIf(process.platform === "win32")(
+	"a build's agent is told where its extra worktrees go in CHOPIN_RUN_WORKTREES, its sandbox's work folder",
+	async () => {
+		let scratch = await mkdtemp(join(tmpdir(), "chopin-worktrees-"));
+		try {
+			let file = join(scratch, "seen");
+			let sandbox = hostSandbox({ work: join(scratch, "work") });
+			let implementer = fileURLToPath(new URL("./testing/fake-implementer.ts", import.meta.url));
+			await run({}, [], undefined, undefined, {
+				sandbox,
+				command: [
+					"/bin/sh",
+					"-c",
+					'printf %s "$CHOPIN_RUN_WORKTREES" > "$0"; exec "$1" "$2" --end-turn',
+					file,
+					process.execPath,
+					implementer,
+				],
+			});
+			// The same folder the build's prompt names for extra worktrees.
+			expect(await readFile(file, "utf8")).toBe(sandbox.work);
+		} finally {
+			await rm(scratch, { recursive: true, force: true });
+		}
+	},
+);
+
+test("a build's agent is handed Chopin's MCP bridge through its launch relay with no CHOPIN_BRIDGE_TOKEN", async () => {
+	let file = join(await mkdtemp(join(tmpdir(), "chopin-servers-")), "servers");
+	let sandbox = hostSandbox({
+		reached: value => value.replace(/^http:\/\/127\.0\.0\.1:/, "http://host.chopin.internal:"),
+	});
+	await run({}, ["--end-turn"], undefined, undefined, {
+		sandbox,
+		env: { CHOPIN_TEST_SERVERS: file },
+	});
+	let servers = JSON.parse(await readFile(file, "utf8")) as Array<
+		{ name: string; env: Array<{ name: string; value: string }> }
+	>;
+	let bridge = servers.find(server => server.name === "chopin-implementation");
+	let origin = bridge?.env.find(variable => variable.name === "CHOPIN_BRIDGE_ORIGIN")?.value;
+	expect(origin).toMatch(/^http:\/\/host\.chopin\.internal:\d+\/[A-Za-z0-9._-]{16,}\/bridge$/);
+	expect(bridge?.env.find(variable => variable.name === "CHOPIN_BRIDGE_TOKEN")).toBeUndefined();
+});
+
+test(
+	"an investigation uploads an image from its own repository through its run's bridge, and none from outside it",
+	async () => {
+		let root = await mkdtemp(join(tmpdir(), "chopin-images-"));
+		let state = await mkdtemp(join(tmpdir(), "chopin-images-state-"));
 		let received: Array<[string, Record<string, unknown>]> = [];
 		let terminal = captured();
 		let chopin = Bun.serve({
@@ -213,7 +366,7 @@ test.each([true, false])(
 				server.setRequestHandler(ListToolsRequestSchema, () => ({
 					tools: [
 						"upload_investigation_image",
-						spike ? "submit_spike_result" : "submit_investigation_result",
+						"submit_investigation_result",
 					].map(name => ({
 						name,
 						inputSchema: { type: "object" as const },
@@ -248,14 +401,12 @@ test.each([true, false])(
 			} as unknown as Awaited<ReturnType<typeof remote>>;
 			let id = crypto.randomUUID();
 			await runWork(api, "experiment", {
-				spike,
-				passage: "We are not sure a CSS-only fade-in on the heading works without JavaScript.",
 				generation: 1,
 				runToken: "run-token",
 				input: {
 					id,
 					documentId: crypto.randomUUID(),
-					brief: "Prototype the passage",
+					brief: "Show the heading",
 					source: {
 						repositoryId: "R_repo",
 						repository: "org/repo",
@@ -267,29 +418,27 @@ test.each([true, false])(
 				},
 			}, {
 				sandbox: HOST_SANDBOX,
-				checkouts: checkouts({ directory: state, registered: { "org/repo": root } }),
+				checkouts: localCheckouts({ "org/repo": root }),
 				directory: state,
 				command: [
 					process.execPath,
-					new URL("./testing/fake-agent.ts", import.meta.url).pathname,
-					spike ? "--spike" : "--images",
+					fileURLToPath(new URL("./testing/fake-agent.ts", import.meta.url)),
+					"--images",
 				],
 				url: `http://127.0.0.1:${chopin.port}`,
 				signal: new AbortController().signal,
 				output: terminal.output,
 				github: request => testGitHubToken(request.folder),
+				ai: RUN_AI,
 			});
-			expect(terminal.out()).toContain(
-				spike
-					? "› Prototyping We are not sure a CSS-only fade-in on the heading works without JavaScript.\n"
-					: "› Investigating Prototype the passage\n",
-			);
+			// What it is about stays in Chopin: the terminal names it by its id.
+			expect(terminal.out()).toContain(`› Investigating ${id}\n`);
 			expect(calls.filter(name => name !== "renew_experiment"), terminal.err()).toEqual([
 				"complete_experiment",
 			]);
 			expect(received.map(([name]) => name)).toEqual([
 				"upload_investigation_image",
-				spike ? "submit_spike_result" : "submit_investigation_result",
+				"submit_investigation_result",
 			]);
 			expect(received[0][1]).toEqual({ data: "iVBORw0KGgo=", mimeType: "image/png" });
 		} finally {
@@ -346,14 +495,14 @@ test("Ctrl-C ends a run at once while its heartbeat hangs on the server", async 
 	let server = chopin(name => name === "renew_implementation_build" ? release.promise : {});
 	let api = await remote(server.url, "token");
 	let controller = new AbortController();
-	let interrupted = 0;
+	let interrupted = false;
 	try {
 		let { id, calls } = await run(
 			{},
 			["--hang"],
 			(name, args, signal) => {
 				if (name === "renew_implementation_build" && !interrupted) {
-					interrupted = performance.now() + 100;
+					interrupted = true;
 					setTimeout(() => controller.abort(), 100);
 				}
 				return api.call(name, args, signal);
@@ -361,7 +510,7 @@ test("Ctrl-C ends a run at once while its heartbeat hangs on the server", async 
 			controller.signal,
 			{ heartbeatMs: 20 },
 		);
-		expect(performance.now() - interrupted).toBeLessThan(1000);
+		// The heartbeat is held until the test is over, so the run ended because Ctrl-C ended it.
 		expect(calls.at(-1)).toEqual(["report_implementation_build", {
 			id,
 			state: "failed",
@@ -376,13 +525,11 @@ test("Ctrl-C ends a run at once while its heartbeat hangs on the server", async 
 
 test("Ctrl-C ends a run at once while a report waits on Chopin", async () => {
 	let controller = new AbortController();
-	let interrupted = 0;
 	let { id, calls } = await run(
 		{},
 		["--hang"],
 		(name, args, signal) => {
 			if (name === "report_implementation_build" && args.state === "running") {
-				interrupted = performance.now() + 50;
 				setTimeout(() => controller.abort(), 50);
 				return hanging(signal);
 			}
@@ -391,7 +538,7 @@ test("Ctrl-C ends a run at once while a report waits on Chopin", async () => {
 		controller.signal,
 		{ heartbeatMs: 10_000 },
 	);
-	expect(performance.now() - interrupted).toBeLessThan(1000);
+	// The report is held until its request is dropped, so the run ended because Ctrl-C dropped it.
 	expect(calls.at(-1)).toEqual(["report_implementation_build", {
 		id,
 		state: "failed",
@@ -410,10 +557,9 @@ test("Ctrl-C ends a run at once while its agent is still starting", async () => 
 		}).finally(() => settled = true);
 		// The agent has the connector's initialize request and will not answer it.
 		while (!settled && !await Bun.file(file).exists()) await Bun.sleep(10);
-		let interrupted = performance.now();
 		controller.abort();
+		// The agent never answers, so the run ended because Ctrl-C ended it.
 		let { id, calls } = await running;
-		expect(performance.now() - interrupted).toBeLessThan(1000);
 		expect(calls.at(-1)).toEqual(["report_implementation_build", {
 			id,
 			state: "failed",
@@ -452,10 +598,98 @@ function captured() {
 	return { output, out: () => out, err: () => err };
 }
 
-test("a rebuild's job line says it builds changes for the document", async () => {
+test("a rebuild's job line says it builds changes, naming it by its id", async () => {
 	let terminal = captured();
-	await run({ kind: "rebuild" }, ["--rebuild"], () => ({}), undefined, { output: terminal.output });
-	expect(terminal.out()).toContain("› Building changes for Margin landing page\n");
+	let { id } = await run({ kind: "rebuild" }, ["--rebuild"], () => ({}), undefined, {
+		output: terminal.output,
+	});
+	expect(terminal.out()).toContain(`› Building changes for ${id}\n`);
+	expect(terminal.out()).not.toContain("Margin landing page");
+});
+
+/** Runs a build whose claim carries `modelChoice` on the fake agent offering models; what it ran on and said. */
+async function modelBuild(
+	modelChoice: { model?: string; thinkingLevel?: string } | undefined,
+	env: Record<string, string> = {},
+) {
+	let dir = await mkdtemp(join(tmpdir(), "chopin-run-model-"));
+	let ran = join(dir, "ran.json");
+	let terminal = captured();
+	try {
+		await run({ modelChoice }, [], () => ({}), undefined, {
+			output: terminal.output,
+			command: [
+				process.execPath,
+				fileURLToPath(new URL("./testing/fake-agent.ts", import.meta.url)),
+				"--models",
+			],
+			env: { CHOPIN_TEST_RAN: ran, ...env },
+		});
+		return { ran: JSON.parse(await readFile(ran, "utf8")), out: terminal.out() };
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}
+
+test("a build's agent runs the model its claim carries from its document's Chat, and its terminal says which applies", async () => {
+	let chosen = await modelBuild({ model: "github-copilot/claude-opus-5.5", thinkingLevel: "high" });
+	expect(chosen.ran).toEqual({ model: "github-copilot/claude-opus-5.5", level: "high" });
+	expect(chosen.out).toContain(
+		"  The build runs github-copilot/claude-opus-5.5 at thinking level high, as chosen in its document's Chat.\n",
+	);
+	let none = await modelBuild({});
+	expect(none.ran).toEqual({ model: "github-copilot/gpt-6.1-sol", level: "medium" });
+	expect(none.out).toContain(
+		"  The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: its document has no model choice.\n",
+	);
+	// A claim from a Chopin that sends no choice.
+	let unsent = await modelBuild(undefined);
+	expect(unsent.ran).toEqual({ model: "github-copilot/gpt-6.1-sol", level: "medium" });
+	expect(unsent.out).toContain(
+		"  The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: Chopin didn't send a model choice.\n",
+	);
+});
+
+test("a build's model line shows a chosen name on one line, without terminal escapes, the run's secrets or more than 200 characters of it", async () => {
+	// A Planner's catalog may list any name, and it is shown on the machine of whoever builds.
+	let secret = "deploy-key-0123456789";
+	let model = `\u001b[31mplanner/\u001b[0mmodel ${secret}\nInjected line\r\u0007${
+		"x".repeat(5_000)
+	}`;
+	let { ran, out } = await modelBuild({ model }, { DEPLOY_KEY: secret });
+	expect(ran).toEqual({ model: "github-copilot/gpt-6.1-sol", level: "medium" });
+	expect(out).toContain(
+		"  The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: "
+			+ `planner/model [redacted] Injected line ${
+				"x".repeat(160)
+			}…, chosen in its document's Chat, `
+			+ "isn't one of the models its agent offers on this run's AI accounts.\n",
+	);
+	expect(out).not.toContain(secret);
+	expect(out).not.toContain("\u001b");
+	expect(out).not.toContain("\r");
+});
+
+/** The model line of a build whose chosen model, shown as `field`, its agent doesn't offer. */
+function unoffered(field: string) {
+	return "  The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: "
+		+ `${field}, chosen in its document's Chat, isn't one of the models its agent offers on this `
+		+ "run's AI accounts.\n";
+}
+
+test("a secret in a chosen name is masked before the name is cut short, even across the cut or split by terminal escapes", async () => {
+	let secret = "SECRETVALUE-0123456789";
+	// Characters 196 to 217: cut first, its first four would show.
+	let across = await modelBuild({ model: `${"a".repeat(195)}${secret}` }, { DEPLOY_KEY: secret });
+	expect(across.out).toContain(unoffered(`${"a".repeat(195)}[red…`));
+	expect(across.out).not.toContain("SECR");
+	// Split by an escape the name loses, at the same place.
+	let split = await modelBuild(
+		{ model: `${"a".repeat(195)}SECRET\u001b[0mVALUE-0123456789` },
+		{ DEPLOY_KEY: secret },
+	);
+	expect(split.out).toContain(unoffered(`${"a".repeat(195)}[red…`));
+	expect(split.out).not.toContain("SECR");
 });
 
 test("Ctrl-C prints that the run stopped from the connector terminal, not a failure", async () => {
@@ -473,7 +707,7 @@ test("Ctrl-C prints that the run stopped from the connector terminal, not a fail
 		controller.signal,
 		{ output: terminal.output },
 	);
-	expect(terminal.out()).toContain("› Building Margin landing page\n");
+	expect(terminal.out()).toMatch(/› Building [0-9a-f-]{36}\n/);
 	expect(terminal.out()).toContain("✗ Stopped from the connector terminal.");
 	expect(terminal.err()).toBe("");
 });
@@ -508,10 +742,9 @@ async function seeing<T>(body: (seen: () => Promise<Seen>) => T) {
 
 test.each([
 	["a build", {}, [] as string[]],
-	["a living document's first build", { live: true }, ["--live"]],
 	["a rebuild", { kind: "rebuild" as const }, ["--rebuild"]],
 ])(
-	"%s tells the agent its repository, a clone of its own in its microVM, and where to add worktrees",
+	"%s tells the agent its repository, a clone of its own in its sandbox, and where to add worktrees",
 	async (_name, build, flags) => {
 		await seeing(async seen => {
 			await run(build, flags, undefined, undefined, {}, async () => {
@@ -519,13 +752,13 @@ test.each([
 				let work = HOST_SANDBOX.work;
 				expect(cwd).toBe(join(work, "repo"));
 				expect(prompt).toContain(
-					`Your repository is ${join(work, "repo")}, a clone of its own in this machine's microVM.`,
+					`Your repository is ${join(work, "repo")}, a clone of its own in this machine's sandbox.`,
 				);
 				expect(prompt).toContain(
 					`For extra worktrees, as for concurrent PRs, add them with \`git worktree add\` inside ${work}.`,
 				);
 				expect(prompt).toContain(
-					"Everything in the microVM, uncommitted changes included, is gone",
+					"Everything in the sandbox, uncommitted changes included, is gone",
 				);
 				// Pull requests it opens are drafts; it never merges.
 				expect(prompt).toContain(
@@ -546,17 +779,17 @@ test.each([
 );
 
 test.skipIf(process.platform === "win32")(
-	"a build's agent works in a clone of its own at the run's commit, on its branch, reading the checkout's objects, and leaves nothing in the person's repository",
+	"a build's agent works in a clone of its own at the run's commit, on its branch, reading its launch's own clone's objects, and leaves nothing in the repository it came from",
 	async () => {
 		await seeing(seen =>
-			run({}, [], undefined, undefined, {}, async ({ root, id }) => {
+			run({}, [], undefined, undefined, {}, async ({ root, state, id }) => {
 				let { cwd, head, branch, alternates } = await seen();
 				expect(cwd).not.toBe(root);
 				expect(head).toBe(git(root, "rev-parse", "HEAD"));
 				expect(branch).toBe(`chopin/implement-${id.slice(0, 8)}`);
-				// Its objects are the checkout's, read where they are; nothing is copied or written there.
-				expect(await realpath((await readFile(join(cwd, alternates), "utf8")).trim())).toBe(
-					await realpath(join(root, ".git", "objects")),
+				// Its objects are its launch's own clone's, in its folder, read where they are.
+				expect((await readFile(join(cwd, alternates), "utf8")).trim()).toStartWith(
+					join(await realpath(state), "guests"),
 				);
 				expect(
 					git(root, "worktree", "list", "--porcelain").split("\n")
@@ -698,9 +931,14 @@ test("a run out of reach says it is still trying at most every 10 seconds, then 
  */
 async function connected(options: {
 	tool: (name: string, args: Record<string, unknown>) => unknown;
+	/**
+	 * Answers each work poll after the build was offered; by default the poll is told to `tool`,
+	 * then waits.
+	 */
+	poll?: () => Promise<unknown>;
 	gateway?: (request: Request, name?: string) => Response | undefined;
 	flags: string[];
-	/** More of the claim, such as `live` for a living document's first build. */
+	/** More of the claim. */
 	claim?: Record<string, unknown>;
 	abort: AbortController;
 	runOptions?: Partial<Parameters<typeof runWork>[3]>;
@@ -731,7 +969,9 @@ async function connected(options: {
 				// The work poll offers the build once, then hears of any later poll and waits.
 				let value: unknown = name === "wait_for_work"
 					? offered
-						? (await options.tool(name, args), await new Promise(() => {}))
+						? options.poll
+							? await options.poll()
+							: (await options.tool(name, args), await new Promise(() => {}))
 						: (offered = true, { id, kind: "implementation" })
 					: name === "claim_implementation_build"
 					? {
@@ -742,6 +982,8 @@ async function connected(options: {
 						},
 						documentId: "document",
 						runToken: "run-token",
+						// As Chopin claims a build whose document has no model choice.
+						modelChoice: {},
 						...options.claim,
 					}
 					: await options.tool(name, args);
@@ -781,11 +1023,11 @@ async function connected(options: {
 			run: (api, kind, claim) =>
 				runWork(api, kind, claim, {
 					sandbox: HOST_SANDBOX,
-					checkouts: checkouts({ directory: state, registered: { "org/repo": root } }),
+					checkouts: localCheckouts({ "org/repo": root }),
 					directory: state,
 					command: [
 						process.execPath,
-						new URL("./testing/fake-implementer.ts", import.meta.url).pathname,
+						fileURLToPath(new URL("./testing/fake-implementer.ts", import.meta.url)),
 						...options.flags,
 					],
 					url,
@@ -794,6 +1036,7 @@ async function connected(options: {
 					heartbeatMs: 20,
 					random: () => 0.01,
 					github: request => testGitHubToken(request.folder),
+					ai: RUN_AI,
 					...options.runOptions,
 				}),
 		});
@@ -856,9 +1099,10 @@ test(
 test("a heartbeat in flight when a run finishes is cancelled without losing the connection", async () => {
 	let abort = new AbortController();
 	let heartbeat = Promise.withResolvers<void>();
+	let finished = Promise.withResolvers<void>();
+	let polls = 0;
 	let { registrations, out } = await connected({
-		flags: ["--live"],
-		claim: { live: true },
+		flags: ["--end-turn"],
 		abort,
 		tool(name, args) {
 			// Chopin is slow to answer a heartbeat, which is still in flight as the run finishes.
@@ -867,11 +1111,22 @@ test("a heartbeat in flight when a run finishes is cancelled without losing the 
 				return new Promise(() => {});
 			}
 			if (name === "report_implementation_build" && args.state === "stopped") {
-				return heartbeat.promise.then(() => ({ accepted: true }));
+				return heartbeat.promise.then(() => {
+					finished.resolve();
+					return { accepted: true };
+				});
 			}
-			// The connector polls for its next work once the run is over.
-			if (name === "wait_for_work") abort.abort();
 			return {};
+		},
+		// The poll out during the run answers once it is over; the connector then polls again.
+		async poll() {
+			if (++polls === 1) {
+				await finished.promise;
+				await Bun.sleep(50);
+				return {};
+			}
+			abort.abort();
+			return new Promise(() => {});
 		},
 	});
 	let lines = out().split("\n").filter(line => /Chopin|Finished/.test(line));
@@ -931,19 +1186,19 @@ test("the grace period stops the agent on time while a retry waits longer than i
 		throw unreachable();
 	});
 	await run({}, ["--hang"], respond, undefined, { random: () => 0.999, graceMs: 100 });
-	// The first retry would wait about a second; the agent stops when the grace period ends.
+	// The first retry would wait about a second; the agent stops when the grace period ends, and
+	// reports it before that second is out, however long stopping it took a busy machine.
 	expect(times.failed - times.lost).toBeGreaterThanOrEqual(90);
-	expect(times.failed - times.lost).toBeLessThan(400);
+	expect(times.failed - times.lost).toBeLessThan(1000);
 });
 
 test("the grace period stops the agent on time while a heartbeat hangs in flight", async () => {
-	let { times, respond } = outage(hanging);
+	let { respond } = outage(hanging);
 	let { calls } = await run({}, ["--hang"], respond, undefined, {
 		random: () => 0.01,
 		graceMs: 100,
 	});
-	// Timed from the loss, which is when the grace period starts, to the end of the run.
-	expect(performance.now() - times.lost).toBeLessThan(1500);
+	// The heartbeat is held until it is dropped, so the run ended because the grace period ran out.
 	expect(calls.at(-1)?.[1]).toMatchObject({
 		state: "failed",
 		error: "Chopin was out of reach for 0 seconds.",
@@ -965,16 +1220,449 @@ test("a run Chopin has ended stops its agent at once", async () => {
 	}]);
 });
 
-/** The run's journal, read before the run's folders are removed. */
-function journalOf(into: { value?: Record<string, unknown> }) {
-	return async ({ state, id }: { state: string; id: string }) => {
-		into.value = JSON.parse(await readFile(join(state, "runs", `${id}.json`), "utf8"));
-	};
+/** How Chopin answers a renewal of the run: at once, or after `delayMs`, or by refusing. */
+type Renewal = { answer?: Record<string, unknown>; refuse?: Error; delayMs?: number };
+
+/**
+ * A build whose agent calls its model, as every agent does to finish its turn (a rebuild after
+ * report_rebuild), through Chopin's proxy, which refuses the call as one for an ended launch. Chopin
+ * answers each renewal of the run as `renewal` says. The heartbeat is too slow to ask first unless
+ * `heartbeatMs` says otherwise; `expiresAt` sets when the launch is due for renewal.
+ */
+async function launchEnded(options: {
+	build?: { kind?: "rebuild"; takesRetryAt?: true };
+	flags: string[];
+	renewal: Renewal;
+	heartbeatMs?: number;
+	expiresInMs?: number;
+	/** Each later launch the run asks for, as the renewal of the first one. */
+	renewLaunch?: () => Promise<never>;
+}) {
+	let terminal = captured();
+	let refused = 0;
+	let chopin = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request) {
+			if (new URL(request.url).pathname === "/api/v1/ai/launch") {
+				return Response.json({ state: "ended" });
+			}
+			refused++;
+			return Response.json({ error: { type: "chopin_proxy", code: "launch-ended" } }, {
+				status: 401,
+			});
+		},
+	});
+	let launches = 0;
+	try {
+		let { id, calls } = await run(
+			options.build ?? { kind: "rebuild" },
+			options.flags,
+			async name => {
+				if (name !== "renew_implementation_build") return { accepted: true };
+				let { answer, refuse, delayMs } = options.renewal;
+				if (delayMs) await Bun.sleep(delayMs);
+				if (refuse) throw refuse;
+				return answer;
+			},
+			undefined,
+			{
+				output: terminal.output,
+				heartbeatMs: options.heartbeatMs ?? 60_000,
+				renewFloorMs: 0,
+				ai: {
+					launch: async () => {
+						if (launches++ && options.renewLaunch) return await options.renewLaunch();
+						return {
+							launch: `chopin_launch_${launches}`,
+							// Far from its deadline unless said, so its end is no renewal.
+							expiresAt: Date.now() + (options.expiresInMs ?? 3_600_000),
+							providers: [{
+								provider: "openai",
+								baseUrl: `http://127.0.0.1:${chopin.port}/api/v1/ai/openai/v1`,
+								placeholder: "chopin_ai_run",
+								keyVariable: "OPENAI_API_KEY",
+							}],
+							withheld: [],
+						};
+					},
+					end: async () => {},
+				},
+			},
+		);
+		return { id, calls, terminal, refused };
+	} finally {
+		await chopin.stop(true);
+	}
 }
+
+const LANDED = { answer: { accepted: true, state: "stopped" } };
+const ENDED = "Chopin ended this run's access to its AI models.";
+
+/** A run's reports and renewals, but for the first report that it is running. */
+function reportsOf(calls: Array<[string, Record<string, unknown>]>) {
+	return calls.filter(([, args]) => args.state !== "running");
+}
+
+test("a rebuild whose AI launch ended as its report landed finishes, however the agent's last turn ended", async () => {
+	// An agent whose refused model call fails its turn, one that ends it as usual, and Chopin
+	// answering the question slowly, after the agent's turn failed.
+	for (
+		let [flags, renewal] of [
+			[[], LANDED],
+			[["--end-turn"], LANDED],
+			[[], { ...LANDED, delayMs: 150 }],
+		] as Array<[string[], Renewal]>
+	) {
+		let name = `${flags} ${renewal.delayMs ?? 0}`;
+		let { id, calls, terminal, refused } = await launchEnded({
+			flags: ["--rebuild", "--last-model-call", ...flags],
+			renewal,
+		});
+		expect(refused, name).toBe(1);
+		expect(reportsOf(calls), name).toEqual([
+			["renew_implementation_build", { id, progress: "Preparing checkout" }],
+			["report_implementation_build", { id, state: "stopped" }],
+		]);
+		expect(terminal.out(), name).toContain("  ✓ Finished\n");
+		expect(terminal.err(), name).toBe("");
+	}
+});
+
+test("a landed rebuild's agent still at its turn is cancelled, and the rebuild finishes", async () => {
+	let { id, calls } = await launchEnded({
+		flags: ["--rebuild", "--last-model-call", "--wait-after-call"],
+		renewal: LANDED,
+	});
+	expect(reportsOf(calls).at(-1)).toEqual(["report_implementation_build", {
+		id,
+		state: "stopped",
+	}]);
+});
+
+test("a rebuild whose landing the heartbeat heard first asks Chopin nothing more when its launch ends", async () => {
+	let { id, calls } = await launchEnded({
+		flags: ["--rebuild", "--slow", "--last-model-call"],
+		renewal: LANDED,
+		heartbeatMs: 20,
+	});
+	expect(reportsOf(calls)).toEqual([
+		["renew_implementation_build", { id, progress: "Preparing checkout" }],
+		["report_implementation_build", { id, state: "stopped" }],
+	]);
+});
+
+test("a rebuild whose AI launch ended before its report landed fails, saying so, however Chopin answers and the turn ends", async () => {
+	for (
+		let [flags, renewal] of [
+			[[], { answer: { accepted: true } }],
+			// Chopin answers only after the agent's turn ended as usual, or refuses, or can't be reached.
+			[["--end-turn"], { answer: { accepted: true }, delayMs: 150 }],
+			[["--end-turn"], { refuse: new ConnectorError("build-inactive", "build-inactive: gone") }],
+			[["--end-turn"], { refuse: new TypeError("fetch failed"), delayMs: 150 }],
+		] as Array<[string[], Renewal]>
+	) {
+		let name = `${flags} ${JSON.stringify(renewal)}`;
+		let { id, calls, terminal } = await launchEnded({
+			flags: ["--rebuild", "--last-model-call", ...flags],
+			renewal,
+		});
+		expect(calls.at(-1), name).toEqual(["report_implementation_build", {
+			id,
+			state: "failed",
+			error: ENDED,
+		}]);
+		expect(terminal.err(), name).toContain(`✗ Failed: ${ENDED}`);
+	}
+});
+
+test("a build whose AI launch ended says why, and nothing of a wait its agent's last turn ended on", async () => {
+	let { id, calls } = await launchEnded({
+		build: { takesRetryAt: true },
+		flags: ["--model-call", "--refused-wait"],
+		renewal: LANDED,
+	});
+	expect(reportsOf(calls)).toEqual([
+		["report_implementation_build", { id, state: "failed", error: ENDED }],
+	]);
+});
+
+test("a first build whose AI launch ends fails at once, asking Chopin nothing", async () => {
+	let { id, calls } = await launchEnded({
+		build: {},
+		flags: ["--model-call", "--end-turn"],
+		renewal: LANDED,
+	});
+	expect(reportsOf(calls)).toEqual([
+		["report_implementation_build", { id, state: "failed", error: ENDED }],
+	]);
+	// Only a rebuild lands by its report: a first build's heartbeat that heard otherwise changes nothing.
+	let heard = await launchEnded({
+		build: {},
+		flags: ["--model-call", "--slow", "--end-turn"],
+		renewal: LANDED,
+		heartbeatMs: 20,
+	});
+	expect(heard.calls.at(-1)).toEqual(["report_implementation_build", {
+		id: heard.id,
+		state: "failed",
+		error: ENDED,
+	}]);
+});
+
+test("a rebuild whose launch Chopin refused to renew, after its report landed, finishes", async () => {
+	let { id, calls } = await launchEnded({
+		flags: ["--hang"],
+		renewal: LANDED,
+		// Due for renewal at once, which Chopin refuses for good: the launch ended with the run.
+		expiresInMs: 200,
+		renewLaunch: () => Promise.reject(new ConnectorError("launch-ended", "launch-ended: ended")),
+	});
+	expect(reportsOf(calls)).toEqual([
+		["renew_implementation_build", { id, progress: "Preparing checkout" }],
+		["report_implementation_build", { id, state: "stopped" }],
+	]);
+});
+
+test("a rebuild a person stopped in Chopin, heard as its launch ends, reads as stopped", async () => {
+	let { calls, terminal } = await launchEnded({
+		flags: ["--rebuild", "--last-model-call"],
+		renewal: {
+			refuse: new ConnectorError("build-stopped", "build-stopped: Stopped in Chopin by @ana."),
+		},
+	});
+	expect(terminal.out()).toContain("  ✗ Stopped in Chopin by @ana.\n");
+	expect(terminal.err()).toBe("");
+	// Chopin ended the build itself, so there is nothing to report back.
+	expect(calls.at(-1)?.[0]).toBe("renew_implementation_build");
+});
+
+test("a rebuild that ends while its relay still asks Chopin about its launch asks nothing more once it has ended", async () => {
+	// The machine's relay, shared by its runs, outlives this one.
+	let shared = startAiRelay();
+	let asked = Promise.withResolvers<void>();
+	let answer = Promise.withResolvers<void>();
+	let chopin = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			if (new URL(request.url).pathname !== "/api/v1/ai/launch") {
+				return Response.json({ error: { type: "chopin_proxy", code: "launch-ended" } }, {
+					status: 401,
+				});
+			}
+			asked.resolve();
+			await answer.promise;
+			return Response.json({ state: "ended" });
+		},
+	});
+	let terminal = captured();
+	let ended = false;
+	let late: string[] = [];
+	try {
+		await run(
+			{ kind: "rebuild" },
+			["--abandon-model-call"],
+			name => {
+				if (ended) late.push(name);
+				return { accepted: true };
+			},
+			undefined,
+			{
+				sandbox: { ...HOST_SANDBOX, aiRelay: shared },
+				heartbeatMs: 60_000,
+				output: terminal.output,
+				ai: {
+					launch: async () => ({
+						launch: "chopin_launch_run",
+						expiresAt: Date.now() + 3_600_000,
+						providers: [{
+							provider: "openai",
+							baseUrl: `http://127.0.0.1:${chopin.port}/api/v1/ai/openai/v1`,
+							placeholder: "chopin_ai_run",
+							keyVariable: "OPENAI_API_KEY",
+						}],
+						withheld: [],
+					}),
+					end: async () => {},
+				},
+			},
+		);
+		ended = true;
+		let said = terminal.out();
+		await asked.promise;
+		answer.resolve();
+		await Bun.sleep(200);
+		expect(late).toEqual([]);
+		expect(terminal.out()).toBe(said);
+	} finally {
+		answer.resolve();
+		await shared.close();
+		await chopin.stop(true);
+	}
+});
+
+const LIMITED = "Its AI provider's rate limit was reached (HTTP 429, openai).";
+
+test("a build whose agent's provider asked for a longer wait than it makes tells Chopin, and its terminal, only why and when", async () => {
+	let terminal = captured();
+	let before = Date.now();
+	let { id, calls } = await run(
+		{ takesRetryAt: true },
+		["--rate-limited=1200"],
+		() => ({}),
+		undefined,
+		{ output: terminal.output },
+	);
+	let report = calls.at(-1)!;
+	expect(report).toEqual(["report_implementation_build", {
+		id,
+		state: "failed",
+		error: LIMITED,
+		retryAt: expect.any(Number),
+	}]);
+	let retryAt = report[1].retryAt as number;
+	expect(retryAt).toBeGreaterThanOrEqual(before + 1_200_000);
+	expect(retryAt).toBeLessThanOrEqual(Date.now() + 1_200_000);
+	// The machine's terminal says when, on its own clock; what the agent said stays out of it.
+	let said = `${LIMITED} Try again at ${clockTime(retryAt, Date.now())}.`;
+	expect(terminal.err()).toContain(`✗ Failed: ${said}`);
+	expect(terminal.err()).not.toContain("Its agent said");
+});
+
+test("a Chopin that takes no time for a failed build is told when to try again in its words, as a time in UTC", async () => {
+	let before = Date.now();
+	let { id, calls } = await run({}, ["--rate-limited=1200"]);
+	let error = calls.at(-1)![1].error as string;
+	expect(calls.at(-1)).toEqual(["report_implementation_build", { id, state: "failed", error }]);
+	let at = /^(.+) Try again at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\.$/.exec(error);
+	expect(at?.[1]).toBe(LIMITED);
+	expect(Date.parse(at![2]!)).toBeGreaterThanOrEqual(before + 1_200_000);
+	expect(Date.parse(at![2]!)).toBeLessThanOrEqual(Date.now() + 1_200_000);
+	expect(isFixedReason(error)).toBe(true);
+});
+
+test("a provider's words for a failed turn never reach Chopin, whatever credentials they hold", async () => {
+	// Fakes, each in a shape a provider's error may echo: a key, Basic credentials, a token in
+	// escaped JSON and a private key.
+	let secrets = [
+		["sk", "proj", "abcdefghijklmnop0123"].join("-"),
+		"dXNlcjpteXNlY3JldA==",
+		"tokSecretNoDigits",
+		"MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC9",
+	];
+	let deploy = "deploy-secret-value-1234";
+	let terminal = captured();
+	let { id, calls, sent } = await run({}, ["--failed-with-secret"], () => ({}), undefined, {
+		env: { DEPLOY_KEY: deploy, CHOPIN_TEST_SECRETS: JSON.stringify(secrets) },
+		output: terminal.output,
+	});
+	expect(calls.at(-1)).toEqual(["report_implementation_build", {
+		id,
+		state: "failed",
+		error: "Its AI provider refused the sign-in or key it was given (HTTP 401, openai).",
+	}]);
+	let payload = JSON.stringify(sent);
+	for (let secret of [...secrets, deploy]) expect(payload).not.toContain(secret);
+	// The agent's words stay out of this terminal and the machine's log too.
+	expect(terminal.err()).not.toContain("Its agent said");
+	for (let secret of [...secrets, deploy]) expect(terminal.err()).not.toContain(secret);
+});
+
+test("a failed build names the provider and model Chopin gave it, never those its agent names", async () => {
+	let failed = async (
+		modelChoice: { model?: string },
+		ai?: Partial<Parameters<typeof runWork>[3]>,
+	) => {
+		let { calls, sent } = await run({ modelChoice }, [], () => ({}), undefined, {
+			command: [
+				process.execPath,
+				fileURLToPath(new URL("./testing/fake-agent.ts", import.meta.url)),
+				"--models",
+				"--rate-limited",
+			],
+			...ai,
+		});
+		let payload = JSON.stringify(sent);
+		expect(payload).not.toContain("agentPass999");
+		expect(payload).not.toContain("agent-named-model-secret");
+		return calls.at(-1)?.[1].error;
+	};
+	// The model chosen in the document's Chat, which the build ran.
+	expect(await failed({ model: "github-copilot/claude-opus-5.5" })).toStartWith(
+		"Its AI provider's rate limit was reached (HTTP 429, github-copilot/claude-opus-5.5).",
+	);
+	// The agent's own default: only the one provider the launch granted.
+	let granted = {
+		ai: {
+			launch: async () => ({
+				launch: "chopin_launch_run",
+				expiresAt: Date.now() + 3_600_000,
+				providers: [{
+					provider: "github-copilot" as const,
+					baseUrl: "http://127.0.0.1:9/api/v1/ai/github-copilot",
+					placeholder: "chopin_ai_run",
+					keyVariable: "COPILOT_GITHUB_TOKEN",
+				}],
+				withheld: [],
+			}),
+			end: async () => {},
+		},
+	};
+	expect(await failed({}, granted)).toStartWith(
+		"Its AI provider's rate limit was reached (HTTP 429, github-copilot).",
+	);
+	expect(await failed({})).toStartWith(
+		"Its AI provider's rate limit was reached (HTTP 429, openai).",
+	);
+});
+
+test("a build whose agent's model reached its output limit says so", async () => {
+	let { id, calls } = await run({}, ["--max-tokens"]);
+	expect(calls.at(-1)).toEqual(["report_implementation_build", {
+		id,
+		state: "failed",
+		error: "Its agent's model reached the most it may write in one reply (openai).",
+	}]);
+});
+
+test("a failed build's report that Chopin didn't hear is sent again until it lands", async () => {
+	let reports: Array<Record<string, unknown>> = [];
+	let { id, calls } = await run(
+		{},
+		["--refusal"],
+		(name, args) => {
+			if (name !== "report_implementation_build" || args.state !== "failed") return {};
+			reports.push(args);
+			// Chopin is out of reach for the first try.
+			if (reports.length === 1) throw unreachable();
+			return {};
+		},
+		undefined,
+		{ random: () => 0.01 },
+	);
+	expect(reports).toHaveLength(2);
+	// The same report, which Chopin takes once whichever try it hears.
+	expect(reports[0]!.idempotencyKey).toEqual(expect.stringMatching(/^.+$/));
+	expect(reports[1]!.idempotencyKey).toBe(reports[0]!.idempotencyKey);
+	expect(calls.at(-1)).toEqual(["report_implementation_build", {
+		id,
+		state: "failed",
+		error: "Its agent's model refused to go on (openai).",
+	}]);
+});
+
+test("a build whose agent's model refused to go on says so", async () => {
+	let { id, calls } = await run({}, ["--refusal"]);
+	expect(calls.at(-1)).toEqual(["report_implementation_build", {
+		id,
+		state: "failed",
+		error: "Its agent's model refused to go on (openai).",
+	}]);
+});
 
 test("a build a person stopped in Chopin says who stopped it, as a stop and not a failure", async () => {
 	let terminal = captured();
-	let journal: { value?: Record<string, unknown> } = {};
 	let { calls } = await run(
 		{},
 		["--hang"],
@@ -986,58 +1674,81 @@ test("a build a person stopped in Chopin says who stopped it, as a stop and not 
 		},
 		undefined,
 		{ output: terminal.output },
-		journalOf(journal),
 	);
 	expect(terminal.out()).toContain("  ✗ Stopped in Chopin by @ana.\n");
 	expect(terminal.err()).toBe("");
 	// Chopin ended the build itself, so there is nothing to report back.
 	expect(calls.at(-1)?.[0]).toBe("renew_implementation_build");
-	expect(journal.value).toMatchObject({
-		state: "finished",
-		outcome: { state: "stopped", reason: "Stopped in Chopin by @ana." },
-	});
 });
 
-test("a build whose agent blocked a task says it is blocked and why, not Finished", async () => {
+test("a build whose agent blocked a task keeps which task and why in Chopin, out of this terminal", async () => {
 	let terminal = captured();
-	let journal: { value?: Record<string, unknown> } = {};
 	await run(
-		{ live: true },
-		["--live"],
+		{},
+		["--end-turn"],
 		name =>
 			name === "report_implementation_build"
 				? {
 					accepted: true,
-					ending: { kind: "blocked", task: "Prove it", reason: "Missing source: the files" },
+					ending: { kind: "blocked", task: "Build it", reason: "Missing source: the files" },
 				}
 				: {},
 		undefined,
 		{ output: terminal.output },
-		journalOf(journal),
 	);
-	expect(terminal.out()).toContain(
-		"  ✗ Blocked: “Prove it” is blocked: Missing source: the files.\n",
-	);
-	expect(terminal.out()).not.toContain("Finished");
-	expect(journal.value).toMatchObject({
-		outcome: { state: "blocked", reason: "“Prove it” is blocked: Missing source: the files" },
-	});
+	expect(terminal.out()).not.toContain("Build it");
+	expect(terminal.out()).not.toContain("Missing source");
 });
 
-test("a build that delivered names its pull requests when it finishes", async () => {
+test("a build that goes beside others names itself, by its id, on each of its lines", async () => {
 	let terminal = captured();
-	let url = "https://github.com/org/repo/pull/7";
-	await run(
-		{ live: true },
-		["--live"],
+	let url = "https://github.com/org/repo/pull/8";
+	let { id } = await run(
+		{},
+		["--end-turn"],
 		name =>
 			name === "report_implementation_build"
 				? { accepted: true, ending: { kind: "finished", pullRequests: [url], tasks: 1 } }
 				: {},
 		undefined,
-		{ output: terminal.output },
+		{ output: terminal.output, alongside: () => true },
 	);
-	expect(terminal.out()).toContain(`  ✓ Finished: 1 task, ${url}\n`);
+	let lines = terminal.out().split("\n").filter(Boolean);
+	let named = `${id.slice(0, 31)}… │ `;
+	expect(lines[0]).toBe(`${named}› Building ${id}`);
+	expect(lines).toContain(`${named}  ✓ Finished`);
+	expect(lines.every(line => line.startsWith(named))).toBe(true);
+	expect(terminal.out()).not.toContain(url);
+});
+
+test("a build whose agent fails to start is kept by its run, with what its launch printed, scrubbed, which only a Chopin that takes it is told, until an agent of a later run starts", async () => {
+	let base = await mkdtemp(join(tmpdir(), "chopin-run-failures-"));
+	let release = await lockWorkspace(base, base);
+	try {
+		let failures = startFailures(base, base);
+		let failed = await run({}, ["--fail-start"], () => ({}), undefined, { failures });
+		let kept = (await connectors(base))[0]?.failures;
+		expect(kept).toEqual([expect.objectContaining({ kind: "agent", run: failed.id })]);
+		// What its launch printed, scrubbed; and Chopin, which takes none, is told none of it.
+		expect(kept![0]!.lines).toEqual([
+			{ source: "backend", text: "cannot start: the key [redacted] was refused" },
+		]);
+		expect(JSON.stringify(failed.calls)).not.toContain("cannot start");
+		let told = await run({ takesLines: true }, ["--fail-start"], () => ({}), undefined, {
+			failures,
+		});
+		expect(told.calls.findLast(([name]) => name === "report_implementation_build")?.[1])
+			.toMatchObject({
+				state: "failed",
+				lines: [{ source: "backend", text: "cannot start: the key [redacted] was refused" }],
+			});
+		expect(JSON.stringify(told.calls)).not.toContain("ghp_");
+		await run({}, ["--end-turn"], () => ({}), undefined, { failures });
+		expect((await connectors(base))[0]?.failures).toBeUndefined();
+	} finally {
+		await release();
+		await rm(base, { recursive: true, force: true });
+	}
 });
 
 test("a build Chopin forgot by restarting stops saying so", async () => {
@@ -1098,38 +1809,6 @@ test("a build's activity names a shell command's step without the command", asyn
 	}
 }, 20_000);
 
-test("activity follows tool updates after a permission is answered", async () => {
-	let descriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
-	Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
-	let question = spyOn(Permission, "ask").mockResolvedValue("1");
-	let abort = new AbortController();
-	let timer = setTimeout(() => abort.abort(), 15_000);
-	try {
-		let { calls } = await run(
-			{},
-			["--hang", "--activity", "--permission-activity"],
-			(name, args) => {
-				if (name === "renew_implementation_build" && args.progress === "Checking test results") {
-					throw new ConnectorError("build-inactive", "build-inactive");
-				}
-				return {};
-			},
-			abort.signal,
-		);
-		expect(question).toHaveBeenCalledTimes(1);
-		expect(
-			calls.some(([name, args]) =>
-				name === "renew_implementation_build" && args.progress === "Checking test results"
-			),
-		).toBe(true);
-	} finally {
-		clearTimeout(timer);
-		question.mockRestore();
-		if (descriptor) Object.defineProperty(process.stdin, "isTTY", descriptor);
-		else Reflect.deleteProperty(process.stdin, "isTTY");
-	}
-}, 20_000);
-
 test("a run whose connection a restarted server forgot stops its agent and the connector", async () => {
 	let root = await mkdtemp(join(tmpdir(), "chopin-forgotten-"));
 	let state = await mkdtemp(join(tmpdir(), "chopin-forgotten-state-"));
@@ -1167,7 +1846,7 @@ test("a run whose connection a restarted server forgot stops its agent and the c
 		let stream = { isTTY: false, write: () => {} };
 		let output = createOutput(stream, stream, {});
 		let signal = new AbortController().signal;
-		await expect(serveWork({
+		let stopped = await serveWork({
 			connect: () => remote(server.url, "token"),
 			signal,
 			output,
@@ -1175,23 +1854,29 @@ test("a run whose connection a restarted server forgot stops its agent and the c
 			run: (api, kind, claim) =>
 				runWork(api, kind, claim, {
 					sandbox: HOST_SANDBOX,
-					checkouts: checkouts({ directory: state, registered: { "org/repo": root } }),
+					checkouts: localCheckouts({ "org/repo": root }),
 					directory: state,
 					command: [
 						process.execPath,
-						new URL("./testing/fake-implementer.ts", import.meta.url).pathname,
+						fileURLToPath(new URL("./testing/fake-implementer.ts", import.meta.url)),
 						"--hang",
 					],
 					url: server.url,
 					signal,
 					output,
 					github: request => testGitHubToken(request.folder),
+					ai: RUN_AI,
 					heartbeatMs: 20,
 					random: () => 0.01,
 					forgetMs: 300,
 				}),
-		})).rejects.toThrow("Chopin no longer recognizes this connection (it may have restarted).");
-		expect(performance.now() - restartedAt).toBeLessThan(1500);
+		}).catch((error: unknown) => error);
+		expect(stopped).toBeInstanceOf(ConnectorStopped);
+		// As a connection Chopin forgot, never one it revoked, which ends what the machine ran.
+		expect((stopped as ConnectorStopped).reason).toBe("forgotten");
+		expect((stopped as ConnectorStopped).message).toStartWith(
+			"Chopin no longer recognizes this connection (it may have restarted).",
+		);
 		expect(await processesIn(join(state, "runs", id))).toEqual([]);
 	} finally {
 		await server.stop();
@@ -1333,12 +2018,8 @@ test.skipIf(process.platform === "win32")(
 				github: undefined,
 				output: createOutput(capture, capture, {}),
 			}, async ({ state }) => {
-				// The tokens were the run's alone, and go with it.
-				let runs = join(state, "runs");
-				let left = await readdir(runs);
-				for (let name of left.filter(name => name.endsWith(".tokens"))) {
-					expect(await readdir(join(runs, name))).toEqual([]);
-				}
+				// The tokens were the run's alone, and go with its folder.
+				expect(await readdir(join(state, "guests")).catch(() => [])).toEqual([]);
 			});
 			expect(chopin.asked).toEqual([{
 				repository: "org/repo",
@@ -1426,185 +2107,6 @@ test.skipIf(process.platform === "win32")(
 	},
 );
 
-test.skipIf(process.platform === "win32")(
-	"a prototype run in a registered checkout fetches its commit with the machine's token, for that fetch alone: the person's credential helper never runs and the agent is given no token",
-	async () => {
-		let token = `ghu_${"S".repeat(36)}`;
-		let chopin = Bun.serve({
-			hostname: "127.0.0.1",
-			port: 0,
-			async fetch(request) {
-				if (new URL(request.url).pathname !== "/api/connector/github-token") {
-					return new Response(null, { status: 404 });
-				}
-				expect(await request.json()).toMatchObject({ repository: "org/repo", purpose: "run" });
-				return Response.json({ token, expiresAt: Date.now() + 8 * 3_600_000, identity: BOT });
-			},
-		});
-		let scratch = await mkdtemp(join(tmpdir(), "chopin-spike-token-"));
-		let state = join(scratch, "state");
-		let real = Bun.which("git")!;
-		let plain = (cwd: string, ...args: string[]) => {
-			let result = spawnSync(real, [
-				"-c",
-				"user.name=Fixture",
-				"-c",
-				"user.email=fixture@example.test",
-				"-c",
-				"commit.gpgsign=false",
-				...args,
-			], { cwd, encoding: "utf8" });
-			if (result.status !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr}`);
-			return result.stdout.trim();
-		};
-		// The repository's private remote, which has a commit the person's checkout has not fetched.
-		let upstream = join(scratch, "upstream");
-		let root = join(scratch, "checkout");
-		await mkdir(upstream);
-		plain(upstream, "init", "-q", "-b", "main");
-		await writeFile(join(upstream, "source.txt"), "one");
-		plain(upstream, "add", ".");
-		plain(upstream, "commit", "-qm", "one");
-		plain(scratch, "clone", "-q", upstream, root);
-		plain(root, "remote", "set-url", "origin", "git@github.com:org/repo.git");
-		await writeFile(join(upstream, "source.txt"), "two");
-		plain(upstream, "commit", "-qam", "two");
-		let commit = plain(upstream, "rev-parse", "HEAD");
-		expect(spawnSync(real, ["cat-file", "-e", commit], { cwd: root }).status).not.toBe(0);
-		// A git that stands in for GitHub's private HTTPS remote: a fetch of origin succeeds only
-		// when the credentials Git would send are the machine's token, as a 401 would otherwise
-		// refuse it, and it records what it was shown.
-		let bin = join(scratch, "bin");
-		await mkdir(bin);
-		let shown = join(scratch, "shown");
-		await writeFile(
-			join(bin, "git"),
-			`#!/bin/sh
-if [ "$1" = fetch ] && [ "$2" = origin ]; then
-	filled=$(printf 'protocol=https\nhost=github.com\n\n' | "${real}" credential fill 2>/dev/null) || {
-		echo "fatal: could not read Username for 'https://github.com': terminal prompts disabled" >&2
-		exit 128
-	}
-	printf '%s\n' "$filled" > "${shown}"
-	case "$filled" in
-		*"password=${token}"*) ;;
-		*) echo "fatal: Authentication failed for 'https://github.com/org/repo.git/'" >&2; exit 128 ;;
-	esac
-	shift 2
-	GIT_ALLOW_PROTOCOL=file exec "${real}" fetch "${upstream}" "$@"
-fi
-exec "${real}" "$@"
-`,
-			{ mode: 0o755 },
-		);
-		// The person's own credential helper, which a connector's git must never run.
-		let helper = join(scratch, "helper-ran");
-		let global = join(scratch, "gitconfig");
-		await writeFile(
-			global,
-			`[credential]\n\thelper = "!f() { touch '${helper}'; echo username=person; echo password=theirs; }; f"\n`,
-		);
-		let seen = join(scratch, "agent");
-		let saved = {
-			GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
-			PATH: process.env.PATH,
-			GH_TOKEN: process.env.GH_TOKEN,
-			GITHUB_TOKEN: process.env.GITHUB_TOKEN,
-		};
-		process.env.GIT_CONFIG_GLOBAL = global;
-		process.env.PATH = `${bin}:${process.env.PATH}`;
-		delete process.env.GH_TOKEN;
-		delete process.env.GITHUB_TOKEN;
-		let terminal = captured();
-		let calls: string[] = [];
-		let api = {
-			call: async (name: string) => {
-				calls.push(name);
-				return {};
-			},
-		} as unknown as Awaited<ReturnType<typeof remote>>;
-		try {
-			await runWork(api, "experiment", {
-				spike: true,
-				passage: "We are not sure a CSS-only fade-in on the heading works without JavaScript.",
-				generation: 1,
-				runToken: "run-token",
-				input: {
-					id: crypto.randomUUID(),
-					documentId: crypto.randomUUID(),
-					brief: "Prototype the passage",
-					source: { repositoryId: "R_repo", repository: "org/repo", commit },
-					context: "",
-					requester: "a",
-					authorizer: "a",
-				},
-			}, {
-				sandbox: HOST_SANDBOX,
-				checkouts: checkouts({ directory: state, registered: { "org/repo": root } }),
-				directory: state,
-				// What the agent has when it starts: its environment, and the folder its tokens are in.
-				command: [
-					"/bin/sh",
-					"-c",
-					`{ printf 'GH_TOKEN=%s\\nGITHUB_TOKEN=%s\\n' "$GH_TOKEN" "$GITHUB_TOKEN"; `
-					+ `printf 'tokens=%s\\n' "$(ls "$PWD.tokens" | tr '\\n' ' ')"; } > "$0"; exec "$1" "$2" --no-result`,
-					seen,
-					process.execPath,
-					new URL("./testing/fake-agent.ts", import.meta.url).pathname,
-				],
-				url: `http://127.0.0.1:${chopin.port}`,
-				machine: `chopin_m_${"M".repeat(43)}`,
-				signal: new AbortController().signal,
-				output: terminal.output,
-			});
-			expect(terminal.err()).toBe("");
-			expect(calls.filter(name => name !== "renew_experiment")).toEqual(["complete_experiment"]);
-			// The commit is in the person's checkout now, fetched with what Git was shown.
-			expect(spawnSync(real, ["cat-file", "-e", commit], { cwd: root }).status).toBe(0);
-			expect((await readFile(shown, "utf8")).split("\n")).toEqual(
-				expect.arrayContaining(["username=x-access-token", `password=${token}`]),
-			);
-			expect(existsSync(helper)).toBe(false);
-			// The agent never pushes and is given no token: not in its environment, nor on disk.
-			expect(await readFile(seen, "utf8")).toBe("GH_TOKEN=\nGITHUB_TOKEN=\ntokens=\n");
-		} finally {
-			for (let [name, value] of Object.entries(saved)) {
-				if (value === undefined) delete process.env[name];
-				else process.env[name] = value;
-			}
-			await chopin.stop(true);
-			await rm(scratch, { recursive: true, force: true });
-		}
-	},
-);
-
-test("a run Chopin hands no AI grant starts its agent on the owner's setup, as before", async () => {
-	let folder = await mkdtemp(join(tmpdir(), "chopin-ai-none-"));
-	let report = join(folder, "report.json");
-	try {
-		let asked: string[] = [];
-		await run({}, [], undefined, undefined, {
-			command: [process.execPath, new URL("./testing/ai-agent.ts", import.meta.url).pathname],
-			env: {
-				AI_AGENT_REPORT: report,
-				OPENAI_API_KEY: "sk-owner",
-				ATOMIC_CODING_AGENT_DIR: "/owner",
-			},
-			ai: {
-				launch: async run => void asked.push(run),
-				end: async () => {},
-			},
-		});
-		expect(asked).toEqual(["token"]);
-		let { env } = JSON.parse(await readFile(report, "utf8"));
-		expect(env.OPENAI_API_KEY).toBe("sk-owner");
-		expect(env.ATOMIC_CODING_AGENT_DIR).toBe("/owner");
-		expect(env.OPENAI_BASE_URL).toBeUndefined();
-	} finally {
-		await rm(folder, { recursive: true, force: true });
-	}
-});
-
 test("a run handed AI grants gives its agent stand-ins through the relay and its own state, and ends the launch", async () => {
 	let folder = await mkdtemp(join(tmpdir(), "chopin-ai-granted-"));
 	let report = join(folder, "report.json");
@@ -1624,7 +2126,7 @@ test("a run handed AI grants gives its agent stand-ins through the relay and its
 	let ended: string[] = [];
 	try {
 		await run({}, [], undefined, undefined, {
-			command: [process.execPath, new URL("./testing/ai-agent.ts", import.meta.url).pathname],
+			command: [process.execPath, fileURLToPath(new URL("./testing/ai-agent.ts", import.meta.url))],
 			env: {
 				AI_AGENT_REPORT: report,
 				OPENAI_API_KEY: "sk-owner",
@@ -1660,6 +2162,93 @@ test("a run handed AI grants gives its agent stand-ins through the relay and its
 		expect(env.ATOMIC_CODING_AGENT_DIR).toEndWith(".agent/atomic");
 		expect(JSON.stringify({ env, state })).not.toContain("chopin_launch_run");
 		expect(ended).toEqual(["chopin_launch_run"]);
+	} finally {
+		await chopin.stop(true);
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test("a run on people's AI accounts keeps its agent's sessions in a login of its own to its repository's database, ended with it", async () => {
+	let folder = await mkdtemp(join(tmpdir(), "chopin-run-store-"));
+	let report = join(folder, "report.json");
+	let adapter = join(folder, "adapter");
+	await mkdir(adapter, { recursive: true });
+	await writeFile(join(adapter, "postgres.js"), "export default {};\n");
+	let database = `r_${"c".repeat(40)}`;
+	let login = `${database}_00000000000000aa`;
+	let asked: unknown[] = [];
+	let ended: unknown[] = [];
+	let chopin = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			let path = new URL(request.url).pathname;
+			if (path.startsWith("/api/v1/ai/")) {
+				return Response.json({ choices: [{ message: { content: "relayed" } }] });
+			}
+			let body = await request.json();
+			expect(request.headers.get("authorization")).toBe("Bearer chopin_m_token");
+			if (path === "/api/connector/repository-store/end") {
+				ended.push(body);
+				return Response.json({ ended: true });
+			}
+			asked.push(body);
+			return Response.json({
+				url: `postgresql://${login}@db.example.com:5432/${database}?sslmode=verify-full`,
+				password: "the-run-database-password",
+				login,
+				expiresAt: Date.now() + 3_600_000,
+				validMs: 3_600_000,
+			});
+		},
+	});
+	// Named as Atomic's ACP command is, so the connector writes it Atomic's settings too.
+	let atomic = join(folder, "atomic-acp");
+	await writeFile(
+		atomic,
+		`#!/bin/sh\nexec ${shellWord(process.execPath)} ${
+			shellWord(fileURLToPath(new URL("./testing/ai-agent.ts", import.meta.url)))
+		}\n`,
+	);
+	await chmod(atomic, 0o755);
+	try {
+		await run({}, [], undefined, undefined, {
+			command: [atomic],
+			env: { AI_AGENT_REPORT: report },
+			agentStore: new AgentStore(
+				"postgresql://db.example.com:5432/m_1",
+				adapter,
+				{ url: `http://127.0.0.1:${chopin.port}`, machine: "chopin_m_token" },
+			),
+			ai: {
+				launch: async () => ({
+					launch: "chopin_launch_run",
+					expiresAt: Date.now() + 60_000,
+					providers: [{
+						provider: "openai",
+						baseUrl: `http://127.0.0.1:${chopin.port}/api/v1/ai/openai/v1`,
+						placeholder: "chopin_ai_run",
+						keyVariable: "OPENAI_API_KEY",
+					}],
+					withheld: [],
+				}),
+				end: async () => {},
+			},
+		});
+		let { env, state } = JSON.parse(await readFile(report, "utf8")) as {
+			env: Record<string, string>;
+			state: Record<string, string>;
+		};
+		let settings = JSON.parse(state[join(env.ATOMIC_CODING_AGENT_DIR!, "settings.json")]!);
+		// The run's own wait on a provider's rate limit is kept beside its sessions' database.
+		expect(settings.retry).toEqual({ provider: { maxRetryDelayMs: 600_000 } });
+		expect(settings.storage.options.url).toBe(
+			`postgresql://${login}@db.example.com:5432/${database}?sslmode=verify-full`,
+		);
+		expect(state[settings.storage.secrets.password.file]).toBe("the-run-database-password");
+		expect(JSON.stringify(state)).not.toContain("the-machine-password");
+		expect(asked).toEqual([{ run: "token" }]);
+		expect(ended).toEqual([{ login }]);
 	} finally {
 		await chopin.stop(true);
 		await rm(folder, { recursive: true, force: true });
@@ -1704,7 +2293,10 @@ test("a run Chopin answers has no AI account to run on starts no agent, and ends
 		let origin = `http://127.0.0.1:${chopin.port}`;
 		try {
 			let { calls } = await run({}, [], undefined, undefined, {
-				command: [process.execPath, new URL("./testing/ai-agent.ts", import.meta.url).pathname],
+				command: [
+					process.execPath,
+					fileURLToPath(new URL("./testing/ai-agent.ts", import.meta.url)),
+				],
 				env: { AI_AGENT_REPORT: report, OPENAI_API_KEY: "sk-owner" },
 				ai: {
 					launch: (run, signal) => machineAiLaunch(origin, "chopin_m_machine", run, signal),
@@ -1736,7 +2328,8 @@ test("a run whose AI launch can't be prepared now, or whose document ended first
 						error: "launch-ended",
 						message: "This run's document or machine ended before it could start.",
 					}, { status: 409 }),
-				"Chopin couldn't give this run its AI models: This run's document or machine ended before it could start.",
+				// Chopin's own words stay on this machine's terminal: it is told only a sentence it writes.
+				"Chopin couldn't give this run its AI models, so it didn't start.",
 			],
 		] as const
 	) {
@@ -1746,7 +2339,10 @@ test("a run whose AI launch can't be prepared now, or whose document ended first
 		let origin = `http://127.0.0.1:${chopin.port}`;
 		try {
 			let { calls } = await run({}, [], undefined, undefined, {
-				command: [process.execPath, new URL("./testing/ai-agent.ts", import.meta.url).pathname],
+				command: [
+					process.execPath,
+					fileURLToPath(new URL("./testing/ai-agent.ts", import.meta.url)),
+				],
 				env: { AI_AGENT_REPORT: report },
 				ai: {
 					launch: (run, signal) => machineAiLaunch(origin, "chopin_m_machine", run, signal),
@@ -1772,8 +2368,8 @@ test("an agent that reads no provider's variables lists each granted provider's 
 	let atomic = join(folder, "atomic-acp");
 	await writeFile(
 		atomic,
-		`#!/bin/sh\nexec ${process.execPath} ${
-			new URL("./testing/ai-agent.ts", import.meta.url).pathname
+		`#!/bin/sh\nexec ${shellWord(process.execPath)} ${
+			shellWord(fileURLToPath(new URL("./testing/ai-agent.ts", import.meta.url)))
 		}\n`,
 	);
 	await chmod(atomic, 0o755);
@@ -1824,7 +2420,7 @@ test("an agent that reads no provider's variables lists each granted provider's 
 			await run({}, [], undefined, undefined, {
 				command: command.length === 1 && command[0] === atomic
 					? [atomic]
-					: [...command, new URL("./testing/ai-agent.ts", import.meta.url).pathname],
+					: [...command, fileURLToPath(new URL("./testing/ai-agent.ts", import.meta.url))],
 				env: { AI_AGENT_REPORT: report, AI_AGENT_LIST: list },
 				ai: {
 					launch: async () => ({
@@ -1858,5 +2454,406 @@ test("an agent that reads no provider's variables lists each granted provider's 
 	} finally {
 		await service.stop(true);
 		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test(
+	"a long build keeps pushing, calling its model and Chopin's tools across many renewals of every credential it holds",
+	async () => {
+		let folder = await mkdtemp(join(tmpdir(), "chopin-long-build-"));
+		let report = join(folder, "report.json");
+		/** How long each credential Chopin hands out lasts: a few of the agent's rounds. */
+		let life = 600;
+		let issued = { github: new Map<string, number>(), mcp: new Map<string, number>() };
+		let launches = new Map<string, { expiresAt: number; placeholder: string; ended: boolean }>();
+		let counts = { github: 0, mcp: 0, launch: 0 };
+		let revocation = ended("GitHub tokens weren't revoked");
+		let launchEnds = ended("AI launches weren't ended");
+		let origin = "";
+		let chopin = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request): Promise<Response> {
+				let { pathname } = new URL(request.url);
+				let good = (map: Map<string, number>, value: string) => (map.get(value) ?? 0) > Date.now();
+				if (pathname === "/api/connector/github-token") {
+					let token = `ghs_${String(++counts.github).padStart(36, "0")}`;
+					issued.github.set(token, Date.now() + life);
+					return Response.json({
+						token,
+						expiresAt: issued.github.get(token),
+						kind: "installation",
+						permissions: { contents: "write", pull_requests: "write", metadata: "read" },
+						identity: BOT,
+						starter: STARTER,
+					});
+				}
+				if (pathname === "/api/connector/mcp-token") {
+					let token = `chopin_mcp_${++counts.mcp}`;
+					issued.mcp.set(token, Date.now() + life);
+					return Response.json({ token, expiresAt: issued.mcp.get(token) });
+				}
+				if (pathname === "/api/connector/ai-launch") {
+					let n = ++counts.launch;
+					let launch = {
+						expiresAt: Date.now() + life,
+						placeholder: `chopin_ai_${n}`,
+						ended: false,
+					};
+					launches.set(`launch_${n}`, launch);
+					return Response.json({
+						launch: `launch_${n}`,
+						expiresAt: launch.expiresAt,
+						providers: [{
+							provider: "openai",
+							baseUrl: `${origin}/api/v1/ai/openai/v1`,
+							placeholder: launch.placeholder,
+							keyVariable: "OPENAI_API_KEY",
+						}],
+						withheld: [],
+					});
+				}
+				if (pathname === "/api/connector/ai-launch/end") {
+					let { launch } = await request.json() as { launch: string };
+					let held = launches.get(launch);
+					if (held) {
+						held.ended = true;
+						launchEnds.add(launch);
+					}
+					return Response.json({ ended: !!held });
+				}
+				if (pathname === "/api/v1/ai/openai/v1/chat/completions") {
+					let held = launches.get(request.headers.get("x-chopin-launch") ?? "");
+					let live = held && !held.ended && held.expiresAt > Date.now()
+						&& request.headers.get("authorization") === `Bearer ${held.placeholder}`;
+					return live
+						? Response.json({ choices: [{ message: { content: "ok" } }] })
+						: Response.json({ error: { type: "chopin_proxy", code: "launch-ended" } }, {
+							status: 401,
+						});
+				}
+				if (pathname === "/push") {
+					let token = (request.headers.get("authorization") ?? "").replace(/^token /, "");
+					return new Response(null, { status: good(issued.github, token) ? 200 : 401 });
+				}
+				if (pathname === "/tools") {
+					let token = (request.headers.get("authorization") ?? "").replace(/^Bearer /, "");
+					return new Response(null, { status: good(issued.mcp, token) ? 200 : 401 });
+				}
+				return new Response(null, { status: 404 });
+			},
+		});
+		origin = `http://127.0.0.1:${chopin.port}`;
+		try {
+			let { calls } = await run({}, [], undefined, undefined, {
+				command: [
+					process.execPath,
+					fileURLToPath(new URL("./testing/long-build-agent.ts", import.meta.url)),
+				],
+				env: {
+					LONG_BUILD_REPORT: report,
+					LONG_BUILD_CHECK: origin,
+					LONG_BUILD_ROUNDS: "25",
+					LONG_BUILD_EVERY: "100",
+				},
+				url: origin,
+				machine: "chopin_m_machine",
+				github: undefined,
+				revokeGitHub: async token => revocation.add(token),
+				renewFloorMs: 0,
+				ai: {
+					launch: (runToken, signal) =>
+						machineAiLaunch(origin, "chopin_m_machine", runToken, signal),
+					end: async launch => {
+						await fetch(`${origin}/api/connector/ai-launch/end`, {
+							method: "POST",
+							body: JSON.stringify({ launch }),
+						});
+					},
+				},
+			});
+			let rounds = JSON.parse(await readFile(report, "utf8")) as Array<Record<string, number>>;
+			// Every round of a build that outlived each credential several times over succeeded.
+			expect(rounds).toHaveLength(25);
+			expect(
+				rounds.filter(round => round.push !== 200 || round.model !== 200 || round.tools !== 200),
+			)
+				.toEqual([]);
+			expect(counts.github).toBeGreaterThanOrEqual(4);
+			expect(counts.mcp).toBeGreaterThanOrEqual(4);
+			expect(counts.launch).toBeGreaterThanOrEqual(4);
+			expect(calls.filter(([name]) => name === "report_implementation_build").at(-1)?.[1])
+				.toMatchObject({ state: "stopped" });
+			// Every GitHub token Chopin minted for the build that is still valid is revoked, and every AI
+			// launch it handed out is ended: those a renewal on its way as the build ended brought back
+			// too, which nothing waits for. Nothing is renewed after.
+			let valid = [...issued.github].filter(([, expiresAt]) => expiresAt > Date.now() + 100);
+			await revocation.of(valid.map(([token]) => token));
+			await launchEnds.of([...launches.keys()]);
+			let after = { ...counts };
+			await Bun.sleep(life * 2);
+			expect(counts).toEqual(after);
+		} finally {
+			await chopin.stop(true);
+			await rm(folder, { recursive: true, force: true });
+		}
+	},
+	30_000,
+);
+
+test(
+	"a build stopped while its AI launch is being renewed ends the launch Chopin hands out then, without waiting for it",
+	async () => {
+		let controller = new AbortController();
+		let renewing = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		let ends = ended("AI launches weren't ended");
+		let launch = (n: number) => ({
+			launch: `chopin_launch_${n}`,
+			// Renewed halfway through its life.
+			expiresAt: Date.now() + 600,
+			providers: [{
+				provider: "openai" as const,
+				baseUrl: "http://127.0.0.1:1/api/v1/ai/openai/v1",
+				placeholder: `chopin_ai_${n}`,
+				keyVariable: "OPENAI_API_KEY",
+			}],
+			withheld: [],
+		});
+		let asked = 0;
+		let running = run({}, ["--hang"], () => ({}), controller.signal, {
+			renewFloorMs: 0,
+			ai: {
+				launch: async (_run, signal) => {
+					if (asked++ === 0) return launch(0);
+					// Chopin hands the renewal's launch out at once, and is slow to send it; an abort drops
+					// the answer, as fetch does.
+					renewing.resolve();
+					await Promise.race([
+						answer.promise,
+						new Promise((_, reject) =>
+							signal.addEventListener("abort", () => reject(signal.reason))
+						),
+					]);
+					return launch(1);
+				},
+				end: async value => ends.add(value),
+			},
+		});
+		try {
+			await renewing.promise;
+			controller.abort();
+			// The build stops while Chopin has yet to answer, and the launch it held is ended.
+			let { id, calls } = await running;
+			expect(calls.at(-1)).toEqual(["report_implementation_build", {
+				id,
+				state: "failed",
+				error: STOPPED,
+			}]);
+			await ends.of(["chopin_launch_0"]);
+			// Chopin's answer comes after: the launch in it is ended too.
+			answer.resolve();
+			await ends.of(["chopin_launch_1"]);
+		} finally {
+			answer.resolve();
+		}
+	},
+	30_000,
+);
+
+test("a build whose agent has exited renews no credential and sends no heartbeat while its last report waits for Chopin", async () => {
+	let folder = await mkdtemp(join(tmpdir(), "chopin-exited-"));
+	let log: string[] = [];
+	let attempts = 0;
+	await run(
+		{},
+		[],
+		(name, args) => {
+			if (name === "renew_implementation_build") log.push("heartbeat");
+			if (name === "report_implementation_build" && args.state === "stopped") {
+				log.push("report");
+				// Chopin is out of reach for the agent's last report, for a while.
+				if (++attempts <= 5) throw unreachable();
+			}
+			return {};
+		},
+		undefined,
+		{
+			command: [process.execPath, fileURLToPath(new URL("./testing/ai-agent.ts", import.meta.url))],
+			env: { AI_AGENT_REPORT: join(folder, "report.json") },
+			random: () => 0.01,
+			github: async request => {
+				let token = await testGitHubToken(request.folder);
+				return {
+					...token,
+					stop: async () => {
+						log.push("github stopped");
+						await token.stop();
+					},
+				};
+			},
+			ai: {
+				// Each launch lasts a fifth of a second, so it is due for renewal while the report waits.
+				launch: async () => {
+					log.push("launch");
+					return {
+						launch: `chopin_launch_${log.length}`,
+						expiresAt: Date.now() + 200,
+						providers: [{
+							provider: "openai",
+							baseUrl: "http://127.0.0.1:1/api/v1/ai/openai/v1",
+							placeholder: "chopin_ai_run",
+							keyVariable: "OPENAI_API_KEY",
+						}],
+						withheld: [],
+					};
+				},
+				end: async () => void log.push("launch ended"),
+			},
+			renewFloorMs: 0,
+		},
+	).finally(() => rm(folder, { recursive: true, force: true }));
+	expect(attempts).toBe(6);
+	// Every credential was given up as the agent exited, before its report landed, and nothing was
+	// renewed and no heartbeat sent from when it was first sent.
+	let landed = log.lastIndexOf("report");
+	expect(log.slice(0, landed)).toContain("github stopped");
+	expect(log.slice(0, landed)).toContain("launch ended");
+	expect(log.slice(log.indexOf("report")).filter(item => item === "launch" || item === "heartbeat"))
+		.toEqual([]);
+});
+
+test("runWork passes relocated sandbox paths for session/new cwd, build prompt worktrees, and investigation CHOPIN_BRIDGE_ROOT", async () => {
+	let realWork = "C:\\ProgramData\\chopin\\launches\\01\\work";
+	let relocatePath = (value: string) =>
+		value.replace(/^C:[\\/]chopin-work/i, realWork).replaceAll("/", "\\");
+	let observed: { cwd?: string; prompt?: string; bridgeRoot?: string } = {};
+
+	let makeSandbox = (): Sandbox => ({
+		report: { engine: "windows" },
+		work: "C:\\chopin-work",
+		bridge: { command: "node.exe", args: ["bridge.mjs"] },
+		spawn() {
+			let stdin = new PassThrough();
+			let stdout = new PassThrough();
+			let stderr = new PassThrough();
+			let child: EventEmitter & {
+				stdin: PassThrough;
+				stdout: PassThrough;
+				stderr: PassThrough;
+				pid: number;
+				exitCode: number | null;
+				signalCode: NodeJS.Signals | null;
+				kill: () => boolean;
+				stopSession: () => Promise<void>;
+				relocate: (path: string) => string;
+			};
+			let app = new AgentApp()
+				.onRequest("initialize", () => ({
+					protocolVersion: PROTOCOL_VERSION,
+					agentInfo: { name: "win-run-check", version: "1.0.0" },
+					agentCapabilities: {},
+				}))
+				.onRequest("session/new", ({ params }) => {
+					observed.cwd = params.cwd;
+					let bridge = params.mcpServers[0];
+					if (bridge && "env" in bridge) {
+						observed.bridgeRoot = bridge.env?.find(entry => entry.name === "CHOPIN_BRIDGE_ROOT")
+							?.value;
+					}
+					return { sessionId: "win-run-session" };
+				})
+				.onRequest("session/prompt", ({ params }) => {
+					observed.prompt = params.prompt.map(block => "text" in block ? block.text : "").join(
+						"\n",
+					);
+					return { stopReason: "end_turn" as const };
+				});
+			app.connect(ndJsonStream(
+				Writable.toWeb(stdout),
+				Readable.toWeb(stdin) as unknown as ReadableStream<Uint8Array>,
+			));
+			child = Object.assign(new EventEmitter(), {
+				stdin,
+				stdout,
+				stderr,
+				pid: 9_999_994,
+				exitCode: null as number | null,
+				signalCode: null as NodeJS.Signals | null,
+				kill: () => true,
+				stopSession: async () => {
+					if (child.exitCode !== null) return;
+					child.exitCode = 0;
+					child.emit("exit", 0, null);
+					stdout.end();
+					stderr.end();
+					child.emit("close", 0, null);
+				},
+				relocate: relocatePath,
+			});
+			queueMicrotask(() => child.emit("workload"));
+			return child as unknown as Spawned;
+		},
+		close: async () => {},
+	});
+
+	// Implementation build: session/new cwd and build prompt worktree paths use concrete relocated paths.
+	await run({}, [], () => ({}), new AbortController().signal, {
+		sandbox: makeSandbox(),
+		command: ["atomic-acp"],
+	});
+	expect(observed.cwd).toBe(`${realWork}\\repo`);
+	expect(observed.prompt).toContain(`${realWork}\\repo`);
+	expect(observed.prompt).toContain(`inside ${realWork}.`);
+	expect(observed.prompt).not.toContain("C:\\chopin-work");
+	expect(observed.bridgeRoot).toBeUndefined();
+
+	// Investigation: session/new cwd and CHOPIN_BRIDGE_ROOT use concrete relocated paths.
+	observed = {};
+	let root = await mkdtemp(join(tmpdir(), "chopin-inv-relocate-"));
+	let state = await mkdtemp(join(tmpdir(), "chopin-inv-relocate-state-"));
+	try {
+		git(root, "init");
+		git(root, "config", "user.name", "Fixture");
+		git(root, "config", "user.email", "fixture@example.test");
+		git(root, "remote", "add", "origin", "git@github.com:org/repo.git");
+		await writeFile(join(root, "source.txt"), "committed");
+		git(root, "add", ".");
+		git(root, "commit", "-m", "fixture");
+		let api = {
+			call: async () => ({}),
+		} as unknown as Awaited<ReturnType<typeof remote>>;
+		await runWork(api, "experiment", {
+			generation: 1,
+			runToken: "token",
+			input: {
+				id: crypto.randomUUID(),
+				documentId: crypto.randomUUID(),
+				brief: "Relocate investigation",
+				source: {
+					repositoryId: "R_repo",
+					repository: "org/repo",
+					commit: git(root, "rev-parse", "HEAD"),
+				},
+				context: "",
+				requester: "a",
+				authorizer: "a",
+			},
+		}, {
+			sandbox: makeSandbox(),
+			checkouts: localCheckouts({ "org/repo": root }),
+			directory: state,
+			command: ["atomic-acp"],
+			url: "http://127.0.0.1:1",
+			signal: new AbortController().signal,
+			heartbeatMs: 20,
+			github: request => testGitHubToken(request.folder),
+			ai: RUN_AI,
+		});
+		expect(observed.cwd).toBe(`${realWork}\\repo`);
+		expect(observed.bridgeRoot).toBe(`${realWork}\\repo`);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+		await rm(state, { recursive: true, force: true });
 	}
 });

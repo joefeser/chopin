@@ -1,11 +1,10 @@
 /**
- * What the page says about the document's remote Planner. A healthy Planner is not mentioned, and
- * Chat never draws its state: a person with a machine button reads every state in its dot and name
- * and the steps to fix it in its menu, chopin's avatar carries the same presence, and a message
- * chopin cannot take is its ephemeral row. A screen reader hears each state once from the page's
- * one polite live region, which speaks the room's connection and the Planner's alike (a person with
- * a machine button is not told "no machine" there); the button never announces anything itself.
- * These helpers read all of those.
+ * What the page says about the document's remote Planner. A healthy Planner is not mentioned:
+ * chopin's avatar carries its presence, the session's strip on the composer says where it runs
+ * while it isn't running, and a message chopin cannot take is its ephemeral row, with the steps to
+ * fix it. A screen reader hears each state once from the
+ * page's one polite live region, which speaks the room's connection and the Planner's alike. These
+ * helpers read all of those.
  */
 import { expect } from "@playwright/test";
 
@@ -13,7 +12,7 @@ import { chatInput, fillChat } from "./chat-input";
 
 import type { Locator, Page } from "@playwright/test";
 
-export const NONE = "No machine is connected.";
+export const NONE = "No machine is running this session yet.";
 
 /**
  * Whatever the page draws of a connection: only the offline bar, for the room's own socket. The
@@ -24,21 +23,11 @@ export function strip(page: Page): Locator {
 }
 
 /**
- * The page tells `text` of the Planner's machine: in the machine button's name and tooltip where the
- * person has a button, and from the page's live region where they have none. Nothing of it is drawn
- * in Chat either way.
+ * The page tells `text` of the Planner's machine, from its live region. Nothing of it is drawn in
+ * Chat.
  */
 export async function expectTold(page: Page, text: string | RegExp): Promise<void> {
-	let button = machineButton(page);
-	if (await button.count() > 0) {
-		let words = typeof text === "string"
-			? new RegExp(`\\. ${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`)
-			: new RegExp(`\\. ${text.source.replace(/^\^/, "")}`);
-		await expect(button).toHaveAttribute("data-tooltip", words);
-		await expect(button).toHaveAccessibleName(words);
-	} else {
-		await expect(announced(page)).toContainText(text);
-	}
+	await expect(announced(page)).toContainText(text);
 	await expect(strip(page)).toHaveCount(0);
 }
 
@@ -53,11 +42,6 @@ export function quietNote(page: Page): Locator {
  */
 export function announced(page: Page): Locator {
 	return page.locator("[data-connection-status]");
-}
-
-/** The machine button, named for where the document runs and what its Planner is doing. */
-export function machineButton(page: Page): Locator {
-	return page.getByRole("button", { name: /^Runs on/ });
 }
 
 /** Address Chopin, for tests that type to it; the Planner's state no longer depends on it. */
@@ -119,15 +103,9 @@ export async function expectPlannerAttached(page: Page): Promise<void> {
 	await expect(strip(page)).toHaveCount(0);
 }
 
-/** The machine button says nothing about its Planner: named for the machine alone, no state on it. */
-export async function expectHealthy(button: Locator): Promise<void> {
-	await expect(button).toHaveAccessibleName(/^Runs on [^.]+$/);
-	await expect(button).not.toHaveAttribute("data-planner");
-}
-
 /** What a person reads or hears of a machine and its connection, in any form it takes. */
 export const MACHINE_WORDS =
-	/is offline|Connecting|Your work is kept|No machine|stepped away|Last seen|disconnected|Last reported|when the machine reconnects|It carries on|Answers reach it/;
+	/is offline|Connecting|Your work is kept|No machine|stepped away|Last seen|disconnected|Last reported|when the machine reconnects|It carries on|Answers reach it|Starting on a|Waiting for a machine|This session/;
 
 /**
  * The page says none of it while the connection banner tells the room's own connection: not in
@@ -149,7 +127,7 @@ export async function expectNoMachineWords(page: Page, said: string | RegExp): P
 	expect(described.filter(text => MACHINE_WORDS.test(text))).toEqual([]);
 }
 
-/** The connecting dots inside `within`: the banner's icon or the machine button's badge. */
+/** The connecting dots inside `within`, such as the banner's icon. */
 export function connectingDots(within: Locator): Locator {
 	return within.locator("[data-connecting]");
 }

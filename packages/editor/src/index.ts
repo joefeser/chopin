@@ -29,8 +29,10 @@ export {
 	visibleDecisionView,
 } from "./decision-state";
 export type { DecisionView, DecisionViewState, OpeningPhase } from "./decision-state";
+export { DecisionSummaryCard } from "./decision-summary-card";
 export { Decisions } from "./decisions";
 export type { DecisionsProps } from "./decisions";
+export { keepCollapsedView } from "./decisions-view";
 export { Deck, DECK_FRONT_EVENT, revealDeckItem } from "./deck";
 export type { DeckItem, DeckProps } from "./deck";
 export {
@@ -55,7 +57,7 @@ export { isPhone, usePhone, usePointerCapabilities } from "./pointer";
 export { usePopoverDismissal } from "./popover-dismissal";
 export { MAX_FACES, PresenceFaces } from "./presence-faces";
 export { PlanProvider } from "./provider";
-export type { PlanProviderOptions } from "./provider";
+export type { CachedDocument, DocumentCache, PlanProviderOptions } from "./provider";
 export {
 	QuestionnaireObserver,
 	QuestionnaireStore,
@@ -96,7 +98,7 @@ export {
 } from "./toolbar/surface";
 export { presenceClass, transitionPresence, useTransitionPresence } from "./transition-presence";
 export type { PresenceAction, PresencePhase, TransitionPresence } from "./transition-presence";
-export type { Connection, Transport, Unsubscribe } from "./transport";
+export type { Connection, EarlyOpen, Transport, Unsubscribe } from "./transport";
 export type {
 	CommentPresentation,
 	ExperimentResources,

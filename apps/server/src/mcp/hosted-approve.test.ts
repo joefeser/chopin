@@ -1,7 +1,6 @@
 import { describe, expect, it } from "bun:test";
 
 import { hosted as roomsHosted } from "./hosted";
-import * as Room from "../plan/room";
 import { hosted as room } from "../plan/conversation-persistence.test-fixtures";
 import { seededPlan } from "../plan/projection-submit.test-fixtures";
 
@@ -45,13 +44,14 @@ describe("hosted coordination approving", () => {
 	/** A cold document with one scripted draft, and the hosted options over it. */
 	async function reviewable() {
 		let context = await room();
-		let plan = await seededPlan(context);
-		// The bridge only reads MCP-created documents; give this one the
-		// creation metadata create_document would have persisted.
-		// Give the document its title key before drafting, as a hosted open
-		// would, so later cold opens do not normalize and move the plan out
-		// from under the drafted graph's plan revision.
-		Room.enableTitle(plan.document, "Release readiness");
+		// Publish the seed edit, then open in hosted title mode before drafting
+		// so the reviewed revision includes any title normalization.
+		await Service.close(await seededPlan(context));
+		let plan = await Service.open(
+			context.channel.id,
+			{ ...context.backend, documentTitles: true },
+			context.server,
+		);
 		plan.creation = {
 			brief: {
 				goal: "Demonstrate the coordination loop.",

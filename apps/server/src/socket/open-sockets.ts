@@ -17,6 +17,17 @@ export type AgentLinkRestart = { restart(reconnectWithinMs: number): void };
  */
 export class OpenSockets {
 	readonly #open = new Set<ServerWebSocket<unknown>>();
+	readonly #reconnectSpreadMs: number | undefined;
+
+	/**
+	 * `reconnectSpreadMs` is how long a browser spreads its first attempt to come back after a
+	 * restart, said with the restart: 0 behind a proxy that holds that attempt until the next process
+	 * is ready, as waiting there only delays it. Unset, the restart says nothing and each browser
+	 * spreads its return over its own interval.
+	 */
+	constructor(options: { reconnectSpreadMs?: number } = {}) {
+		this.#reconnectSpreadMs = options.reconnectSpreadMs;
+	}
 
 	opened(ws: ServerWebSocket<unknown>): void {
 		this.#open.add(ws);
@@ -24,6 +35,31 @@ export class OpenSockets {
 
 	closed(ws: ServerWebSocket<unknown>): void {
 		this.#open.delete(ws);
+	}
+
+	/**
+	 * Tell open room sockets ahead of close that a graceful hand-over has begun so clients can
+	 * pre-connect to `nextPath` on the incoming standby slot while keeping this socket open for edits.
+	 * Only sockets where `eligible(ws)` returns true receive the early notice; nothing is closed.
+	 */
+	announceHandover(
+		reconnectWithinMs: number,
+		nextPath: "/ws/handover",
+		eligible: (ws: ServerWebSocket<unknown>) => boolean = () => true,
+	): void {
+		for (let ws of this.#open) {
+			if (!eligible(ws)) continue;
+			tell(ws, {
+				kind: "session:restarting",
+				ts: 0,
+				reconnectWithinMs,
+				early: true,
+				nextPath,
+				...(this.#reconnectSpreadMs === undefined
+					? {}
+					: { reconnectSpreadMs: this.#reconnectSpreadMs }),
+			});
+		}
 	}
 
 	/**
@@ -41,7 +77,16 @@ export class OpenSockets {
 		for (let ws of this.#open) {
 			let link = agentLink(ws);
 			if (link) link.restart(reconnectWithinMs);
-			else tell(ws, { kind: "session:restarting", ts: 0, reconnectWithinMs });
+			else {
+				tell(ws, {
+					kind: "session:restarting",
+					ts: 0,
+					reconnectWithinMs,
+					...(this.#reconnectSpreadMs === undefined
+						? {}
+						: { reconnectSpreadMs: this.#reconnectSpreadMs }),
+				});
+			}
 		}
 	}
 

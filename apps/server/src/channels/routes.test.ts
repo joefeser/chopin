@@ -1,4 +1,5 @@
 import * as Service from "../plan/service";
+import { join } from "node:path";
 import type { Server } from "bun";
 import type { SocketData } from "../wire";
 import { Machines } from "../auth/machines";
@@ -9,8 +10,10 @@ import { Admission } from "../auth/admission";
 import { GitHubError } from "../github/client";
 import { GitHubReferences } from "../github/references";
 import { Router } from "../http/router";
+import { StorageUnreachable } from "../storage/errors";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { registerChannelRoutes } from "./routes";
+import * as WebApi from "../../../web/src/api";
 import { DocumentDeletion } from "./deletion";
 import { testLease } from "../storage/contract-support";
 
@@ -63,6 +66,10 @@ class FakeGitHub implements GitHub {
 	}
 
 	async organizationMembership() {
+		return undefined;
+	}
+
+	async teamMembership() {
 		return undefined;
 	}
 
@@ -179,7 +186,10 @@ function pair(cookie: string): string {
 	return cookie.split(";", 1)[0]!;
 }
 
-async function setup(random?: () => number) {
+async function setup(
+	random?: () => number,
+	fork?: Parameters<typeof registerChannelRoutes>[2]["fork"],
+) {
 	let now = new Date("2026-08-13T12:00:00.000Z");
 	let storage = new MemoryStorage();
 	await storage.users.put({ id: "U_octocat", login: "octocat", avatarUrl: "avatar", now });
@@ -203,11 +213,7 @@ async function setup(random?: () => number) {
 		admission: new Admission(config, github, () => now.getTime()),
 		sessions,
 		clock: () => now,
-		machines: new Machines(storage, () => new Date(), {
-			origin: "https://chopin.test",
-			clientId: "test",
-		}),
-		pairings: {},
+		machines: new Machines(storage, () => new Date(), {}),
 	};
 	let lease = (await storage.leases.acquire("writer", "routes-test", 60_000))!;
 	let router = new Router();
@@ -242,7 +248,13 @@ async function setup(random?: () => number) {
 		clock: () => now.getTime(),
 	});
 	let versionRestores: Array<{ id: string; source: string; author: string }> = [];
-	let summaryRequests: Array<{ id: string; versions: { id: string; sourceHash: string }[] }> = [];
+	let summaryRequests: Array<{
+		id: string;
+		versions: { id: string; sourceHash: string }[];
+		by: { userId: string; handle: string };
+	}> = [];
+	/** What the summaries' writer answers a request with. */
+	let summaries = { answer: "pending" as "pending" | "unavailable" | "no-ai-account" };
 	registerChannelRoutes(router, auth, {
 		renameChannel: async (id, title) => {
 			let opened = await Service.open(id, {
@@ -279,9 +291,15 @@ async function setup(random?: () => number) {
 			restored.push({ id, changed: result.changed });
 			return result;
 		},
-		onVersionSummaries: async (id, versions) => {
-			summaryRequests.push({ id, versions });
-			return "pending";
+		onVersionSummaries: async (id, read) => {
+			let versions = await read();
+			return {
+				versions,
+				ask: async by => {
+					summaryRequests.push({ id, versions, by });
+					return summaries.answer;
+				},
+			};
 		},
 		onVersionRestore: async (id, source, author) => {
 			versionRestores.push({ id, source, author });
@@ -289,6 +307,7 @@ async function setup(random?: () => number) {
 		},
 		random,
 		references: new GitHubReferences(referenceSource),
+		...(fork ? { fork } : {}),
 	});
 	return {
 		router,
@@ -307,6 +326,7 @@ async function setup(random?: () => number) {
 		announced,
 		versionRestores,
 		summaryRequests,
+		summaries,
 		now,
 	};
 }
@@ -334,6 +354,17 @@ function createChannel(storage: MemoryStorage, now: Date, title: string) {
 }
 
 describe("channel routes", () => {
+	it("answers 503 to ask again in 5 s while storage can't answer", async () => {
+		let { router, storage, cookie } = await setup();
+		storage.channels.list = () => {
+			throw new StorageUnreachable("cannot reach storage", "connection refused", undefined);
+		};
+		let response =
+			(await router.handle(request("/api/repositories/octo-org/score/channels", cookie)))!;
+		expect([response.status, response.headers.get("retry-after")]).toEqual([503, "5"]);
+		expect(await response.json()).toEqual({ error: "storage is unavailable" });
+	});
+
 	it("requires authentication and current repository access", async () => {
 		let { router, github, cookie } = await setup();
 		let anonymous = await router.handle(request("/api/repositories/octo-org/score/channels"));
@@ -393,6 +424,204 @@ describe("channel routes", () => {
 		);
 	});
 
+	it("creates a document whose Planner starts from another's saved point, on Linux, or refuses before it is made", async () => {
+		let started: Array<[string, string, number]> = [];
+		let { router, storage, cookie, deleted } = await setup(undefined, {
+			refusal: async source =>
+				source === "refused"
+					? Response.json({ error: "fork-unavailable" }, { status: 409 })
+					: undefined,
+			start: async (document, source, generation) => {
+				started.push([document, source, generation]);
+				return source === "changed"
+					? Response.json({ error: "saved-points-busy" }, { status: 409 })
+					: undefined;
+			},
+		});
+		let create = async (body: Record<string, unknown>) => {
+			let answer = await router.handle(
+				request("/api/repositories/octo-org/score/channels", cookie, {
+					method: "POST",
+					headers: { "content-type": "application/json", origin: "https://chopin.test" },
+					body: JSON.stringify(body),
+				}),
+			);
+			return { status: answer!.status, body: await answer!.json() };
+		};
+		let made = await create({
+			title: "Try it the other way",
+			fork: { document: "source", generation: 2 },
+		});
+		expect(made.status).toBe(201);
+		let id = made.body.channel.id;
+		expect(started).toEqual([[id, "source", 2]]);
+		expect((await storage.channels.get(id))?.needs).toEqual(["os:linux"]);
+		// Refused before anything is made: nothing to take back.
+		expect(await create({ title: "Nope", fork: { document: "refused", generation: 1 } })).toEqual({
+			status: 409,
+			body: { error: "fork-unavailable" },
+		});
+		expect(
+			(await create({
+				title: "On Windows",
+				os: "windows",
+				fork: { document: "source", generation: 1 },
+			}))
+				.body.error,
+		).toBe("fork-unavailable");
+		expect(started).toHaveLength(1);
+		// The source changed between the check and the start: the new document goes again.
+		let raced = await create({ title: "Raced", fork: { document: "changed", generation: 1 } });
+		expect(raced).toEqual({ status: 409, body: { error: "saved-points-busy" } });
+		let racedId = started.at(-1)![0];
+		expect(deleted).toEqual([racedId]);
+		expect(await storage.channels.get(racedId)).toBeUndefined();
+		// A Chopin that keeps no saved points says so.
+		let plain = await setup();
+		let off = await plain.router.handle(
+			request("/api/repositories/octo-org/score/channels", plain.cookie, {
+				method: "POST",
+				headers: { "content-type": "application/json", origin: "https://chopin.test" },
+				body: JSON.stringify({ fork: { document: "source", generation: 1 } }),
+			}),
+		);
+		expect([off!.status, (await off!.json()).error]).toEqual([404, "snapshot-images-off"]);
+	});
+
+	it("creates a document on the OS asked, the pool's default unless it names one, still open to change", async () => {
+		let { router, storage, cookie } = await setup();
+		let create = (body: Record<string, unknown>) =>
+			router.handle(request("/api/repositories/octo-org/score/channels", cookie, {
+				method: "POST",
+				headers: { "content-type": "application/json", origin: "https://chopin.test" },
+				body: JSON.stringify(body),
+			}));
+		let windows = await create({ title: "Desktop app", os: "windows" });
+		expect(windows!.status).toBe(201);
+		let id = (await windows!.json()).channel.id;
+		let stored = await storage.channels.get(id);
+		expect(stored?.needs).toEqual(["os:windows"]);
+		// Its Planner hasn't started: its OS may change until it does.
+		expect(stored?.osFixed).toBeUndefined();
+		let plain = await create({ title: "Server app" });
+		expect((await storage.channels.get((await plain!.json()).channel.id))?.needs).toBeUndefined();
+		// A body that doesn't fit is refused as every route refuses one, naming the field and what it
+		// takes, never what was sent.
+		let refusal = async (body: unknown) => {
+			let answer = await router.handle(
+				request("/api/repositories/octo-org/score/channels", cookie, {
+					method: "POST",
+					headers: { "content-type": "application/json", origin: "https://chopin.test" },
+					body: JSON.stringify(body),
+				}),
+			);
+			return [answer!.status, await answer!.json()];
+		};
+		let refused = (said: string) => [400, {
+			error: "invalid-request",
+			message: `The request doesn't fit this route: ${said}.`,
+		}];
+		expect(await refusal({ title: "Mac app", os: "macos" })).toEqual(
+			refused('`os` takes one of "linux", "windows"'),
+		);
+		expect(await refusal({ title: 7 })).toEqual(refused("`title` needs a string"));
+		expect(await refusal({ title: "Bell\u0007" })).toEqual(
+			refused(
+				"`title` can't hold control characters other than tabs and line breaks, unpaired surrogates, or U+FFFD",
+			),
+		);
+		expect(await refusal({ title: "Desktop app", parent: "doc-1" })).toEqual(
+			refused("it has a field this route doesn't take (it takes only `title`, `os`, and `fork`)"),
+		);
+		expect(await refusal(["Desktop app"])).toEqual(refused("the body needs an object"));
+		// A body that isn't there, isn't JSON or is too large says that, not what an object needs.
+		let sent = async (body: string | undefined) => {
+			let answer = await router.handle(
+				request("/api/repositories/octo-org/score/channels", cookie, {
+					method: "POST",
+					headers: { "content-type": "application/json", origin: "https://chopin.test" },
+					...(body === undefined ? {} : { body }),
+				}),
+			);
+			return [answer!.status, await answer!.json()];
+		};
+		let unread = (message: string) => [400, { error: "invalid-request", message }];
+		expect(await sent(undefined)).toEqual(
+			unread("The request has no body: send its fields as JSON."),
+		);
+		expect(await sent("{title")).toEqual(unread("The request body isn't JSON."));
+		expect(await sent(JSON.stringify({ title: "x".repeat(5_000) }))).toEqual(
+			unread("The request body is larger than 4096 bytes."),
+		);
+		// Its bytes as sent are counted: a byte order mark that decoding drops takes one over.
+		let atLimit = JSON.stringify({ title: "" }).length;
+		let filled = `\uFEFF${JSON.stringify({ title: "x".repeat(4_096 - atLimit - 2) })}`;
+		expect(new TextEncoder().encode(filled).length).toBe(4_097);
+		expect(await sent(filled)).toEqual(unread("The request body is larger than 4096 bytes."));
+		// Both fields may be left out: Chopin names it, on the pool's default OS.
+		let defaults = await sent("{}");
+		expect(defaults![0]).toBe(201);
+	});
+
+	it("is written, as a path on one line, in one file of Chopin's own code: the web app's API client", async () => {
+		// A guard on where the route's path is written, not proof of every request to it: a GET of the
+		// documents list in the same file matches too, and a path built across lines would not. Making
+		// a document over HTTP is the web app's (MCP create_document and orchestrate's open make
+		// documents in storage, and the chopin CLI makes none); a new file that writes the path shows
+		// here, for its requests to be added to the test below.
+		let root = join(import.meta.dir, "..", "..", "..", "..");
+		let route = /\/api\/repositories\/[^\n]*?\/channels(?![\w/])/;
+		let callers: string[] = [];
+		for (
+			let glob of [
+				"apps/*/src/**/*.{ts,tsx}",
+				"apps/connector/install/**/*.{ts,sh,ps1}",
+				"packages/*/**/*.ts",
+			]
+		) {
+			for await (let file of new Bun.Glob(glob).scan({ cwd: root })) {
+				if (/\.test(-fixtures)?\.tsx?$|\/node_modules\//.test(file)) continue;
+				if (file === "apps/server/src/channels/routes.ts") continue;
+				if (route.test(await Bun.file(join(root, file)).text())) callers.push(file);
+			}
+		}
+		expect(callers.sort()).toEqual(["apps/web/src/api.ts"]);
+	});
+
+	it("takes every body the web app sends to make a document, the only caller of this route", async () => {
+		// Chopin's MCP create_document and orchestrate, and the agents that call them, make documents in
+		// storage; this route's one caller is the web app's createChannel, as it sends its requests.
+		let { router, storage, cookie } = await setup();
+		let fetched = globalThis.fetch;
+		let sent: unknown[] = [];
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			sent.push(JSON.parse(String(init?.body)));
+			let headers = new Headers(init?.headers);
+			headers.set("origin", "https://chopin.test");
+			return (await router.handle(request(String(input), cookie, { ...init, headers })))!;
+		}) as typeof fetch;
+		try {
+			for (
+				let [title, os] of [
+					[undefined, undefined],
+					["Desktop app", undefined],
+					[undefined, "windows"],
+					["Server app", "linux"],
+				] as const
+			) {
+				let made = await WebApi.createChannel("octo-org", "score", title, os);
+				expect((await storage.channels.get(made.channel.id))?.id).toBe(made.channel.id);
+			}
+		} finally {
+			globalThis.fetch = fetched;
+		}
+		// What it sent: the two fields this route takes, and nothing else.
+		expect(sent).toEqual([{}, { title: "Desktop app" }, { os: "windows" }, {
+			title: "Server app",
+			os: "linux",
+		}]);
+	});
+
 	it("exposes child parents without accepting them on top-level creation", async () => {
 		let { router, storage, cookie, now } = await setup();
 		let parent = await createChannel(storage, now, "Research parent");
@@ -431,10 +660,18 @@ describe("channel routes", () => {
 				}),
 			},
 		));
-		expect(forged!.status).toBe(201);
-		let forgedChannel = (await forged!.json()).channel;
-		expect(forgedChannel.parentChannelId).toBeUndefined();
-		expect((await storage.channels.get(forgedChannel.id))?.parentChannelId).toBeUndefined();
+		// A parent is a field top-level creation doesn't take: it is refused, and nothing is made.
+		expect([forged!.status, await forged!.json()]).toEqual([400, {
+			error: "invalid-request",
+			message:
+				"The request doesn't fit this route: it has a field this route doesn't take (it takes only `title`, `os`, and `fork`).",
+		}]);
+		let after = await router.handle(request("/api/repositories/octo-org/score/channels", cookie));
+		expect(
+			(await after!.json()).channels.some((channel: { title: string }) =>
+				channel.title === "Forged nested child"
+			),
+		).toBe(false);
 	});
 
 	it("resolves canonical and historical document paths within the authorized repository", async () => {
@@ -1143,7 +1380,9 @@ describe("channel routes", () => {
 	});
 
 	it("creates a unique generated document when a title is omitted", async () => {
-		let { router, cookie } = await setup();
+		// Both draw the same generated title, which documents may share: each is still its own
+		// document, with its own id and slug.
+		let { router, cookie } = await setup(() => 0);
 		let create = () =>
 			router.handle(request(
 				"/api/repositories/octo-org/score/channels",
@@ -1154,10 +1393,11 @@ describe("channel routes", () => {
 		let second = await create();
 		expect(first!.status).toBe(201);
 		expect(second!.status).toBe(201);
-		let firstBody = await first!.json();
-		let secondBody = await second!.json();
-		expect(firstBody.channel.title).toMatch(/^[a-z]+-[a-z]+$/);
-		expect(secondBody.channel.title).not.toBe(firstBody.channel.title);
+		let firstChannel = (await first!.json()).channel;
+		let secondChannel = (await second!.json()).channel;
+		expect(firstChannel).toMatchObject({ title: "amber-anchor", slug: "amber-anchor" });
+		expect(secondChannel).toMatchObject({ title: "amber-anchor", slug: "amber-anchor-2" });
+		expect(secondChannel.id).not.toBe(firstChannel.id);
 	});
 
 	it("permits a duplicate generated title with its own slug", async () => {
@@ -1296,7 +1536,27 @@ describe("channel routes", () => {
 		});
 		expect(body.versions.map((version: { revision: number }) => version.revision)).toEqual([2, 1]);
 		expect(body.versions[0].author).toBeUndefined();
+		expect(body.versions[0].authors).toEqual([]);
 		expect(body.versions[1].author).toEqual({ login: "hubot", avatarUrl: "avatar" });
+		expect(body.versions[1].authors).toEqual([{ login: "hubot", avatarUrl: "avatar" }]);
+		// People editing together are one session, with everyone in it.
+		await storage.versions.record({
+			channelId: channel.id,
+			authorIds: ["U_hubot", "U_octocat"],
+			revision: 3,
+			source: "# Plan 3\n",
+			sourceHash: "hash-3",
+			now: new Date(now.getTime() + 3 * 60_000),
+			idleMs: 10 * 60_000,
+		});
+		let together = await (await router.handle(
+			request(`/api/channels/${channel.id}/versions`, cookie),
+		))!.json();
+		expect(together.versions[0]).toMatchObject({
+			revision: 3,
+			author: { login: "hubot", avatarUrl: "avatar" },
+			authors: [{ login: "hubot", avatarUrl: "avatar" }, { login: "octocat", avatarUrl: "avatar" }],
+		});
 
 		let version = await router.handle(
 			request(`/api/channels/${channel.id}/versions/${first!.id}`, cookie),
@@ -1346,9 +1606,11 @@ describe("channel routes", () => {
 			);
 
 		expect(await (await ask())!.json()).toEqual({ state: "pending" });
+		// Asked for whoever opened History, on whose AI accounts they are written.
 		expect(summaryRequests).toEqual([{
 			id: channel.id,
 			versions: [{ id: second!.id, sourceHash: "hash-2" }],
+			by: { userId: "U_octocat", handle: "octocat" },
 		}]);
 		let listed = await (await router.handle(
 			request(`/api/channels/${channel.id}/versions`, cookie),
@@ -1363,6 +1625,27 @@ describe("channel routes", () => {
 		});
 		expect(await (await ask())!.json()).toEqual({ state: "complete" });
 		expect(summaryRequests).toHaveLength(1);
+	});
+
+	it("says summaries that would be written on the asker's AI accounts can't be, for want of one", async () => {
+		let { router, storage, cookie, now, summaries } = await setup();
+		let channel = await createChannel(storage, now, "No account");
+		await storage.versions.record({
+			channelId: channel.id,
+			revision: 1,
+			source: "# Plan\n",
+			sourceHash: "hash-1",
+			now,
+			idleMs: 10 * 60_000,
+		});
+		summaries.answer = "no-ai-account";
+		let asked = await router.handle(
+			request(`/api/channels/${channel.id}/version-summaries`, cookie, {
+				method: "POST",
+				headers: { origin: "https://chopin.test" },
+			}),
+		);
+		expect(await asked!.json()).toEqual({ state: "unavailable", reason: "no-ai-account" });
 	});
 
 	it("restores an earlier session for a writer and refuses everyone else", async () => {

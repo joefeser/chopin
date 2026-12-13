@@ -165,6 +165,9 @@ test("Copy writes the Markdown of a person's message and of the Planner's reply 
 		let menu = await openMenu(page, message(page, item.id));
 		let copy = menu.getByRole("menuitem", { name: "Copy", exact: true });
 		await expect(menu.getByRole("menuitem")).toHaveText(["Copy", "Copy as plain text"]);
+		// The page's clock stands still from the copy on, so the moment Copied lasts is the time the
+		// test moves it on, not the time a busy runner takes to read the clipboard and the menu.
+		await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1_000);
 		await copy.click();
 
 		await expect.poll(() => clipboard(page)).toBe(item.text);
@@ -176,6 +179,8 @@ test("Copy writes the Markdown of a person's message and of the Planner's reply 
 		await page.clock.fastForward(1_400);
 		await expect(menu.getByRole("menuitem", { name: "Copied", exact: true })).toBeVisible();
 		await page.clock.fastForward(200);
+		// Its time is up; the menu leaves as the clock goes on.
+		await page.clock.resume();
 		await expect(page.getByRole("menu")).toHaveCount(0);
 		await expect(message(page, item.id).getByRole("status")).toHaveText("");
 		await expect(toolbar(message(page, item.id)).getByRole("button", { name: "Message actions" }))
@@ -636,6 +641,34 @@ test("on a phone the toolbar comes from a long press, sits above the message, an
 
 	await expect.poll(() => page.evaluate(() => document.scrollingElement!.scrollWidth))
 		.toBeLessThanOrEqual(390);
+});
+
+test("on a phone a press outside the message puts its toolbar away, on the space around the messages too", async ({ join, seed }) => {
+	await seed("# Actions\n", { transcript: transcript() });
+	let page = await join("ana", PHONE);
+	await page.getByRole("navigation", { name: "Workspace view" })
+		.getByRole("button", { name: /^Chat/ }).click();
+	await expect.poll(async () => (await chatOf(page).boundingBox())?.x).toBe(0);
+	let target = message(page, PERSON.id);
+	let bar = toolbar(target);
+	await longPress(page, target);
+	await expect(bar).toBeVisible();
+	// The messages' own space, right above the first, under the top bar: the pane itself, not a message.
+	let point = await chatOf(page).locator("[data-chat-scroll]").first().evaluate(pane => {
+		let box = pane.getBoundingClientRect();
+		return {
+			x: box.left + box.width / 2,
+			y: box.top + parseFloat(getComputedStyle(pane).paddingTop) - 2,
+		};
+	});
+	expect(
+		await page.evaluate(
+			({ x, y }) => document.elementFromPoint(x, y)?.matches("[data-chat-scroll]"),
+			point,
+		),
+	).toBe(true);
+	await page.touchscreen.tap(point.x, point.y);
+	await expect(bar).toBeHidden();
 });
 
 test("on a phone a message's text stays selectable, and a long press on it still brings up the toolbar", async ({ join, seed }) => {

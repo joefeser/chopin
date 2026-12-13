@@ -20,6 +20,8 @@ export const PLANNER_TOOL_NAMES = [
 	"ask",
 	"read_implementation_graph",
 	"edit_implementation_graph",
+	"set_document_needs",
+	"set_plan_state",
 	"anchor_plan",
 	"reply_comment",
 	"list_children",

@@ -29,6 +29,7 @@ import { assert, assertIntroducedUrls } from "@chopin/dialect/validate";
 
 import * as room from "./room";
 
+import type { Issue } from "@chopin/dialect/validate";
 import type { Nodes, Root, RootContent } from "mdast";
 import type { Plan } from "./service";
 
@@ -112,7 +113,16 @@ export type Result =
 		mutation: room.Mutation | undefined;
 	}
 	| { ok: false; reason: "stale"; revision: number; changed: number[]; blocks: Block[] }
-	| { ok: false; reason: "invalid"; message: string };
+	| {
+		ok: false;
+		reason: "invalid";
+		message: string;
+		/**
+		 * When `replace` refused a fence the new source introduced that its language's validator
+		 * refused: that validator's words, as a dialect issue naming where the fence is.
+		 */
+		issue?: Issue;
+	};
 
 /** The plan as the agent sees it. */
 export function source(plan: Plan): string {
@@ -121,7 +131,7 @@ export function source(plan: Plan): string {
 
 /** Describe the top-level blocks an agent can address. */
 export function outline(plan: Plan, value?: string): Block[] {
-	let blocks = describeBlocks(value ?? source(plan));
+	let blocks = value === undefined ? liveBlocks(plan) : describeBlocks(value);
 	if (value === undefined) readAnchors.set(blocks, room.anchorsOfBlocks(plan.document));
 	remember(plan, plan.revision, blocks);
 	return blocks;
@@ -129,6 +139,16 @@ export function outline(plan: Plan, value?: string): Block[] {
 
 function describeBlocks(value: string): Block[] {
 	return parse(value).children.map((node, index) => describe(node, index));
+}
+
+/** The live document's blocks, from what its conversion already parsed and hashed. */
+function liveBlocks(plan: Plan): Block[] {
+	let digests = room.digests(plan.document);
+	return room.parsedBlocks(plan.document).map((node, index) => ({
+		index,
+		...excerpt(node),
+		digest: digests[index]!,
+	}));
 }
 
 /** The live blocks each remembered outline described, so a later write can tell which block was read. */
@@ -221,8 +241,8 @@ export function prepare(
 				+ "so insert new content rather than duplicating a block you read.",
 		};
 	}
-	let diagramError = introducedFenceError(root.children, children);
-	if (diagramError) return { ok: false, reason: "invalid", message: diagramError };
+	let fence = introducedFenceIssue(root.children, children);
+	if (fence) return { ok: false, reason: "invalid", message: fence.message };
 
 	let next: string;
 	try {
@@ -324,8 +344,8 @@ export function replace(plan: Plan, revision: number, nextSource: string): Resul
 				+ "so insert new content rather than duplicating a block you read.",
 		};
 	}
-	let diagramError = introducedFenceError(root.children, children);
-	if (diagramError) return { ok: false, reason: "invalid", message: diagramError };
+	let fence = introducedFenceIssue(root.children, children);
+	if (fence) return { ok: false, reason: "invalid", message: fence.message, issue: fence };
 
 	try {
 		let next = serialize({ ...root, children });
@@ -505,34 +525,48 @@ const FENCE_VALIDATORS: Readonly<Record<string, (source: string) => string | und
 	},
 };
 
-/** Existing human-edited fences remain editable around even if their source is malformed. */
-function introducedFenceError(base: RootContent[], next: RootContent[]): string | undefined {
+/**
+ * The first fence in `next` that its language's validator refuses and `base` doesn't already hold:
+ * the validator's message, and where the fence is, named as the dialect's validator names a place
+ * (`root > code[2]`). A fence `base` holds with the same language and body is excused, so an existing
+ * human-edited fence stays editable around even if its source is malformed; with an empty `base`,
+ * as for a new document, every fence is checked.
+ */
+export function introducedFenceIssue(base: RootContent[], next: RootContent[]): Issue | undefined {
 	let previous = new Map<string, number>();
 	let collect = (
 		nodes: RootContent[],
-		visit: (key: string, lang: string, source: string) => void,
+		path: string,
+		visit: (key: string, lang: string, source: string, path: string) => void,
 	): void => {
-		let walk = (node: RootContent): void => {
+		let counts = new Map<string, number>();
+		for (let node of nodes) {
+			let name = node.type === "mdxJsxFlowElement" || node.type === "mdxJsxTextElement"
+				? node.name ?? "fragment"
+				: node.type;
+			let index = counts.get(name) ?? 0;
+			counts.set(name, index + 1);
+			let here = `${path} > ${name}[${index}]`;
 			if (node.type === "code" && node.lang && Object.hasOwn(FENCE_VALIDATORS, node.lang)) {
 				// A retained fence excuses only the same language and body.
-				visit(`${node.lang}\n${node.value}`, node.lang, node.value);
+				visit(`${node.lang}\n${node.value}`, node.lang, node.value, here);
 			}
 			if ("children" in node && Array.isArray(node.children)) {
-				for (let child of node.children) walk(child as RootContent);
+				collect(node.children as RootContent[], here, visit);
 			}
-		};
-		for (let node of nodes) walk(node);
+		}
 	};
-	collect(base, key => previous.set(key, (previous.get(key) ?? 0) + 1));
-	let failure: string | undefined;
-	collect(next, (key, lang, source) => {
+	collect(base, "root", key => previous.set(key, (previous.get(key) ?? 0) + 1));
+	let failure: Issue | undefined;
+	collect(next, "root", (key, lang, source, path) => {
 		if (failure) return;
 		let retained = previous.get(key) ?? 0;
 		if (retained > 0) {
 			previous.set(key, retained - 1);
 			return;
 		}
-		failure = FENCE_VALIDATORS[lang]!(source);
+		let message = FENCE_VALIDATORS[lang]!(source);
+		if (message) failure = { code: `invalid-${lang}`, message, path };
 	});
 	return failure;
 }

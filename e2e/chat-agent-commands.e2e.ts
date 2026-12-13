@@ -12,6 +12,7 @@ import { SQL } from "bun";
 import { connectAgent } from "../packages/agent-link/src/client";
 import { finishTurn } from "../apps/server/src/testing/agent-link";
 import { storedQuestion } from "../apps/server/src/testing/plan";
+import { isSafeProcessGroupId, signalProcessGroup } from "../scripts/process-group";
 import { chatInput, expectChatValue, fillChat } from "./chat-input";
 import {
 	createChannel,
@@ -27,7 +28,7 @@ import { HOST, ROOT } from "./servers";
 import type { Browser, Page } from "@playwright/test";
 import type { CapabilityCatalog } from "../packages/agent-link/src/protocol";
 
-const PORT = e2ePort(8804);
+const PORT = e2ePort("chat-agent-commands");
 const ORIGIN = `http://${HOST}:${PORT}`;
 const DATABASE = e2eDatabaseName("chopin_agent_commands");
 const HANDLE = "mona";
@@ -150,9 +151,9 @@ test.beforeAll(async () => {
 test.afterAll(async () => {
 	let child = server;
 	server = undefined;
-	if (!child || child.exitCode !== null || child.pid === undefined) return;
+	if (!child || child.exitCode !== null || !isSafeProcessGroupId(child.pid)) return;
 	let exit = new Promise<void>(resolve => child.once("close", () => resolve()));
-	process.kill(-child.pid, "SIGTERM");
+	signalProcessGroup(child.pid, "SIGTERM");
 	await exit;
 });
 

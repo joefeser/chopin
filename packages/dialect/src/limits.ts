@@ -30,7 +30,12 @@ export const MAX_IMAGES = 100;
 export const MAX_IMAGE_WIDTH = 4096;
 
 export const MAX_TAB_LABEL = 60;
-export const MAX_CALLOUT_TITLE = 100;
+/** A figure's caption, in characters of its text: a sentence or two, not a section. */
+export const MAX_CAPTION = 1_000;
+/** A callout's heading: room for one full sentence, such as the rule a folded card states. */
+export const MAX_CALLOUT_TITLE = 200;
+/** A disclosure's summary line, held to a callout title's length. */
+export const MAX_DETAILS_SUMMARY = 200;
 /** A folded callout keeps at most this many leading blocks visible. */
 export const MAX_CALLOUT_FOLD = 3;
 

@@ -2,8 +2,8 @@
  * A Mermaid diagram in a decision card.
  *
  * Drawn by the document's own Mermaid renderer, theme and strict security
- * level, inside the same frame. A card is narrow, so a wide chart opens fitted
- * to its width, with "Actual size" to scroll it at its drawn size instead, and
+ * level, inside the same frame, so it opens fitted to the card's width as any
+ * diagram does, with "Actual size" to scroll it at its drawn size instead, and
  * a phone can open it full screen. A card is short, so a tall drawing is held to
  * a bounded height until the reader expands it. Nothing is loaded or drawn until
  * the card is near the viewport, and a source Mermaid cannot draw is shown as
@@ -56,7 +56,7 @@ export function CardDiagram({ source }: { source: string }) {
 	useEffect(() => {
 		if (!near) return;
 		let cancelled = false;
-		renderMermaid(key, source, theme).then(
+		renderMermaid(key, source, theme, frame.current).then(
 			html => !cancelled && setDrawn({ source, html }),
 			() => !cancelled && setDrawn({ source, failed: true }),
 		);
@@ -101,7 +101,7 @@ export function CardDiagram({ source }: { source: string }) {
 				data-overflows={overflows && !expanded ? "" : undefined}
 			>
 				{html
-					? <Diagram id={key} html={html} stale={false} fitted />
+					? <Diagram id={key} html={html} stale={false} />
 					: <div aria-label="Drawing diagram" className="question-diagram-pending" role="img" />}
 			</div>
 			{html && (overflows || expanded) && (

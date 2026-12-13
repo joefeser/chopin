@@ -82,6 +82,8 @@ describe("the MCP document protocol", () => {
 			},
 			upload: { upload: unavailable },
 			planSources: { record: unavailable },
+			planStates: { mark: unavailable },
+			documentNeeds: { set: unavailable },
 			implementations: {
 				readImplementation: async () => undefined,
 				startImplementation: unavailable,
@@ -91,8 +93,9 @@ describe("the MCP document protocol", () => {
 				readSnapshot: async () => ({ kind: "refused", code: "snapshot-unavailable" }),
 				approve: async () => ({ kind: "refused", code: "not-allowed" }),
 			},
+			pullRequests: { call: async () => ({ kind: "done", value: {} }) },
 		});
-	let response = await mcp(request({ jsonrpc: "2.0", id: 1, method: "tools/list" }));
+		let response = await mcp(request({ jsonrpc: "2.0", id: 1, method: "tools/list" }));
 		let listed = (await response.json()).result.tools as typeof TOOLS;
 		expect(listed).toEqual(TOOLS);
 		for (let tool of [...TOOLS, ...listed]) {

@@ -18,7 +18,13 @@ import { expect, test } from "./room";
 
 import type { Locator, Page } from "@playwright/test";
 
-test.use({ launchOptions: { ignoreDefaultArgs: ["--hide-scrollbars"] } });
+/*
+ * A trace's snapshot of the page reads the scroll offset of every element, and each read inside a
+ * row the browser leaves out (`content-visibility: auto`, every row far from the pane) lays that row
+ * out again for the read: in a long Chat each action took seconds and the timeline scrolling records
+ * grew to tens of megabytes. No reader of the page does that; only the trace does.
+ */
+test.use({ launchOptions: { ignoreDefaultArgs: ["--hide-scrollbars"] }, trace: "off" });
 
 const PHONE = { hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } };
 
@@ -175,7 +181,10 @@ function pitches(scroller: Locator): Promise<string[]> {
 		for (let row of [...stack.children].flatMap(rows)) {
 			let box = row.getBoundingClientRect();
 			if (getComputedStyle(row).position === "absolute" || box.height === 0) continue;
+			// A row far from the pane is left out (`content-visibility: auto`): it draws nothing, so it
+			// has no shade to tile until it comes near, and is only the room it takes.
 			let bodies = row.matches("[data-chat-entry]")
+					&& row.firstElementChild?.checkVisibility({ contentVisibilityAuto: true })
 				? [...row.querySelectorAll<HTMLElement>(".chat-message-body")]
 				: [];
 			if (!bodies.length) {
@@ -225,10 +234,14 @@ function pitches(scroller: Locator): Promise<string[]> {
 			text: first.left + 4,
 		};
 		// Below what runs under a phone's top bar; the pixel either side of a boundary is either row's.
+		// A row the browser contains (each row, `content-visibility: auto`) has its hit area snapped from
+		// its own offset, which can put a boundary a pixel and a bit from where its fraction lies, so the
+		// pixel next to that one may also be the neighbour's: never no message's.
 		let from = frame.top + (Number.parseFloat(getComputedStyle(view).scrollPaddingTop) || 0);
 		for (let [line, x] of Object.entries(lines)) {
 			for (let y = Math.ceil(from) + 1; y < frame.bottom - 1; y++) {
-				let owner = owners.find(owner => y >= owner.top + 1 && y < owner.bottom - 1);
+				let index = owners.findIndex(owner => y >= owner.top + 1 && y < owner.bottom - 1);
+				let owner = owners[index];
 				if (!owner) continue;
 				let hit = document.elementFromPoint(x, y);
 				// What is drawn over the transcript (a resize grip at its edge, a bar over its top) is not
@@ -238,6 +251,12 @@ function pitches(scroller: Locator): Promise<string[]> {
 					?? hit.closest("[data-chat-head]")?.nextElementSibling as HTMLElement | null
 					?? undefined;
 				if (found && found !== owner.body && hit.closest("button")) continue;
+				let neighbour = y < owner.top + 2
+					? owners[index - 1]
+					: y >= owner.bottom - 2
+					? owners[index + 1]
+					: undefined;
+				if (found && found === neighbour?.body) continue;
 				if (found !== owner.body) {
 					wrong.push(
 						`at ${line} ${Math.round(y - frame.top)}px down the pointer finds ${
@@ -587,7 +606,7 @@ test("on a phone an engaged row spans the Chat container edge to edge, and the f
 	expect(await overhang(first.locator(".chat-emoji"))).toEqual([0, 0]);
 });
 
-test("scrolling a long Chat moves only its thumb: it forces no layout and restyles none of the transcript", async ({ join, seed }) => {
+test("scrolling a long Chat moves only its thumb: it forces no layout and restyles none of the transcript", async ({ join, page, room, seed }) => {
 	let rows = Array.from({ length: 160 }, (_, index) => ({
 		id: `long-${index}`,
 		author: { kind: "member" as const, handle: ["ana", "ben", "cy"][index % 3]! },
@@ -596,11 +615,44 @@ test("scrolling a long Chat moves only its thumb: it forces no layout and restyl
 		...(index % 3 === 0 ? { reactions: [{ emoji: "👍", handles: ["ben"] }] } : {}),
 	}));
 	await seed("# Long Chat\n", { transcript: rows });
-	let page = await join("ana", { viewport: { width: 1440, height: 900 } });
+	// Every spec's document is in one repository, and the Projects sidebar lists its documents again
+	// whenever a spec running beside this one creates or renames one there: some 500 elements of the
+	// list restyled and laid out, none of them this Chat's, which failed the counts below whenever it
+	// fell in the scroll. This page hears of no document but its own, so what is counted is the
+	// scroll's.
+	await page.routeWebSocket(/\/ws\/sidebar/, socket => {
+		let server = socket.connectToServer();
+		socket.onMessage(frame => server.send(frame));
+		server.onMessage(frame => {
+			let about = typeof frame === "string"
+				? (JSON.parse(frame) as { channelId?: string }).channelId
+				: undefined;
+			if (about === undefined || about === room) socket.send(frame);
+		});
+	});
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await join("ana");
 	let scroller = chatOf(page).locator(".chat-split-main [data-chat-scroll]");
 	await expect(message(page, "long-159")).toBeVisible();
 	// Older messages are added in small steps while the page is idle; what grows is not the thumb.
 	await expect(message(page, "long-0")).toBeAttached();
+	// And the sidebar has listed this document by its title, and loads nothing more.
+	let projects = page.getByRole("navigation", { name: "Projects" });
+	await expect(projects.locator("[aria-current=page]")).toHaveText("Long Chat");
+	await expect(projects.locator("[aria-busy=true]")).toHaveCount(0);
+	// A row is drawn the first time the reader comes near it (`content-visibility: auto`), which styles
+	// and lays it out once. What is counted is a scroll over rows the reader has already been near.
+	await scroller.evaluate(async node => {
+		let frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+		let bottom = node.scrollTop;
+		for (let step = 0; step < 24; step++) {
+			node.scrollTop -= 90;
+			await frame();
+			await frame();
+		}
+		node.scrollTop = bottom;
+		await frame();
+	});
 	await page.mouse.move(0, 0);
 	let settle = () =>
 		page.evaluate(() =>
@@ -627,10 +679,10 @@ test("scrolling a long Chat moves only its thumb: it forces no layout and restyl
 	let laid = trace.traceEvents.filter(event => event.name === "Layout")
 		.map(event => event.args?.beginData ?? {});
 	// A script that reads geometry after a write forces a layout, and the layout carries its stack.
-	// Playwright's own scripts count only while it records a trace (every run but a first attempt in
-	// CI): each action's snapshot reads every element's scroll offset, which lays the page out, eight
-	// times for each step here. Their frames name no script, so only a layout with a frame of a
-	// script the page loaded is the page's; the innermost such frame says whose.
+	// Playwright's own scripts would count while it records a trace, which this file does not: each
+	// action's snapshot reads every element's scroll offset, which lays the page out, eight times for
+	// each step here. Their frames name no script, so only a layout with a frame of a script the page
+	// loaded is the page's; the innermost such frame says whose.
 	let forced = [
 		...new Set(
 			laid.flatMap(layout => {

@@ -42,9 +42,17 @@ export function runningBuild(
  */
 export const RESTART_JITTER_MS = 1000;
 
-/** How long a restart waits before its first attempt, for a `random` in [0, 1). */
-export function restartDelay(random: number): number {
-	return Math.floor(random * RESTART_JITTER_MS);
+/**
+ * How long a restart waits before its first attempt, for a `random` in [0, 1): spread over what its
+ * notice said (`reconnectSpreadMs`, `said`), none at all for 0, as a proxy that holds the attempt
+ * until the next process is ready makes waiting only a delay. A notice that says nothing it can use
+ * leaves `RESTART_JITTER_MS`, which it never lengthens.
+ */
+export function restartDelay(random: number, said?: unknown): number {
+	let spread = typeof said === "number" && Number.isFinite(said) && said >= 0
+		? Math.min(said, RESTART_JITTER_MS)
+		: RESTART_JITTER_MS;
+	return Math.floor(random * spread);
 }
 
 /**
@@ -79,6 +87,35 @@ export function readsConnected(status: string, restarting: boolean, quiet: boole
 }
 
 export type Denial = "authentication" | "denied";
+
+/** The sole supported same-origin WebSocket path for make-before-break handover pre-connects. */
+export const HANDOVER_PATH = "/ws/handover" as const;
+
+/**
+ * How long a client waits for a speculative `/ws/handover` socket after the old socket has closed
+ * before discarding it and falling back to ordinary `/ws` reconnect (`RESCUE_AT`, 1200 ms).
+ */
+export const HANDOVER_FALLBACK_MS = 1200;
+
+/**
+ * Bounds the post-close wait for a speculative `/ws/handover` socket by `HANDOVER_FALLBACK_MS`
+ * and the server's `reconnectWithinMs` hint (`said`).
+ */
+export function handoverFallbackDelay(said?: unknown): number {
+	if (typeof said !== "number" || !Number.isFinite(said) || said <= 0) {
+		return HANDOVER_FALLBACK_MS;
+	}
+	if (said >= HANDOVER_FALLBACK_MS) return HANDOVER_FALLBACK_MS;
+	return Math.ceil(said);
+}
+
+/**
+ * Validates `session:restarting`'s optional `nextPath`: accepts only the literal `"/ws/handover"`.
+ * Any other path, full URL, protocol-relative string, query string, or non-string is rejected.
+ */
+export function handoverPath(value: unknown): typeof HANDOVER_PATH | undefined {
+	return value === HANDOVER_PATH ? HANDOVER_PATH : undefined;
+}
 
 /**
  * Whether the probe's answer is a refusal, and which.

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, spyOn } from "bun:test";
 import * as Chat from "./service";
-import { harness as currentHarness } from "./job-harness.test-fixtures";
+import { harness as currentHarness, queueRows } from "./job-harness.test-fixtures";
 import type { Chat as Wire, ConversationPlan, Request } from "@chopin/protocol";
 import type { Socket } from "../wire";
 
@@ -14,7 +14,7 @@ export const JOB: ConversationPlan.Job = {
 	at: "2026-09-25T10:00:00.000Z",
 };
 
-let chats: Chat.Chat[] = [];
+let open: Array<{ close(): Promise<void> }> = [];
 let errors: ReturnType<typeof spyOn> | undefined;
 
 export function installJobCleanup(): void {
@@ -23,8 +23,8 @@ export function installJobCleanup(): void {
 	});
 
 	afterEach(async () => {
-		for (let chat of chats) await Chat.close(chat);
-		chats = [];
+		for (let made of open) await made.close();
+		open = [];
 		errors?.mockRestore();
 		errors = undefined;
 	});
@@ -53,6 +53,32 @@ export function socket(): Socket {
 	return { data: { handle: "ana", principalId: "U_ana" }, send() {} } as unknown as Socket;
 }
 
-export function harness(agent = true) {
-	return currentHarness(agent, chats);
+export function harness(agent = true, line?: ReturnType<typeof queueRows>) {
+	return currentHarness(agent, open, line);
+}
+
+/**
+ * The Chat a process that takes over opens from what `h` saved, its waiting messages' rows
+ * included: a harness of its own, sharing those rows.
+ */
+export async function reopened(h: ReturnType<typeof harness>, rows = h.line) {
+	let next = harness(true, rows);
+	let restored = Chat.restore(
+		structuredClone(h.chat.entries),
+		false,
+		await rows.list("room"),
+	);
+	Object.assign(next.chat, {
+		entries: restored.entries,
+		queue: restored.queue,
+		...(restored.staleRows ? { staleRows: restored.staleRows } : {}),
+		...(restored.senders ? { senders: restored.senders } : {}),
+	});
+	return next;
+}
+
+/** The line a restart would find in what `h` saved, by each message's words. */
+export async function savedLine(h: ReturnType<typeof harness>): Promise<string[]> {
+	let restored = Chat.restore(structuredClone(h.chat.entries), false, await h.line.list("room"));
+	return restored.queue.map(item => item.text);
 }

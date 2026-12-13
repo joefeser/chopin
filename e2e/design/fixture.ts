@@ -5,6 +5,13 @@ import type { Locator, Page, TestInfo } from "@playwright/test";
 
 export type DesignOptions = { visualReview: boolean };
 
+/**
+ * How long a test's fresh page may take to draw the audit page. Each new context fetches the audit
+ * build's files afresh; on a loaded runner that has taken a few seconds, so this leaves room above an
+ * expectation's ten seconds.
+ */
+const FIRST_DRAW_LIMIT = 30_000;
+
 export let test = base.extend<DesignOptions>({
 	visualReview: [true, { option: true }],
 	page: async ({ page, visualReview }, use) => {
@@ -24,7 +31,7 @@ export let test = base.extend<DesignOptions>({
 		await page.route("https://github.com/design-audit--unreachable.png**", route => route.abort());
 		await page.goto("/design-audit");
 		await expect(page.getByRole("heading", { name: "Chopin design audit", exact: true }))
-			.toBeVisible();
+			.toBeVisible({ timeout: FIRST_DRAW_LIMIT });
 		if (visualReview) {
 			// Late diagram/math/code rendering above the last plate changes its scroll position.
 			// Wait for those real renderers, not an arbitrary delay or a clipped screenshot.
@@ -33,7 +40,9 @@ export let test = base.extend<DesignOptions>({
 			await expect(page.locator('[data-audit-item="diagram"] .plan-diagram svg')).toBeVisible();
 			await expect(page.locator('[data-audit-item="diagram"] [data-plan-error]')).toBeVisible();
 			await expect(page.locator('[data-audit-item="formula"] .katex')).toHaveCount(2);
-			// Code is coloured in place once the highlighter loads; only a patch draws a preview.
+			// Code is coloured in place once the highlighter loads, and on the audit's plates only once
+			// the plate is in view, so bring the code plate there too; only a patch draws a preview.
+			await plate(page, "code").scrollIntoViewIfNeeded();
 			await expect.poll(() =>
 				plate(page, "code").evaluate(element =>
 					[...CSS.highlights].some(([name, highlight]) =>
@@ -74,6 +83,19 @@ export async function drawTheme(page: Page, theme: "light" | "dark") {
 
 export function plate(page: Page, id: string) {
 	return page.locator(`[data-audit-item="${id}"]`);
+}
+
+/**
+ * Whether each element is drawn, as Playwright's `isVisible` decides it for an element that is not
+ * `display: contents`: rendered, visible, and with a box of some size. Pass it to `evaluateAll` to
+ * ask of every element in one call, not one each.
+ */
+export function shown(nodes: Element[]): boolean[] {
+	return nodes.map(node => {
+		let box = node.getBoundingClientRect();
+		return node.checkVisibility() && getComputedStyle(node).visibility === "visible"
+			&& box.width > 0 && box.height > 0;
+	});
 }
 
 export async function scan(page: Page, info: TestInfo, name: string, selector: string) {
